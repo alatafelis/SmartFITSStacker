@@ -4,6 +4,8 @@ A free FITS stacking app for smart telescopes (ZWO Seestar, DWARF / DRACO). Wind
 
 **[Download the latest release](https://github.com/alatafelis/SmartFITSStacker/releases/latest)**
 
+![Smart FITS Stacker – rejected subs on the left, stack result and selected frame side by side](docs/screenshot.png)
+
 ## Features
 
 - **Automatic sub rejection** – frames with clouds, haze, trailed stars, bad focus, high noise or few stars are compared with a reference frame and rejected. Thresholds can be adjusted and every decision is shown on the thumbnail (with the reason), so you can override it.
