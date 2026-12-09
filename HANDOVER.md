@@ -105,7 +105,7 @@ python3 pkgtools/licenses.py dist/THIRD_PARTY_LICENSES.txt
 1. app/Cargo.toml の version を上げ、README.txt の1行目の版も合わせる。
 2. 上記で exe をビルドする。
 3. Python の zipfile で5ファイル（SmartFITSStacker.exe, README.txt, README_EN.txt, LICENSE.txt, THIRD_PARTY_LICENSES.txt）を zip の直下に入れる（フォルダを挟まない。Windows の「すべて展開」が zip 名のフォルダを作るので二重になる）。ソース zip も直下に dist/ fitstack/ pkgtools/ toolchain/。README_EN.txt の1行目の版も合わせる。
-4. zip を送る。zip 名は `SmartFITSStacker_v<版>.zip`、`SmartFITSStacker_source_v<版>.zip`（0.6.26 までは FitStack_v…）。
+4. zip を送る。GitHub：ソースは main に push（`git -c push.negotiate=true push`）。Releases の作成はこの環境からは権限で拒否されるので、ユーザーが Web で作る（タグ `v<版>`、説明文を渡し、zip を添付）。v0.7.1 から公開。zip 名は `SmartFITSStacker_v<版>.zip`、`SmartFITSStacker_source_v<版>.zip`（0.6.26 までは FitStack_v…）。
 
 GUI のテストは Xvfb＋xdotool で可能（`Xvfb :9`、`DISPLAY=:9`、`XDG_CONFIG_HOME` を別にする）。日本語の文字入力はできない。
 
