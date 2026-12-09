@@ -1,0 +1,361 @@
+//! Minimal FITS reader / writer (primary HDU only).
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
+
+#[derive(Clone, Debug, Default)]
+pub struct Header {
+    pub cards: Vec<(String, String)>,
+}
+
+impl Header {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.cards
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key).and_then(|v| v.trim().replace('D', "E").parse::<f64>().ok())
+    }
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get_f64(key).map(|v| v as i64)
+    }
+    pub fn get_str(&self, key: &str) -> Option<String> {
+        self.get(key).map(|v| v.trim().to_string()).filter(|s| !s.is_empty())
+    }
+}
+
+fn parse_card(card: &str) -> Option<(String, String)> {
+    if card.len() < 8 {
+        return None;
+    }
+    let key = card[..8].trim().to_string();
+    if key.is_empty() || key == "COMMENT" || key == "HISTORY" {
+        return None;
+    }
+    let rest = &card[8..];
+    let rest = rest.strip_prefix("= ").or_else(|| rest.strip_prefix('='))?;
+    let rest = rest.trim_start();
+    let value = if let Some(s) = rest.strip_prefix('\'') {
+        // quoted string, '' is an escaped quote
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push('\'');
+                    chars.next();
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out.trim_end().to_string()
+    } else {
+        let v = match rest.find('/') {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        v.trim().to_string()
+    };
+    Some((key, value))
+}
+
+/// Read only the primary header.
+pub fn read_header(path: &Path) -> Result<(Header, usize), String> {
+    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_header_from(&mut f)
+}
+
+fn read_header_from<R: Read>(f: &mut R) -> Result<(Header, usize), String> {
+    let mut header = Header::default();
+    let mut block = [0u8; 2880];
+    let mut nbytes = 0usize;
+    loop {
+        f.read_exact(&mut block).map_err(|e| format!("FITSヘッダー読込失敗: {e}"))?;
+        nbytes += 2880;
+        let mut end = false;
+        for i in 0..36 {
+            let card = String::from_utf8_lossy(&block[i * 80..(i + 1) * 80]).to_string();
+            if card.starts_with("END") && card[3..].trim().is_empty() {
+                end = true;
+                break;
+            }
+            if let Some(kv) = parse_card(&card) {
+                header.cards.push(kv);
+            }
+        }
+        if end {
+            break;
+        }
+        if nbytes > 2880 * 1000 {
+            return Err("FITSヘッダーが不正です".into());
+        }
+    }
+    if header.get("SIMPLE").map(|s| s.trim()) != Some("T") {
+        return Err("FITSファイルではありません (SIMPLE != T)".into());
+    }
+    Ok((header, nbytes))
+}
+
+/// Image data, planar, values normalized to ~[0,1].
+#[derive(Clone)]
+pub struct FitsImage {
+    pub header: Header,
+    pub w: usize,
+    pub h: usize,
+    pub planes: usize,
+    pub data: Vec<f32>,
+}
+
+pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
+    let mut f = std::io::BufReader::with_capacity(
+        1 << 20,
+        File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    );
+    let (header, _) = read_header_from(&mut f)?;
+    let bitpix = header.get_i64("BITPIX").ok_or("BITPIXがありません")?;
+    let naxis = header.get_i64("NAXIS").unwrap_or(0);
+    if naxis < 2 {
+        return Err("2次元画像ではありません".into());
+    }
+    let w = header.get_i64("NAXIS1").unwrap_or(0) as usize;
+    let h = header.get_i64("NAXIS2").unwrap_or(0) as usize;
+    let planes = if naxis >= 3 { header.get_i64("NAXIS3").unwrap_or(1).max(1) as usize } else { 1 };
+    if w == 0 || h == 0 {
+        return Err("画像サイズが0です".into());
+    }
+    let n = w * h * planes;
+    let bzero = header.get_f64("BZERO").unwrap_or(0.0);
+    let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
+    let bpp = (bitpix.unsigned_abs() / 8) as usize;
+    let mut raw = vec![0u8; n * bpp];
+    f.read_exact(&mut raw).map_err(|e| format!("画像データ読込失敗: {e}"))?;
+
+    // Normalization to ~[0,1]
+    let data: Vec<f32> = match bitpix {
+        8 => raw.iter().map(|&b| ((b as f64 * bscale + bzero) / 255.0) as f32).collect(),
+        16 => {
+            // unsigned 16 if BZERO=32768, otherwise signed
+            let (off, range) = if (bzero - 32768.0).abs() < 0.5 { (0.0, 65535.0) } else { (0.0, 32767.0) };
+            raw.chunks_exact(2)
+                .map(|c| {
+                    let v = i16::from_be_bytes([c[0], c[1]]) as f64 * bscale + bzero;
+                    ((v + off) / range) as f32
+                })
+                .collect()
+        }
+        32 => {
+            let range = if (bzero - 2147483648.0).abs() < 1.0 { 4294967295.0 } else { 2147483647.0 };
+            raw.chunks_exact(4)
+                .map(|c| ((i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) / range) as f32)
+                .collect()
+        }
+        -32 => raw
+            .chunks_exact(4)
+            .map(|c| (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) as f32)
+            .collect(),
+        -64 => raw
+            .chunks_exact(8)
+            .map(|c| {
+                (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32
+            })
+            .collect(),
+        _ => return Err(format!("未対応のBITPIX: {bitpix}")),
+    };
+    let mut data = data;
+    if bitpix < 0 {
+        // Float data: if it looks like 0..65535 ADU, rescale.
+        let mut mx = 0f32;
+        for &v in data.iter().step_by(97) {
+            if v.is_finite() && v > mx {
+                mx = v;
+            }
+        }
+        if mx > 2.0 {
+            let s = if mx <= 65535.5 { 65535.0 } else { mx };
+            for v in data.iter_mut() {
+                *v /= s;
+            }
+        }
+    }
+    for v in data.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    Ok(FitsImage { header, w, h, planes, data })
+}
+
+/// FITS headers are printable ASCII only (0x20..0x7E); anything else becomes '_'
+fn fits_ascii(s: &str) -> String {
+    s.chars().map(|c| if (' '..='~').contains(&c) { c } else { '_' }).collect()
+}
+
+/// One 80-byte header card (always exactly 80 ASCII bytes). Numbers and logicals are right-aligned
+/// to column 30, strings start at column 11 (FITS fixed format).
+fn card_line(key: &str, value: &str, comment: &str) -> String {
+    let v = fits_ascii(value);
+    let mut s = if v.starts_with('\'') { format!("{:<8}= {}", fits_ascii(key), v) } else { format!("{:<8}= {:>20}", fits_ascii(key), v) };
+    if !comment.is_empty() {
+        s.push_str(" / ");
+        s.push_str(&fits_ascii(comment));
+    }
+    s.truncate(80); // ASCII: bytes == chars
+    while s.len() < 80 {
+        s.push(' ');
+    }
+    s
+}
+
+/// String-valued card; the value is shortened so that the closing quote stays inside the card.
+fn card_str(key: &str, value: &str, comment: &str) -> String {
+    let mut v = fits_ascii(value).replace('\'', "''");
+    // 80 - "KEYWORD = " (10) - two quotes = 68 characters for the value
+    if v.len() > 68 {
+        v.truncate(68);
+        // do not cut an escaped quote in half
+        if v.ends_with('\'') && !v.ends_with("''") {
+            v.pop();
+        }
+    }
+    card_line(key, &format!("'{:<8}'", v), comment)
+}
+
+/// Write float32 FITS (planar data, values in [0,1]).
+pub fn write_fits_f32(
+    path: &Path,
+    w: usize,
+    h: usize,
+    planes: usize,
+    data: &[f32],
+    extra: &[(String, String, bool)], // key, value, is_string
+) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = BufWriter::new(f);
+    let mut cards = vec![
+        card_line("SIMPLE", "T", "conforms to FITS standard"),
+        card_line("BITPIX", "-32", "32-bit float"),
+        card_line("NAXIS", if planes > 1 { "3" } else { "2" }, ""),
+        card_line("NAXIS1", &w.to_string(), ""),
+        card_line("NAXIS2", &h.to_string(), ""),
+    ];
+    if planes > 1 {
+        cards.push(card_line("NAXIS3", &planes.to_string(), ""));
+    }
+    cards.push(card_line("BZERO", "0.0", ""));
+    cards.push(card_line("BSCALE", "1.0", ""));
+    for (k, v, is_str) in extra {
+        cards.push(if *is_str { card_str(k, v, "") } else { card_line(k, v, "") });
+    }
+    if !extra.iter().any(|(k, _, _)| k.eq_ignore_ascii_case("CREATOR")) {
+        cards.push(card_str("CREATOR", "Smart FITS Stacker", ""));
+    }
+    let mut end = "END".to_string();
+    while end.len() < 80 {
+        end.push(' ');
+    }
+    cards.push(end);
+    let mut hdr = cards.concat().into_bytes();
+    while hdr.len() % 2880 != 0 {
+        hdr.push(b' ');
+    }
+    f.write_all(&hdr).map_err(|e| e.to_string())?;
+    // big-endian floats, written in chunks (no second full-size copy of the image)
+    let mut buf = Vec::with_capacity(1 << 20);
+    for chunk in data.chunks(1 << 18) {
+        buf.clear();
+        for &v in chunk {
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        f.write_all(&buf).map_err(|e| e.to_string())?;
+    }
+    let pad = (2880 - (data.len() * 4) % 2880) % 2880;
+    f.write_all(&vec![0u8; pad]).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Write 16-bit RGB (or gray) TIFF from planar [0,1] data.
+pub fn write_tiff16(path: &Path, w: usize, h: usize, planes: usize, data: &[f32]) -> Result<(), String> {
+    use tiff::encoder::{colortype, TiffEncoder};
+    let f = File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = TiffEncoder::new(BufWriter::new(f)).map_err(|e| e.to_string())?;
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+    if planes >= 3 {
+        let n = w * h;
+        let mut buf = vec![0u16; n * 3];
+        for i in 0..n {
+            buf[i * 3] = q(data[i]);
+            buf[i * 3 + 1] = q(data[n + i]);
+            buf[i * 3 + 2] = q(data[2 * n + i]);
+        }
+        enc.write_image::<colortype::RGB16>(w as u32, h as u32, &buf).map_err(|e| e.to_string())?;
+    } else {
+        let buf: Vec<u16> = data[..w * h].iter().map(|&v| q(v)).collect();
+        enc.write_image::<colortype::Gray16>(w as u32, h as u32, &buf).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cards_are_80_ascii_bytes() {
+        for c in [
+            card_line("NAXIS1", "2160", ""),
+            card_line("EXPTIME", "60.000", "a comment that is far too long to fit into one header card at all"),
+            card_str("OBJECT", "M 42 オリオン大星雲", ""),
+            card_str("PATH", &"x".repeat(200), ""),
+            card_str("Q", &"'".repeat(100), ""),
+        ] {
+            assert_eq!(c.len(), 80, "{c}");
+            assert!(c.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{c}");
+        }
+        // a string card keeps its closing quote
+        let c = card_str("PATH", &"x".repeat(200), "");
+        assert_eq!(c.trim_end().chars().last(), Some('\''));
+    }
+
+    #[test]
+    fn write_read_roundtrip_single_creator() {
+        let dir = std::env::temp_dir().join(format!("fitstack_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.fits");
+        let (w, h) = (7, 5);
+        let data: Vec<f32> = (0..w * h * 3).map(|i| i as f32 / 100.0).collect();
+        let extra = vec![("CREATOR".to_string(), "FitStack test".to_string(), true), ("OBJECT".to_string(), "M 42".to_string(), true)];
+        write_fits_f32(&p, w, h, 3, &data, &extra).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(bytes.len() % 2880, 0);
+        let hdr = String::from_utf8_lossy(&bytes[..2880]);
+        assert_eq!(hdr.matches("CREATOR =").count(), 1);
+        let img = read_fits(&p).unwrap();
+        assert_eq!((img.w, img.h, img.planes), (w, h, 3));
+        assert_eq!(img.header.get_str("OBJECT").as_deref(), Some("M 42"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiff16_writes_rgb() {
+        let dir = std::env::temp_dir().join(format!("fitstack_tiff_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.tif");
+        let (w, h) = (9, 4);
+        let data: Vec<f32> = (0..w * h * 3).map(|i| i as f32 / (w * h * 3) as f32).collect();
+        write_tiff16(&p, w, h, 3, &data).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(&b[..4], b"II*\0");
+        assert!(b.len() >= w * h * 3 * 2);
+        if let Ok(keep) = std::env::var("FITSTACK_KEEP_TIFF") {
+            std::fs::copy(&p, keep).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

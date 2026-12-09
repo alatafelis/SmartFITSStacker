@@ -1,0 +1,4632 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use eframe::egui;
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use fitstack_core::align::AlignResult;
+use fitstack_core::cfa::Cfa;
+use fitstack_core::i18n::tr;
+use fitstack_core::pipeline::*;
+use fitstack_core::trf;
+use fitstack_core::{cfa, fits, stretch};
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Manual {
+    Auto,
+    Include,
+    Exclude,
+}
+
+struct FrameEntry {
+    path: PathBuf,
+    name: String,
+    info: Option<FrameInfo>,
+    err: Option<String>,
+    thumb: Vec<f32>,
+    tw: usize,
+    th: usize,
+    tex: Option<TextureHandle>,
+    align: Option<AlignResult>,
+    verdict: Verdict,
+    manual: Manual,
+    /// excluded automatically as a duplicate (stacked file of the same subs); survives "全て自動判定"
+    dup: bool,
+    note: Option<String>,
+    /// excluded as a stacked file of the same night as its subs (thumbnail tag "stacked")
+    note_stacked: bool,
+    dist: Option<Arc<fitstack_core::distortion::Distortion>>,
+}
+
+impl FrameEntry {
+    fn included(&self) -> bool {
+        if self.align.is_none() || self.info.is_none() {
+            return false;
+        }
+        match self.manual {
+            Manual::Include => true,
+            Manual::Exclude => false,
+            Manual::Auto => self.verdict.ok,
+        }
+    }
+}
+
+/// Screen preview of a stack result: downsampled to <= 4096 px, auto-stretched, RGBA8.
+fn stack_preview(res: &StackResult) -> (Vec<u8>, usize, usize) {
+    let (d, dw, dh) = stretch::downsample(&res.data, res.w, res.h, res.planes, 4096);
+    let stf = stretch::auto_stf(&d, dw * dh, res.planes, false, 0.22);
+    (stretch::to_rgba8(&d, dw, dh, res.planes, &stf), dw, dh)
+}
+
+enum Msg {
+    Progress(f32, String),
+    Analyzed(usize, Box<Result<FrameInfo, String>>),
+    AnalyzeDone,
+    Aligned(
+        Vec<Option<AlignResult>>,
+        Vec<Option<Arc<fitstack_core::distortion::Distortion>>>,
+        Option<String>,
+    ),
+    /// result + preview (RGBA, w, h), both prepared in the worker
+    StackDone(Box<Result<(StackResult, Vec<u8>, usize, usize), String>>),
+    Preview(usize, PathBuf, Vec<u8>, usize, usize),
+    /// live view: the frame being added / the image so far (RGBA, w, h, label)
+    LiveFrame(PathBuf),
+    LiveImage(Vec<u8>, usize, usize, String),
+    Saved(Result<String, String>),
+    SearchProgress(usize, usize),
+    Found(Vec<FoundFits>),
+    CometMark(usize, PathBuf, Option<(f64, f64)>, (f64, f64)),
+    CometDone(Result<[StackResult; 3], String>),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Stack,
+    Frame,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Job {
+    None,
+    Analyze,
+    Align,
+    Stack,
+    Save,
+    Search,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum CfaSel {
+    Auto,
+    Mono,
+    RGGB,
+    BGGR,
+    GRBG,
+    GBRG,
+}
+
+impl CfaSel {
+    fn key(self) -> &'static str {
+        match self {
+            CfaSel::Auto => "auto",
+            CfaSel::Mono => "mono",
+            CfaSel::RGGB => "RGGB",
+            CfaSel::BGGR => "BGGR",
+            CfaSel::GRBG => "GRBG",
+            CfaSel::GBRG => "GBRG",
+        }
+    }
+    fn from_key(s: &str) -> CfaSel {
+        [
+            CfaSel::Auto,
+            CfaSel::Mono,
+            CfaSel::RGGB,
+            CfaSel::BGGR,
+            CfaSel::GRBG,
+            CfaSel::GBRG,
+        ]
+        .into_iter()
+        .find(|c| c.key() == s)
+        .unwrap_or(CfaSel::Auto)
+    }
+    fn choice(self) -> CfaChoice {
+        match self {
+            CfaSel::Auto => CfaChoice::Auto,
+            CfaSel::Mono => CfaChoice::Mono,
+            CfaSel::RGGB => CfaChoice::Force(Cfa::RGGB),
+            CfaSel::BGGR => CfaChoice::Force(Cfa::BGGR),
+            CfaSel::GRBG => CfaChoice::Force(Cfa::GRBG),
+            CfaSel::GBRG => CfaChoice::Force(Cfa::GBRG),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            CfaSel::Auto => tr("自動(ヘッダー)", "Auto (header)"),
+            CfaSel::Mono => tr("モノクロ", "Mono"),
+            CfaSel::RGGB => "RGGB",
+            CfaSel::BGGR => "BGGR",
+            CfaSel::GRBG => "GRBG",
+            CfaSel::GBRG => "GBRG",
+        }
+    }
+}
+
+/// Live view while stacking: off, the image so far about once a second, or after every frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveMode {
+    Off,
+    Sec1,
+    Every,
+}
+
+/// Stack result and selected frame: side by side or one at a time (Auto: by the image shape).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Auto,
+    Split,
+    Single,
+}
+
+struct ImageView {
+    tex: Option<TextureHandle>,
+    w: usize,
+    h: usize,
+    zoom: f32,
+    pan: Vec2,
+    /// full-resolution size of the image behind the (downsampled) texture
+    full_w: usize,
+    full_h: usize,
+    /// crop rectangle in full-resolution pixels [x0, y0, x1, y1]
+    crop: Option<[f32; 4]>,
+    crop_edit: bool,
+    drag_mask: u8,
+    /// last click position in full-res image coordinates (consumed by the caller)
+    clicked: Option<(f64, f64)>,
+    /// circles to draw: (x, y, radius px full-res, colour)
+    marks: Vec<(f64, f64, f32, Color32)>,
+    /// RGBA behind `tex`, kept to make the reduced texture below
+    src: Vec<u8>,
+    /// area-averaged copy at the size shown on screen (used when the image is reduced).
+    /// Bilinear sampling of a larger texture lets the noise strength beat with the
+    /// screen grid, which shows up as a faint lattice on noisy frames.
+    disp: Option<(TextureHandle, usize, usize)>,
+    /// time of the last wheel zoom (the reduced copy is made once zooming pauses)
+    zoom_t: f64,
+    /// counts zoom/pan resets made by `set` (a new image of another size, or on request)
+    resets: u32,
+}
+
+impl ImageView {
+    fn new() -> Self {
+        ImageView {
+            tex: None,
+            w: 0,
+            h: 0,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            full_w: 0,
+            full_h: 0,
+            crop: None,
+            crop_edit: false,
+            drag_mask: 0,
+            clicked: None,
+            marks: Vec::new(),
+            src: Vec::new(),
+            disp: None,
+            zoom_t: 0.0,
+            resets: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.tex = None;
+        self.disp = None;
+        self.src = Vec::new();
+    }
+    /// Texture to draw at `scale` (points per texel): when reduced on screen, an
+    /// area-averaged copy at the screen size, otherwise the texture itself.
+    fn display_texture(&mut self, ui: &egui::Ui, full: egui::TextureId, scale: f32) -> egui::TextureId {
+        let sp = scale * ui.ctx().pixels_per_point(); // screen pixels per texel
+        if sp >= 1.0 || self.src.len() != self.w * self.h * 4 {
+            return full;
+        }
+        let ow = ((self.w as f32 * sp).round() as usize).max(1);
+        let oh = ((self.h as f32 * sp).round() as usize).max(1);
+        if let Some((t, dw, dh)) = &self.disp {
+            if (*dw, *dh) == (ow, oh) {
+                return t.id();
+            }
+        }
+        let now = ui.input(|i| i.time);
+        let wait = 0.15 - (now - self.zoom_t);
+        if wait > 0.0 {
+            // still zooming: keep what we have, make the copy when it pauses
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+            return self.disp.as_ref().map_or(full, |d| d.0.id());
+        }
+        let px = area_resample(&self.src, self.w, self.h, ow, oh);
+        let img = egui::ColorImage::from_rgba_unmultiplied([ow, oh], &px);
+        let t = ui.ctx().load_texture("view_reduced", img, egui::TextureOptions::LINEAR);
+        let id = t.id();
+        self.disp = Some((t, ow, oh));
+        id
+    }
+    fn set(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        rgba: &[u8],
+        w: usize,
+        h: usize,
+        reset: bool,
+    ) {
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
+        self.tex = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR));
+        self.src = rgba.to_vec();
+        self.disp = None;
+        if reset || self.w != w || self.h != h {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            self.resets = self.resets.wrapping_add(1);
+        }
+        self.w = w;
+        self.h = h;
+    }
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 8.0, pal::VIEW);
+        let Some(tex) = &self.tex else {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                tr("画像なし", "No image"),
+                FontId::proportional(16.0),
+                Color32::GRAY,
+            );
+            return;
+        };
+        if self.w == 0 || self.h == 0 || rect.width() < 1.0 || rect.height() < 1.0 {
+            return;
+        }
+        let fit = (rect.width() / self.w as f32).min(rect.height() / self.h as f32);
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta().y);
+            if scroll != 0.0 {
+                self.zoom_t = ui.input(|i| i.time);
+                let old = fit * self.zoom;
+                self.zoom = (self.zoom * (scroll * 0.002).exp()).clamp(0.2, 64.0);
+                let new = fit * self.zoom;
+                if let Some(c) = resp.hover_pos() {
+                    let p_img = (c - rect.center() - self.pan) / old;
+                    self.pan = c - rect.center() - p_img * new;
+                }
+            }
+        }
+        let scale = fit * self.zoom;
+        let r = Rect::from_center_size(
+            rect.center() + self.pan,
+            Vec2::new(self.w as f32 * scale, self.h as f32 * scale),
+        );
+        // full-res pixel -> screen
+        let (fw, fh) = (
+            self.full_w.max(self.w) as f32,
+            self.full_h.max(self.h) as f32,
+        );
+        let k = r.width() / fw;
+        let crop_screen = self.crop.map(|c| {
+            Rect::from_min_max(
+                r.min + Vec2::new(c[0] * k, c[1] * k),
+                r.min + Vec2::new(c[2] * k, c[3] * k),
+            )
+        });
+        // crop edge hit-testing
+        let hit = |p: Pos2, cr: Rect| -> u8 {
+            let m = 8.0;
+            let inside_y = p.y > cr.top() - m && p.y < cr.bottom() + m;
+            let inside_x = p.x > cr.left() - m && p.x < cr.right() + m;
+            let mut mask = 0u8;
+            if inside_y && (p.x - cr.left()).abs() < m {
+                mask |= 1;
+            }
+            if inside_y && (p.x - cr.right()).abs() < m {
+                mask |= 2;
+            }
+            if inside_x && (p.y - cr.top()).abs() < m {
+                mask |= 4;
+            }
+            if inside_x && (p.y - cr.bottom()).abs() < m {
+                mask |= 8;
+            }
+            if mask == 0 && cr.contains(p) && ui.input(|i| i.modifiers.ctrl) {
+                mask = 16; // Ctrl+drag inside: move the rectangle
+            }
+            mask
+        };
+        if self.crop_edit {
+            if let (Some(cr), Some(p)) = (crop_screen, resp.hover_pos()) {
+                let m = hit(p, cr);
+                let icon = match m {
+                    1 | 2 => Some(egui::CursorIcon::ResizeHorizontal),
+                    4 | 8 => Some(egui::CursorIcon::ResizeVertical),
+                    5 | 10 => Some(egui::CursorIcon::ResizeNwSe),
+                    6 | 9 => Some(egui::CursorIcon::ResizeNeSw),
+                    16 => Some(egui::CursorIcon::Move),
+                    _ => None,
+                };
+                if let Some(i) = icon {
+                    ui.ctx().set_cursor_icon(i);
+                }
+            }
+            if resp.drag_started() {
+                self.drag_mask = match (
+                    crop_screen,
+                    ui.input(|i| i.pointer.press_origin())
+                        .or(resp.interact_pointer_pos()),
+                ) {
+                    (Some(cr), Some(p)) => hit(p, cr),
+                    _ => 0,
+                };
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            if self.crop_edit && self.drag_mask != 0 {
+                if let Some(c) = self.crop.as_mut() {
+                    let (dx, dy) = (d.x / k, d.y / k);
+                    let m = self.drag_mask;
+                    // clamp bounds are kept ordered (a crop narrower than 16 px or an image smaller
+                    // than the crop must not panic)
+                    let cl = |v: f32, lo: f32, hi: f32| v.clamp(lo.min(hi), hi.max(lo));
+                    if m == 16 {
+                        let (w, h) = (c[2] - c[0], c[3] - c[1]);
+                        c[0] = cl(c[0] + dx, 0.0, fw - w);
+                        c[1] = cl(c[1] + dy, 0.0, fh - h);
+                        c[2] = c[0] + w;
+                        c[3] = c[1] + h;
+                    } else {
+                        if m & 1 != 0 {
+                            c[0] = cl(c[0] + dx, 0.0, c[2] - 16.0);
+                        }
+                        if m & 2 != 0 {
+                            c[2] = cl(c[2] + dx, c[0] + 16.0, fw);
+                        }
+                        if m & 4 != 0 {
+                            c[1] = cl(c[1] + dy, 0.0, c[3] - 16.0);
+                        }
+                        if m & 8 != 0 {
+                            c[3] = cl(c[3] + dy, c[1] + 16.0, fh);
+                        }
+                    }
+                }
+            } else {
+                self.pan += d;
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag_mask = 0;
+        }
+        if resp.double_clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        } else if resp.clicked() && !self.crop_edit {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let q = (p - r.min) / k;
+                if q.x >= 0.0 && q.y >= 0.0 && q.x < fw && q.y < fh {
+                    self.clicked = Some((q.x as f64, q.y as f64));
+                }
+            }
+        }
+        let scale = fit * self.zoom;
+        let r = Rect::from_center_size(
+            rect.center() + self.pan,
+            Vec2::new(self.w as f32 * scale, self.h as f32 * scale),
+        );
+        let tex_id = self.display_texture(ui, tex.id(), scale);
+        painter.image(
+            tex_id,
+            r,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let k = r.width() / fw;
+        for &(mx, my, mr, col) in &self.marks {
+            let c = r.min + Vec2::new(mx as f32 * k, my as f32 * k);
+            painter.circle_stroke(c, (mr * k).max(6.0), Stroke::new(2.0, col));
+            painter.line_segment(
+                [c - Vec2::new(4.0, 0.0), c + Vec2::new(4.0, 0.0)],
+                Stroke::new(1.0, col),
+            );
+            painter.line_segment(
+                [c - Vec2::new(0.0, 4.0), c + Vec2::new(0.0, 4.0)],
+                Stroke::new(1.0, col),
+            );
+        }
+        if let Some(c) = self.crop {
+            let cr = Rect::from_min_max(
+                r.min + Vec2::new(c[0] * k, c[1] * k),
+                r.min + Vec2::new(c[2] * k, c[3] * k),
+            );
+            let shade = Color32::from_black_alpha(150);
+            painter.rect_filled(
+                Rect::from_min_max(r.min, Pos2::new(r.max.x, cr.min.y)),
+                0.0,
+                shade,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(r.min.x, cr.max.y), r.max),
+                0.0,
+                shade,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(r.min.x, cr.min.y), Pos2::new(cr.min.x, cr.max.y)),
+                0.0,
+                shade,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(cr.max.x, cr.min.y), Pos2::new(r.max.x, cr.max.y)),
+                0.0,
+                shade,
+            );
+            let col = if self.crop_edit {
+                Color32::from_rgb(255, 200, 40)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 200, 40, 120)
+            };
+            painter.rect_stroke(
+                cr,
+                0.0,
+                Stroke::new(if self.crop_edit { 2.0 } else { 1.0 }, col),
+                StrokeKind::Outside,
+            );
+            if self.crop_edit {
+                for p in [
+                    cr.left_top(),
+                    cr.right_top(),
+                    cr.left_bottom(),
+                    cr.right_bottom(),
+                ] {
+                    painter.rect_filled(Rect::from_center_size(p, Vec2::splat(9.0)), 1.0, col);
+                }
+            }
+        }
+        painter.text(
+            rect.left_bottom() + Vec2::new(6.0, -6.0),
+            Align2::LEFT_BOTTOM,
+            if rect.width() >= 900.0 {
+                trf!("{:.0}%  (ホイール:ズーム / ドラッグ・Shift+矢印:移動 / ダブルクリック:全体 / ←→:前後のフレーム / Space:採用・除外)", "{:.0}%  (wheel: zoom / drag or Shift+arrows: pan / double-click: fit / ←→: prev/next frame / Space: include/exclude)", self.zoom * 100.0)
+            } else {
+                // narrow pane (side by side): short form
+                trf!("{:.0}%  (ホイール:ズーム / ダブルクリック:全体)", "{:.0}%  (wheel: zoom / double-click: fit)", self.zoom * 100.0)
+            },
+            FontId::proportional(12.0),
+            Color32::from_gray(160),
+        );
+    }
+}
+
+struct App {
+    folder_text: String,
+    /// files to open once the analysis/alignment being cancelled has stopped
+    pending_open: Option<Vec<PathBuf>>,
+    frames: Vec<FrameEntry>,
+    ref_idx: Option<usize>,
+    selected: Option<usize>,
+    th: Thresholds,
+    mosaic: bool,
+    debayer: DebayerMode,
+    kappa: f32,
+    sigma_clip: bool,
+    cfa_sel: CfaSel,
+    detect_sigma: f32,
+    hot_fix: bool,
+    distortion_on: bool,
+    low_memory: bool,
+    stack_geo: Vec<fitstack_core::pipeline::GeoFrame>,
+    use_gpu: bool,
+    gpu_name: Arc<std::sync::OnceLock<Option<String>>>,
+    /// zoom and pan both views had after the last sync in the side-by-side view
+    split_last: (f32, Vec2),
+    /// stack_view.resets at the last sync
+    split_resets: u32,
+    dist_info: Option<String>,
+    flatten: bool,
+    normalize: bool,
+    view: View,
+    stack_view: ImageView,
+    layout: Layout,
+    live_mode: LiveMode,
+    /// while the live image is shown: its label (pass, frames)
+    live_label: Option<String>,
+    frame_view: ImageView,
+    stack: Option<Arc<StackResult>>,
+    stack_info: String,
+    job: Job,
+    status: String,
+    progress: f32,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+    thumb_size: f32,
+    thumb_stf: Option<stretch::Stf>,
+    /// shared stretch per filter (frames through another filter than the reference, e.g. LP vs IRCUT)
+    filter_stf: std::collections::HashMap<Option<String>, stretch::Stf>,
+    hot_map: Arc<Vec<u32>>,
+    show_only_rejected: bool,
+    analyzed: usize,
+    save_name: String,
+    mosaic_auto_checked: bool,
+    scroll_to_sel: bool,
+    /// thumbnail to bring to the top of the list (night jump buttons)
+    scroll_to_top: Option<usize>,
+    stack_exp: f64,
+    stack_subs: u64,
+    /// combination method of the current result (FITS STACKMTH)
+    stack_method: String,
+    individual_stretch: bool,
+    /// one-touch: no automatic rejection (every aligned frame is used)
+    accept_all: bool,
+    /// shift R/B so the sky is neutral grey in the result (offsets only)
+    neutral_bg: bool,
+    thumb_cols: usize,
+    snr_weight: bool,
+    drizzle: bool,
+    last_settings: String,
+    /// overlap-search results grouped by folder: (folder, files, checked)
+    found: Option<Vec<(PathBuf, Vec<FoundFits>, bool)>>,
+    append_mode: bool,
+    comet_mode: bool,
+    comet_marks: std::collections::BTreeMap<usize, (f64, f64)>,
+    comet_mask_r: f32,
+    comet_results: Option<[Arc<StackResult>; 3]>,
+    comet_view: usize,
+    /// requests to the single preview worker (holding an arrow key must not start a thread and a
+    /// full-resolution read per key repeat; the worker always takes the newest request)
+    preview_tx: Option<Sender<PreviewJob>>,
+    settings_checked: std::time::Instant,
+}
+
+struct PreviewJob {
+    i: usize,
+    path: PathBuf,
+    choice: CfaChoice,
+    stf: Option<stretch::Stf>,
+}
+
+/// Persisted user settings (%APPDATA%\\SmartFITSStacker\\settings.json)
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct Settings {
+    min_star_ratio: Option<f32>,
+    max_fwhm_ratio: Option<f32>,
+    min_transparency: Option<f32>,
+    max_bg_rise: Option<f32>,
+    max_ell: Option<f32>,
+    max_cloud: Option<f32>,
+    max_haze: Option<f32>,
+    max_noise: Option<f32>,
+    min_local_tr: Option<f32>,
+    superpixel: Option<bool>,
+    kappa: Option<f32>,
+    sigma_clip: Option<bool>,
+    cfa: Option<String>,
+    detect_sigma: Option<f32>,
+    hot_fix: Option<bool>,
+    distortion: Option<bool>,
+    low_memory: Option<bool>,
+    gpu: Option<bool>,
+    flatten: Option<bool>,
+    normalize: Option<bool>,
+    thumb_size: Option<f32>,
+    snr_weight: Option<bool>,
+    accept_all: Option<bool>,
+    neutral_bg: Option<bool>,
+    drizzle: Option<bool>,
+    last_folder: Option<String>,
+    /// UI language: "ja" / "en" (absent: follow the OS language)
+    lang: Option<String>,
+    /// stack/frame layout: "auto" / "split" / "single"
+    layout: Option<String>,
+    /// live view while stacking: "off" / "1s" / "all"
+    live: Option<String>,
+}
+
+/// Product name shown to the user (window title, version label, CREATOR keyword).
+const APP_NAME: &str = "Smart FITS Stacker";
+/// Folder name under %APPDATA% (and the exe name).
+const APP_DIR: &str = "SmartFITSStacker";
+
+fn config_base() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_path() -> PathBuf {
+    config_base().join(APP_DIR).join("settings.json")
+}
+
+/// The app was called FitStack up to 0.6.26: carry its settings over once (the old folder is kept).
+fn migrate_old_settings() {
+    let new = settings_path();
+    if new.exists() {
+        return;
+    }
+    let old = config_base().join("FitStack").join("settings.json");
+    if old.is_file() {
+        if let Some(d) = new.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::copy(&old, &new);
+    }
+}
+
+/// Colours shared with the author's other astronomy tools (navy night sky, amber accent).
+mod pal {
+    use eframe::egui::Color32;
+    pub const BG: Color32 = Color32::from_rgb(0x0b, 0x10, 0x20);
+    pub const SIDE: Color32 = Color32::from_rgb(0x0e, 0x15, 0x28);
+    pub const PANEL: Color32 = Color32::from_rgb(0x11, 0x1a, 0x2e);
+    pub const PANEL2: Color32 = Color32::from_rgb(0x17, 0x21, 0x3a);
+    pub const HOVER: Color32 = Color32::from_rgb(0x1d, 0x2a, 0x48);
+    pub const ACTIVE: Color32 = Color32::from_rgb(0x22, 0x30, 0x5a);
+    pub const LINE: Color32 = Color32::from_rgb(0x27, 0x31, 0x4e);
+    pub const LINE2: Color32 = Color32::from_rgb(0x3a, 0x4a, 0x75);
+    pub const VIEW: Color32 = Color32::from_rgb(0x07, 0x0b, 0x16);
+    pub const FG: Color32 = Color32::from_rgb(0xe3, 0xe8, 0xf4);
+    pub const FG2: Color32 = Color32::from_rgb(0xc3, 0xca, 0xdb);
+    pub const MUTED: Color32 = Color32::from_rgb(0x8e, 0x98, 0xb3);
+    pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xb5, 0x4a);
+    pub const AMBER_INK: Color32 = Color32::from_rgb(0x1b, 0x14, 0x05);
+    pub const SKY: Color32 = Color32::from_rgb(0x7a, 0xb6, 0xea);
+    pub const OK: Color32 = Color32::from_rgb(0x6c, 0xd3, 0x9b);
+    pub const OK_DIM: Color32 = Color32::from_rgb(0x3b, 0x8f, 0x68);
+    pub const OK_BG: Color32 = Color32::from_rgb(0x15, 0x34, 0x2a);
+    pub const WARN: Color32 = Color32::from_rgb(0xef, 0x8a, 0x62);
+    pub const WARN_DIM: Color32 = Color32::from_rgb(0xa8, 0x5a, 0x3c);
+    pub const WARN_BG: Color32 = Color32::from_rgb(0x3a, 0x22, 0x19);
+    pub const REF_BG: Color32 = Color32::from_rgb(0x3a, 0x2c, 0x10);
+    pub const REF_FG: Color32 = Color32::from_rgb(0xf3, 0xdc, 0x7a);
+}
+
+/// Dark navy theme (always dark: the app is used at night).
+fn apply_theme(ctx: &egui::Context) {
+    use egui::{CornerRadius, Stroke};
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = pal::BG;
+    v.window_fill = pal::PANEL;
+    v.window_stroke = Stroke::new(1.0, pal::LINE);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = pal::VIEW;
+    v.text_edit_bg_color = Some(pal::BG);
+    v.faint_bg_color = pal::PANEL2;
+    v.code_bg_color = pal::PANEL2;
+    v.hyperlink_color = pal::SKY;
+    v.warn_fg_color = pal::AMBER;
+    v.error_fg_color = pal::WARN;
+    v.selection.bg_fill = pal::ACTIVE;
+    v.selection.stroke = Stroke::new(1.0, pal::SKY);
+    let r = CornerRadius::same(6);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = pal::PANEL;
+    w.noninteractive.weak_bg_fill = pal::PANEL;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, pal::LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, pal::FG2);
+    w.noninteractive.corner_radius = r;
+    w.inactive.bg_fill = pal::LINE;
+    w.inactive.weak_bg_fill = pal::PANEL2;
+    w.inactive.bg_stroke = Stroke::new(1.0, pal::LINE);
+    w.inactive.fg_stroke = Stroke::new(1.0, pal::FG);
+    w.inactive.corner_radius = r;
+    w.hovered.bg_fill = pal::LINE2;
+    w.hovered.weak_bg_fill = pal::HOVER;
+    w.hovered.bg_stroke = Stroke::new(1.0, pal::LINE2);
+    w.hovered.fg_stroke = Stroke::new(1.5, pal::FG);
+    w.hovered.corner_radius = r;
+    w.active.bg_fill = pal::SKY;
+    w.active.weak_bg_fill = pal::ACTIVE;
+    w.active.bg_stroke = Stroke::new(1.0, pal::SKY);
+    w.active.fg_stroke = Stroke::new(1.5, pal::FG);
+    w.active.corner_radius = r;
+    w.open.weak_bg_fill = pal::ACTIVE;
+    w.open.bg_fill = pal::ACTIVE;
+    w.open.bg_stroke = Stroke::new(1.0, pal::LINE2);
+    w.open.fg_stroke = Stroke::new(1.0, pal::FG);
+    w.open.corner_radius = r;
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.style_mut_of(egui::Theme::Dark, |st| {
+        st.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        st.spacing.button_padding = egui::vec2(10.0, 4.0);
+        st.spacing.interact_size.y = 24.0;
+    });
+}
+
+/// Small rounded label ("chip").
+/// Area-averaging resize of RGBA8 (each output pixel = mean over its footprint).
+fn area_resample(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    // weights of the source pixels covering each output pixel along one axis
+    fn taps(n: usize, on: usize) -> Vec<Vec<(usize, f32)>> {
+        let f = n as f64 / on as f64;
+        (0..on)
+            .map(|o| {
+                let (a, b) = (o as f64 * f, ((o + 1) as f64 * f).min(n as f64));
+                let mut v = Vec::new();
+                let mut i = a.floor() as usize;
+                while (i as f64) < b && i < n {
+                    let wgt = ((i + 1) as f64).min(b) - (i as f64).max(a);
+                    if wgt > 0.0 {
+                        v.push((i, (wgt / (b - a)) as f32));
+                    }
+                    i += 1;
+                }
+                v
+            })
+            .collect()
+    }
+    let tx = taps(w, ow);
+    let ty = taps(h, oh);
+    // horizontal pass
+    let mut mid = vec![0f32; ow * h * 4];
+    mid.par_chunks_mut(ow * 4).enumerate().for_each(|(y, row)| {
+        let s = &src[y * w * 4..(y + 1) * w * 4];
+        for (ox, t) in tx.iter().enumerate() {
+            let mut acc = [0f32; 4];
+            for &(i, wgt) in t {
+                for c in 0..4 {
+                    acc[c] += s[i * 4 + c] as f32 * wgt;
+                }
+            }
+            row[ox * 4..ox * 4 + 4].copy_from_slice(&acc);
+        }
+    });
+    // vertical pass
+    let mut out = vec![0u8; ow * oh * 4];
+    out.par_chunks_mut(ow * 4).enumerate().for_each(|(oy, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut acc = 0f32;
+            for &(i, wgt) in &ty[oy] {
+                acc += mid[i * ow * 4 + x] * wgt;
+            }
+            *o = acc.round().clamp(0.0, 255.0) as u8;
+        }
+    });
+    out
+}
+
+fn chip(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
+    // one widget of known size, so horizontal_wrapped moves it to the next line whole
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), fg);
+    let size = galley.size() + egui::vec2(16.0, 4.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, bg);
+    ui.painter()
+        .galley(rect.min + egui::vec2(8.0, 2.0), galley, fg);
+    resp
+}
+
+/// A rounded panel ("card") grouping related controls.
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(pal::PANEL)
+        .stroke(Stroke::new(1.0, pal::LINE))
+        .corner_radius(10)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Filled primary button (amber) / outlined secondary action button.
+fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_string())
+            .color(pal::AMBER_INK)
+            .strong(),
+    )
+    .fill(pal::AMBER)
+    .min_size(egui::vec2(0.0, 28.0))
+}
+fn outline_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_string())
+            .color(pal::AMBER)
+            .strong(),
+    )
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::new(1.0, pal::AMBER))
+    .min_size(egui::vec2(0.0, 28.0))
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    // (path, face index in .ttc). UI faces first; the Japanese font is used as the PRIMARY font so that
+    // Latin digits and kana share one set of metrics (mixing fonts shifts the baseline).
+    let candidates: [(&str, u32); 7] = [
+        ("C:\\Windows\\Fonts\\meiryo.ttc", 2),  // Meiryo UI
+        ("C:\\Windows\\Fonts\\YuGothR.ttc", 1), // Yu Gothic UI
+        ("C:\\Windows\\Fonts\\YuGothM.ttc", 0),
+        ("C:\\Windows\\Fonts\\BIZ-UDGothicR.ttc", 0),
+        ("C:\\Windows\\Fonts\\msgothic.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf", 0),
+    ];
+    for (p, idx) in candidates {
+        if let Ok(bytes) = std::fs::read(p) {
+            let mut fonts = egui::FontDefinitions::default();
+            // clamp the face index to the number of faces in a .ttc (header "ttcf", count at offset 8)
+            let faces = if bytes.len() > 12 && &bytes[0..4] == b"ttcf" {
+                u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
+            } else {
+                1
+            };
+            let mut fd = egui::FontData::from_owned(bytes);
+            fd.index = if idx < faces { idx } else { 0 };
+            fonts.font_data.insert("jp".into(), Arc::new(fd));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "jp".into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("jp".into());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+fn list_fits(dir: &Path) -> Vec<PathBuf> {
+    let scan = |d: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file() && fitstack_core::pipeline::is_fits_file(p))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut v = scan(dir);
+    // DWARF (DRACO) session folders keep the subs in "light/"
+    let light = dir.join("light");
+    if light.is_dir() {
+        v.extend(scan(&light));
+    }
+    v.sort();
+    v
+}
+
+impl App {
+    /// Side-by-side view: whichever view moved away from the last synced zoom/pan leads.
+    fn sync_split_views(&mut self) {
+        let st = (self.stack_view.zoom, self.stack_view.pan);
+        let fr = (self.frame_view.zoom, self.frame_view.pan);
+        // a new stack result shown at fit takes the frame view with it
+        let reset = self.stack_view.resets != self.split_resets;
+        self.split_resets = self.stack_view.resets;
+        let lead = if reset || st != self.split_last { st } else { fr };
+        (self.stack_view.zoom, self.stack_view.pan) = lead;
+        (self.frame_view.zoom, self.frame_view.pan) = lead;
+        self.split_last = lead;
+    }
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx);
+        let (tx, rx) = channel();
+        let folder_text = std::env::args().nth(1).unwrap_or_default();
+        let mut app = App {
+            folder_text,
+            pending_open: None,
+            frames: Vec::new(),
+            ref_idx: None,
+            selected: None,
+            th: Thresholds::default(),
+            mosaic: false,
+            debayer: DebayerMode::Bilinear,
+            kappa: 2.5,
+            sigma_clip: true,
+            cfa_sel: CfaSel::Auto,
+            detect_sigma: 5.0,
+            hot_fix: true,
+            distortion_on: true,
+            low_memory: true,
+            stack_geo: Vec::new(),
+            use_gpu: true,
+            gpu_name: Arc::new(std::sync::OnceLock::new()),
+            split_last: (1.0, Vec2::ZERO),
+            split_resets: 0,
+            dist_info: None,
+            flatten: false,
+            normalize: true,
+            view: View::Stack,
+            stack_view: ImageView::new(),
+            layout: Layout::Auto,
+            live_mode: LiveMode::Off,
+            live_label: None,
+            frame_view: ImageView::new(),
+            stack: None,
+            stack_info: String::new(),
+            job: Job::None,
+            status: tr(
+                "フォルダを開いてください（ウィンドウへのドラッグ＆ドロップも可）",
+                "Open a folder (or drop it onto the window)",
+            )
+            .into(),
+            progress: 0.0,
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thumb_size: 120.0,
+            thumb_stf: None,
+            filter_stf: std::collections::HashMap::new(),
+            hot_map: Arc::new(Vec::new()),
+            show_only_rejected: false,
+            analyzed: 0,
+            save_name: String::new(),
+            mosaic_auto_checked: false,
+            scroll_to_sel: false,
+            scroll_to_top: None,
+            stack_exp: 0.0,
+            stack_subs: 0,
+            stack_method: String::new(),
+            individual_stretch: false,
+            accept_all: false,
+            neutral_bg: true,
+            thumb_cols: 1,
+            snr_weight: true,
+            drizzle: false,
+            last_settings: String::new(),
+            found: None,
+            append_mode: false,
+            comet_mode: false,
+            comet_marks: Default::default(),
+            comet_mask_r: 60.0,
+            comet_results: None,
+            comet_view: 2,
+            preview_tx: None,
+            settings_checked: std::time::Instant::now(),
+        };
+        app.load_settings();
+        {
+            let log = settings_path().with_file_name("SmartFITSStacker.log");
+            if let Some(f) = fitstack_core::gpu::set_log_file(&log) {
+                let _ = CRASH_LOG.set(f);
+            }
+            fitstack_core::gpu::log(&format!("{APP_NAME} {} start", env!("CARGO_PKG_VERSION")));
+            // a panic aborts the process (panic = "abort"): write where it happened first
+            std::panic::set_hook(Box::new(|info| {
+                let th = std::thread::current();
+                fitstack_core::gpu::log(&format!("PANIC in thread {}: {info}", th.name().unwrap_or("?")));
+            }));
+            let gn = app.gpu_name.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = gn.set(fitstack_core::gpu::info());
+                ctx.request_repaint();
+            });
+        }
+        if !app.folder_text.is_empty() && std::env::args().nth(1).is_none() {
+            // last folder from the settings: only put it in the path box (a big folder takes a
+            // while to analyse; "Reload" opens it)
+            app.status = trf!(
+                "前回のフォルダ: {}（［再読込］で開きます）",
+                "Last folder: {} (press [Reload] to open it)",
+                app.folder_text
+            );
+        } else if !app.folder_text.is_empty() {
+            // a folder (or file) given on the command line
+            let p = PathBuf::from(&app.folder_text);
+            if p.is_dir() {
+                app.open_paths(list_fits(&p), &cc.egui_ctx);
+            } else if p.is_file() {
+                app.open_paths(vec![p], &cc.egui_ctx);
+            } else {
+                app.status = trf!(
+                    "前回のフォルダが見つかりません: {}",
+                    "Last folder not found: {}",
+                    app.folder_text
+                );
+            }
+        }
+        app
+    }
+
+    fn snapshot_settings(&self) -> Settings {
+        Settings {
+            min_star_ratio: Some(self.th.min_star_ratio),
+            max_fwhm_ratio: Some(self.th.max_fwhm_ratio),
+            min_transparency: Some(self.th.min_transparency),
+            max_bg_rise: Some(self.th.max_bg_rise),
+            max_ell: Some(self.th.max_ell),
+            max_cloud: Some(self.th.max_cloud),
+            max_haze: Some(self.th.max_haze),
+            max_noise: Some(self.th.max_noise),
+            min_local_tr: Some(self.th.min_local_tr),
+            superpixel: Some(self.debayer == DebayerMode::SuperPixel),
+            kappa: Some(self.kappa),
+            sigma_clip: Some(self.sigma_clip),
+            cfa: Some(self.cfa_sel.key().into()),
+            detect_sigma: Some(self.detect_sigma),
+            hot_fix: Some(self.hot_fix),
+            distortion: Some(self.distortion_on),
+            low_memory: Some(self.low_memory),
+            gpu: Some(self.use_gpu),
+            flatten: Some(self.flatten),
+            normalize: Some(self.normalize),
+            thumb_size: Some(self.thumb_size),
+            snr_weight: Some(self.snr_weight),
+            accept_all: Some(self.accept_all),
+            neutral_bg: Some(self.neutral_bg),
+            drizzle: Some(self.drizzle),
+            last_folder: (!self.folder_text.is_empty()).then(|| self.folder_text.clone()),
+            lang: Some(
+                if fitstack_core::i18n::english() {
+                    "en"
+                } else {
+                    "ja"
+                }
+                .into(),
+            ),
+            layout: Some(
+                match self.layout {
+                    Layout::Auto => "auto",
+                    Layout::Split => "split",
+                    Layout::Single => "single",
+                }
+                .into(),
+            ),
+            live: Some(
+                match self.live_mode {
+                    LiveMode::Off => "off",
+                    LiveMode::Sec1 => "1s",
+                    LiveMode::Every => "all",
+                }
+                .into(),
+            ),
+        }
+    }
+
+    fn load_settings(&mut self) {
+        let Ok(txt) = std::fs::read_to_string(settings_path()) else {
+            return;
+        };
+        let Ok(st) = serde_json::from_str::<Settings>(&txt) else {
+            return;
+        };
+        let d = Thresholds::default();
+        self.th = Thresholds {
+            min_star_ratio: st.min_star_ratio.unwrap_or(d.min_star_ratio),
+            max_fwhm_ratio: st.max_fwhm_ratio.unwrap_or(d.max_fwhm_ratio),
+            min_transparency: st.min_transparency.unwrap_or(d.min_transparency),
+            max_bg_rise: st.max_bg_rise.unwrap_or(d.max_bg_rise),
+            max_ell: st.max_ell.unwrap_or(d.max_ell),
+            max_cloud: st.max_cloud.unwrap_or(d.max_cloud),
+            max_haze: st.max_haze.unwrap_or(d.max_haze),
+            max_noise: st.max_noise.unwrap_or(d.max_noise),
+            min_local_tr: st.min_local_tr.unwrap_or(d.min_local_tr),
+        };
+        if let Some(v) = st.superpixel {
+            self.debayer = if v {
+                DebayerMode::SuperPixel
+            } else {
+                DebayerMode::Bilinear
+            };
+        }
+        if let Some(v) = st.kappa {
+            self.kappa = v;
+        }
+        if let Some(v) = &st.live {
+            self.live_mode = match v.as_str() {
+                "1s" => LiveMode::Sec1,
+                "all" => LiveMode::Every,
+                _ => LiveMode::Off,
+            };
+        }
+        if let Some(v) = &st.layout {
+            self.layout = match v.as_str() {
+                "split" => Layout::Split,
+                "single" => Layout::Single,
+                _ => Layout::Auto,
+            };
+        }
+        if let Some(v) = st.sigma_clip {
+            self.sigma_clip = v;
+        }
+        if let Some(v) = &st.cfa {
+            self.cfa_sel = CfaSel::from_key(v);
+        }
+        if let Some(v) = st.detect_sigma {
+            self.detect_sigma = v;
+        }
+        if let Some(v) = st.hot_fix {
+            self.hot_fix = v;
+        }
+        if let Some(v) = st.distortion {
+            self.distortion_on = v;
+        }
+        if let Some(v) = st.low_memory {
+            self.low_memory = v;
+        }
+
+        if let Some(v) = st.gpu {
+            self.use_gpu = v;
+        }
+        if let Some(v) = st.flatten {
+            self.flatten = v;
+        }
+        if let Some(v) = st.normalize {
+            self.normalize = v;
+        }
+        if let Some(v) = st.thumb_size {
+            self.thumb_size = v;
+        }
+        if let Some(v) = st.snr_weight {
+            self.snr_weight = v;
+        }
+        if let Some(v) = st.accept_all {
+            self.accept_all = v;
+        }
+        if let Some(v) = st.neutral_bg {
+            self.neutral_bg = v;
+        }
+        if let Some(v) = st.drizzle {
+            self.drizzle = v;
+        }
+        if self.folder_text.is_empty() {
+            if let Some(f) = st.last_folder {
+                self.folder_text = f;
+            }
+        }
+        self.last_settings =
+            serde_json::to_string_pretty(&self.snapshot_settings()).unwrap_or_default();
+    }
+
+    /// Write settings when anything changed (cheap: small JSON compared every frame).
+    fn save_settings_if_changed(&mut self) {
+        let Ok(txt) = serde_json::to_string_pretty(&self.snapshot_settings()) else {
+            return;
+        };
+        if txt != self.last_settings {
+            let p = settings_path();
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if std::fs::write(&p, &txt).is_ok() {
+                self.last_settings = txt;
+            }
+        }
+    }
+
+    /// Linear nucleus track in reference coordinates from the marked frames.
+    fn comet_track(&self) -> Option<CometTrack> {
+        let pts: Vec<(f64, f64, f64)> = self
+            .comet_marks
+            .iter()
+            .filter_map(|(&i, &(x, y))| {
+                let f = self.frames.get(i)?;
+                let t = frame_time(f.info.as_ref()?)?;
+                let (xr, yr) = f.align?.t.apply(x, y);
+                Some((t, xr, yr))
+            })
+            .collect();
+        if pts.len() < 2 {
+            return None;
+        }
+        CometTrack::fit(&pts)
+    }
+
+    /// Predicted nucleus position (frame full-res px) of frame i.
+    fn comet_pos_in_frame(&self, tr: &CometTrack, i: usize) -> Option<(f64, f64)> {
+        let f = &self.frames[i];
+        let t = frame_time(f.info.as_ref()?)?;
+        let p = tr.at(t);
+        Some(f.align?.t.inverse().apply(p.0, p.1))
+    }
+
+    fn update_frame_marks(&mut self) {
+        self.frame_view.marks.clear();
+        if !self.comet_mode {
+            return;
+        }
+        let Some(i) = self.selected else { return };
+        if let Some(&(x, y)) = self.comet_marks.get(&i) {
+            self.frame_view.marks.push((x, y, 8.0, Color32::YELLOW));
+        }
+        if let Some(tr) = self.comet_track() {
+            if let Some((x, y)) = self.comet_pos_in_frame(&tr, i) {
+                self.frame_view.marks.push((
+                    x,
+                    y,
+                    self.comet_mask_r,
+                    Color32::from_rgb(80, 200, 255),
+                ));
+            }
+        }
+    }
+
+    fn start_comet_mark(&mut self, i: usize, x: f64, y: f64, ctx: &egui::Context) {
+        let path = self.frames[i].path.clone();
+        let choice = self.cfa_sel.choice();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = refine_nucleus(&path, choice, x, y);
+            let _ = tx.send(Msg::CometMark(i, path, r, (x, y)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn show_comet_result(&mut self, which: usize, ctx: &egui::Context) {
+        let Some(rs) = self.comet_results.clone() else {
+            return;
+        };
+        self.comet_view = which;
+        let res = rs[which].clone();
+        let (rgba, dw, dh) = stack_preview(&res);
+        self.stack_view.set(ctx, "stack", &rgba, dw, dh, false);
+        self.stack_view.full_w = res.w;
+        self.stack_view.full_h = res.h;
+        if self.stack_view.crop.is_none() {
+            self.stack_view.crop = Some(auto_crop(&res, false));
+        }
+        self.stack = Some(res);
+    }
+
+    fn frame_gain(&self, f: &FrameEntry) -> f32 {
+        // exposure: transparency is measured per second, the pixel values are not - a 10 s sub
+        // must be scaled up 6x to match a 60 s reference
+        let rexp = self
+            .ref_idx
+            .and_then(|r| self.frames[r].info.as_ref())
+            .map(|r| r.exptime)
+            .unwrap_or(1.0);
+        let e = f
+            .info
+            .as_ref()
+            .map(|i| (rexp / i.exptime.max(1e-6)) as f32)
+            .unwrap_or(1.0);
+        // transparency is judged within the frame's filter; the scale to the reference also needs
+        // the ratio between filters (LP passes far less starlight than IRCUT)
+        let fr = if f.verdict.filter_ratio > 0.0 {
+            f.verdict.filter_ratio
+        } else {
+            1.0
+        };
+        let tr = (f.verdict.transparency * fr).max(0.01);
+        // a stacked file may be scaled differently by the program that made it (e.g. Seestar
+        // stacks are ~3x the sub level): always bring it to the sub scale, with a wide range
+        let stacked = f.info.as_ref().map(|i| i.n_sub > 1).unwrap_or(false);
+        if stacked || f.verdict.filter_ratio > 0.0 {
+            (e / tr).clamp(0.02, 50.0)
+        } else if self.normalize {
+            e * (1.0 / tr).clamp(0.5, 2.0)
+        } else {
+            e
+        }
+    }
+
+    /// Stacking weight: SNR-based ((σ_ref/σ_eff)², includes the benefit of stacked inputs and of
+    /// longer exposures) or, when off, the exposure it holds (subs × exposure, in reference subs).
+    fn frame_weight(&self, f: &FrameEntry) -> f32 {
+        let Some(info) = f.info.as_ref() else {
+            return 0.0;
+        };
+        let rexp = self
+            .ref_idx
+            .and_then(|r| self.frames[r].info.as_ref())
+            .map(|r| r.exptime)
+            .unwrap_or(info.exptime);
+        if !self.snr_weight {
+            return info.n_sub as f32 * (info.exptime / rexp.max(1e-6)) as f32;
+        }
+        let rnoise = self
+            .ref_idx
+            .and_then(|r| self.frames[r].info.as_ref())
+            .map(|r| r.noise)
+            .unwrap_or(info.noise);
+        let eff = (info.noise * self.frame_gain(f)).max(1e-9);
+        ((rnoise / eff).powi(2)).clamp(0.02, 500.0)
+    }
+
+    fn busy(&self) -> bool {
+        self.job != Job::None
+    }
+
+    /// Add files to the current set (only the new ones are analysed), then re-align everything.
+    fn add_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        if self.frames.is_empty() {
+            self.open_paths(paths, ctx);
+            return;
+        }
+        let have: std::collections::HashSet<PathBuf> =
+            self.frames.iter().map(|f| f.path.clone()).collect();
+        let mut new: Vec<PathBuf> = paths.into_iter().filter(|p| !have.contains(p)).collect();
+        new.sort();
+        if new.is_empty() {
+            self.status = tr(
+                "追加するファイルはありません（すべて読込済み）",
+                "Nothing to add (all files are already loaded)",
+            )
+            .into();
+            return;
+        }
+        let start = self.frames.len();
+        for p in new {
+            self.frames.push(FrameEntry {
+                name: p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                path: p,
+                info: None,
+                err: None,
+                thumb: Vec::new(),
+                tw: 0,
+                th: 0,
+                tex: None,
+                align: None,
+                verdict: Verdict::default(),
+                manual: Manual::Auto,
+                dup: false,
+                note: None,
+                note_stacked: false,
+                dist: None,
+            });
+        }
+        self.append_mode = true;
+        self.stack = None;
+        self.stack_view.clear();
+        self.analyzed = start;
+        let idx: Vec<usize> = (start..self.frames.len()).collect();
+        self.start_analyze_idx(idx, ctx);
+    }
+
+    /// Open files; while a folder is still being analysed or aligned, that is cancelled first and
+    /// the new files are opened when it has stopped.
+    fn request_open(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if matches!(self.job, Job::Analyze | Job::Align) && !paths.is_empty() {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.pending_open = Some(paths);
+            self.status = tr("読み込みを中止して開き直します…", "Stopping the current folder, then opening…").into();
+            return;
+        }
+        self.open_paths(paths, ctx);
+    }
+
+    /// After a cancelled analysis/alignment: open what was asked for meanwhile. True if it did.
+    fn open_pending(&mut self, ctx: &egui::Context) -> bool {
+        match self.pending_open.take() {
+            Some(p) => {
+                self.job = Job::None;
+                self.open_paths(p, ctx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if self.busy() || paths.is_empty() {
+            if paths.is_empty() {
+                self.status = tr("FITSファイルが見つかりません (.fit/.fits/.fts)。__MACOSX フォルダはmacの付属情報なので、その外の同名フォルダを開いてください", "No FITS files found (.fit/.fits/.fts). __MACOSX only holds Mac metadata: open the folder of the same name outside it").into();
+            }
+            return;
+        }
+        if let Some(d) = paths[0].parent() {
+            self.folder_text = d.display().to_string();
+            self.save_name = d.join("SFStacker_result.fits").display().to_string();
+        }
+        self.frames = paths
+            .iter()
+            .map(|p| FrameEntry {
+                path: p.clone(),
+                name: p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                info: None,
+                err: None,
+                thumb: Vec::new(),
+                tw: 0,
+                th: 0,
+                tex: None,
+                align: None,
+                verdict: Verdict::default(),
+                manual: Manual::Auto,
+                dup: false,
+                note: None,
+                note_stacked: false,
+                dist: None,
+            })
+            .collect();
+        self.ref_idx = None;
+        self.selected = None;
+        self.thumb_stf = None;
+        self.comet_marks.clear();
+        self.comet_results = None;
+        self.stack = None;
+        self.stack_view.clear();
+        self.stack_view.crop = None;
+        self.stack_view.marks.clear();
+        self.stack_info.clear();
+        self.stack_geo.clear();
+        // the selected-frame view still showed the previous folder's image
+        self.frame_view.clear();
+        self.frame_view.marks.clear();
+        self.frame_view.clicked = None;
+        self.dist_info = None;
+        self.analyzed = 0;
+        self.mosaic_auto_checked = false;
+        self.append_mode = false;
+        let idx: Vec<usize> = (0..self.frames.len()).collect();
+        self.start_analyze_idx(idx, ctx);
+    }
+
+    fn start_analyze_idx(&mut self, idx: Vec<usize>, ctx: &egui::Context) {
+        self.job = Job::Analyze;
+        self.cancel.store(false, Ordering::Relaxed);
+        let paths: Vec<(usize, PathBuf)> = idx
+            .iter()
+            .map(|&i| (i, self.frames[i].path.clone()))
+            .collect();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        let choice = self.cfa_sel.choice();
+        let sigma = self.detect_sigma;
+        std::thread::spawn(move || {
+            // limit parallelism by frame size (memory)
+            let px = fits::read_header(&paths[0].1)
+                .ok()
+                .map(|(h, _)| {
+                    (h.get_i64("NAXIS1").unwrap_or(1) * h.get_i64("NAXIS2").unwrap_or(1)) as usize
+                })
+                .unwrap_or(4_000_000);
+            let per = px * 4 * 4; // bytes per frame in flight (approx)
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let nthreads = (6_000_000_000usize / per.max(1)).clamp(1, cores);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nthreads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                paths.par_iter().for_each(|(i, p)| {
+                    let i = *i;
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let r = analyze_frame(p, choice, sigma);
+                    let _ = tx.send(Msg::Analyzed(i, Box::new(r)));
+                    ctx.request_repaint();
+                });
+            });
+            let _ = tx.send(Msg::AnalyzeDone);
+            ctx.request_repaint();
+        });
+    }
+
+    fn infos(&self) -> Vec<Option<FrameInfo>> {
+        self.frames.iter().map(|f| f.info.clone()).collect()
+    }
+
+    fn start_align(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.ref_idx else { return };
+        self.job = Job::Align;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.status = tr("位置合わせ中…", "Aligning…").into();
+        let infos = self.infos();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        let mosaic = self.mosaic;
+        let dist_on = self.distortion_on;
+        std::thread::spawn(move || {
+            let n = infos.len();
+            let res = align_all(
+                &infos,
+                r,
+                mosaic,
+                &|d, t| {
+                    let _ = tx.send(Msg::Progress(
+                        d as f32 / t.max(1) as f32,
+                        trf!("位置合わせ {d}/{n}", "Aligning {d}/{n}"),
+                    ));
+                    ctx.request_repaint();
+                },
+                &cancel,
+            );
+            let mut dists = vec![None; n];
+            let mut info = None;
+            let mut res = res;
+            if dist_on && !cancel.load(Ordering::Relaxed) {
+                if let Some(rf) =
+                    fitstack_core::distortion::refine(&infos, &res, r, true, &|p, m| {
+                        let _ = tx.send(Msg::Progress(p, m.to_string()));
+                        ctx.request_repaint();
+                    })
+                {
+                    info = Some(trf!(
+                        "歪み補正: 残差 {:.2}→{:.2}px（最大 {:.1}px 補正）",
+                        "Distortion correction: residual {:.2}→{:.2} px (max {:.1} px)",
+                        rf.shared.rms_before,
+                        rf.shared.rms_after,
+                        rf.shared.max_shift
+                    ));
+                    res = rf.aligns;
+                    dists = rf.per_frame;
+                }
+            }
+            let _ = tx.send(Msg::Aligned(res, dists, info));
+            ctx.request_repaint();
+        });
+    }
+
+    fn reevaluate(&mut self) {
+        let Some(r) = self.ref_idx else { return };
+        let infos = self.infos();
+        let aligns: Vec<Option<AlignResult>> = self.frames.iter().map(|f| f.align).collect();
+        let v = evaluate(&infos, &aligns, r, &self.th, self.mosaic);
+        let all = self.accept_all;
+        for (f, mut v) in self.frames.iter_mut().zip(v) {
+            if all && f.info.is_some() && f.align.is_some() {
+                // keep the metrics for the tooltip, drop the automatic rejection
+                v.ok = true;
+                v.reasons.clear();
+            }
+            f.verdict = v;
+        }
+    }
+
+    /// Mixed sessions or stacked inputs -> stretch each thumbnail individually.
+    fn auto_individual(&self) -> bool {
+        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_ref()).collect();
+        if infos.iter().any(|i| i.n_sub > 1) {
+            return true;
+        }
+        let mut nights: Vec<String> = infos
+            .iter()
+            .filter_map(|i| i.date_obs.as_ref().map(|d| d.chars().take(10).collect()))
+            .collect();
+        nights.sort();
+        nights.dedup();
+        nights.len() > 1
+    }
+
+    fn rebuild_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.ref_idx else { return };
+        let rf = &self.frames[r];
+        if rf.thumb.is_empty() {
+            return;
+        }
+        let n = rf.tw * rf.th;
+        let stf = stretch::auto_stf(&rf.thumb, n, 3, true, 0.22);
+        self.thumb_stf = if self.individual_stretch {
+            None
+        } else {
+            Some(stf)
+        };
+        // one shared stretch per filter, from the best frame of that filter
+        let ref_filter = rf.info.as_ref().and_then(|i| i.filter.clone());
+        let mut best: std::collections::HashMap<Option<String>, usize> =
+            std::collections::HashMap::new();
+        for (i, f) in self.frames.iter().enumerate() {
+            let Some(info) = f.info.as_ref() else {
+                continue;
+            };
+            if f.thumb.is_empty() || info.filter == ref_filter {
+                continue;
+            }
+            let e = best.entry(info.filter.clone()).or_insert(i);
+            if fitstack_core::pipeline::quality_score(info)
+                > fitstack_core::pipeline::quality_score(self.frames[*e].info.as_ref().unwrap())
+            {
+                *e = i;
+            }
+        }
+        self.filter_stf = best
+            .into_iter()
+            .map(|(k, i)| {
+                let f = &self.frames[i];
+                (k, stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22))
+            })
+            .collect();
+        let indiv = self.individual_stretch;
+        let fstf = self.filter_stf.clone();
+        for (i, f) in self.frames.iter_mut().enumerate() {
+            if f.thumb.is_empty() {
+                continue;
+            }
+            let own = f
+                .info
+                .as_ref()
+                .and_then(|x| fstf.get(&x.filter).copied())
+                .unwrap_or(stf);
+            let stf = if indiv {
+                stretch::auto_stf(&f.thumb, f.tw * f.th, 3, false, 0.22)
+            } else {
+                own
+            };
+            let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf);
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
+            f.tex = Some(ctx.load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
+        }
+    }
+
+    fn set_reference(&mut self, i: usize, ctx: &egui::Context) {
+        if self.busy() || self.frames[i].info.is_none() {
+            return;
+        }
+        self.ref_idx = Some(i);
+        self.rebuild_thumbs(ctx);
+        self.start_align(ctx);
+    }
+
+    /// Live view for the next stack (None when off): sends the frame being added and the
+    /// stretched image so far to the UI.
+    fn live_sink(&self, ctx: &egui::Context) -> Option<Arc<fitstack_core::live::Live>> {
+        use fitstack_core::live::{Live, LiveEvent};
+        let interval = match self.live_mode {
+            LiveMode::Off => return None,
+            LiveMode::Sec1 => 1.0,
+            LiveMode::Every => 0.0,
+        };
+        let tx = std::sync::Mutex::new(self.tx.clone());
+        let ctx = ctx.clone();
+        Some(Arc::new(Live {
+            interval,
+            sink: Box::new(move |ev| {
+                let msg = match ev {
+                    LiveEvent::Frame(p) => Msg::LiveFrame(p),
+                    LiveEvent::Image { w, h, planes, data, done, total, pass, passes } => {
+                        let stf = fitstack_core::live::live_stf(&data, w * h, planes);
+                        let rgba = stretch::to_rgba8(&data, w, h, planes, &stf);
+                        let label = if passes > 1 {
+                            trf!("途中経過  パス{}/{}  {}/{}枚", "In progress  pass {}/{}  {}/{} frames", pass + 1, passes, done, total)
+                        } else {
+                            trf!("途中経過  {}/{}枚", "In progress  {}/{} frames", done, total)
+                        };
+                        Msg::LiveImage(rgba, w, h, label)
+                    }
+                };
+                let _ = tx.lock().unwrap().send(msg);
+                ctx.request_repaint();
+            }),
+        }))
+    }
+
+    /// Show the current stack result again (or nothing) after a live view that did not finish.
+    fn restore_stack_view(&mut self, ctx: &egui::Context) {
+        if self.comet_results.is_some() {
+            let which = self.comet_view;
+            self.show_comet_result(which, ctx);
+        } else if let Some(res) = self.stack.clone() {
+            let (rgba, dw, dh) = stack_preview(&res);
+            self.stack_view.set(ctx, "stack", &rgba, dw, dh, true);
+            self.stack_view.full_w = res.w;
+            self.stack_view.full_h = res.h;
+            self.stack_view.crop = Some(self.crop_for(&res));
+        } else {
+            self.stack_view.clear();
+        }
+    }
+
+    fn start_preview(&mut self, i: usize, ctx: &egui::Context) {
+        let path = self.frames[i].path.clone();
+        let choice = self.cfa_sel.choice();
+        let filt = self.frames[i].info.as_ref().map(|x| x.filter.clone());
+        let stf = self.thumb_stf.map(|s| {
+            filt.and_then(|k| self.filter_stf.get(&k).copied())
+                .unwrap_or(s)
+        });
+        if self.preview_tx.is_none() {
+            let (jtx, jrx) = channel::<PreviewJob>();
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                while let Ok(mut job) = jrx.recv() {
+                    // skip requests that were overtaken while the previous one was loading
+                    while let Ok(newer) = jrx.try_recv() {
+                        job = newer;
+                    }
+                    let Ok((img, cfa)) = load_raw(&job.path, job.choice) else {
+                        continue;
+                    };
+                    let (data, w, h, planes) = if let Some(c) = cfa {
+                        let (d, w, h) = cfa::superpixel(&img.data, img.w, img.h, c);
+                        (d, w, h, 3)
+                    } else {
+                        (img.data, img.w, img.h, img.planes.min(3))
+                    };
+                    let (d, dw, dh) = stretch::downsample(&data, w, h, planes, 2048);
+                    let stf = job
+                        .stf
+                        .unwrap_or_else(|| stretch::auto_stf(&d, dw * dh, planes, false, 0.22));
+                    let rgba = stretch::to_rgba8(&d, dw, dh, planes, &stf);
+                    let _ = tx.send(Msg::Preview(job.i, job.path, rgba, dw, dh));
+                    ctx.request_repaint();
+                }
+            });
+            self.preview_tx = Some(jtx);
+        }
+        if let Some(t) = &self.preview_tx {
+            let _ = t.send(PreviewJob {
+                i,
+                path,
+                choice,
+                stf,
+            });
+        }
+    }
+
+    /// Default crop of a result (usual auto crop).
+    fn crop_for(&self, res: &StackResult) -> [f32; 4] {
+        auto_crop(res, self.mosaic)
+    }
+
+    /// Crop to the area every stacked frame covers.
+    fn common_crop(&self, res: &StackResult) -> Option<[f32; 4]> {
+        let (x, y, w, h) = fitstack_core::pipeline::common_rect(
+            &self.stack_geo,
+            &res.canvas_to_ref,
+            res.w,
+            res.h,
+        )?;
+        Some([x as f32, y as f32, (x + w) as f32, (y + h) as f32])
+    }
+
+    fn start_stack(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.ref_idx else { return };
+        let Some(rf) = self.frames[r].info.clone() else {
+            return;
+        };
+        let frames: Vec<StackFrame> = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .map(|f| {
+                let info = f.info.as_ref().unwrap();
+                StackFrame {
+                    path: f.path.clone(),
+                    cfa: info.cfa,
+                    t: f.align.unwrap().t,
+                    chan_bg: info.chan_bg,
+                    gain: self.frame_gain(f),
+                    w: info.w,
+                    h: info.h,
+                    group: f.verdict.group,
+                    weight: self.frame_weight(f),
+                    level: [[0.0; 7]; 3],
+                    dist: f.dist.clone(),
+                    mask: None,
+                    bgcorr: None,
+                    valid: info.valid,
+                }
+            })
+            .collect();
+        if frames.is_empty() {
+            self.status = tr("採用フレームがありません", "No frames are included").into();
+            return;
+        }
+        let opts = StackOpts {
+            kappa: self.kappa,
+            sigma_clip: self.sigma_clip,
+            debayer: self.debayer,
+            mosaic: self.mosaic,
+            hot: if self.hot_fix {
+                (*self.hot_map).clone()
+            } else {
+                Vec::new()
+            },
+            ref_bg: rf.chan_bg,
+            ref_w: rf.w,
+            ref_h: rf.h,
+            choice: self.cfa_sel.choice(),
+            flatten_bg: self.flatten,
+            low_memory: self.low_memory,
+            gpu: self.use_gpu,
+            drizzle: self.drizzle,
+            canvas: None,
+            live: self.live_sink(ctx),
+        };
+        fitstack_core::gpu::log(&format!(
+            "stack start: {} frames, live {}",
+            frames.len(),
+            match self.live_mode {
+                LiveMode::Off => "off",
+                LiveMode::Sec1 => "1s",
+                LiveMode::Every => "all",
+            }
+        ));
+        // frames through the reference filter (mixed IRCUT + LP sessions: stars are taken from these)
+        let rfilt = rf.filter.clone();
+        let filt: Vec<Option<String>> = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .map(|f| f.info.as_ref().and_then(|i| i.filter.clone()))
+            .collect();
+        let mut filters: Vec<Option<String>> = filt.clone();
+        filters.sort();
+        filters.dedup();
+        // reference filter first
+        filters.sort_by_key(|k| if *k == rfilt { 0 } else { 1 });
+        let mixed = filters.len() > 1 && filters[0] == rfilt;
+        let (subs, exp) = self.included_exposure();
+        self.stack_exp = exp;
+        self.stack_subs = subs;
+        // what the core actually does: kappa-sigma needs sigma clipping on and >= 3 frames
+        let mth = if self.sigma_clip && frames.len() >= 3 {
+            format!("KAPPA-SIGMA {:.1}", self.kappa)
+        } else {
+            "WEIGHTED-MEAN".into()
+        };
+        self.stack_method = if self.drizzle {
+            format!("DRIZZLE {mth}")
+        } else {
+            mth
+        };
+        self.stack_geo = frames
+            .iter()
+            .map(|f| fitstack_core::pipeline::GeoFrame {
+                t: f.t,
+                w: f.w,
+                h: f.h,
+                valid: f.valid,
+                dist: f.dist.clone(),
+            })
+            .collect();
+        self.job = Job::Stack;
+        self.cancel.store(false, Ordering::Relaxed);
+        // inputs for the global background-level solve (mosaic only)
+        // level solve (mosaic) and local background matching (always, except comet mode)
+        let do_levels = self.mosaic;
+        // (comet mode without a usable nucleus track falls back to a normal stack: match it too)
+        let comet_fallback = self.comet_mode && !self.mosaic && self.comet_track().is_none();
+        let level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)> =
+            if self.mosaic || !self.comet_mode || comet_fallback {
+                self.frames
+                    .iter()
+                    .filter(|f| f.included())
+                    .map(|f| {
+                        (
+                            f.info.clone().unwrap(),
+                            f.align.unwrap().t,
+                            self.frame_gain(f),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let anchor = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .position(|f| Some(&f.path) == self.ref_idx.map(|r| &self.frames[r].path))
+            .unwrap_or(0);
+        // comet: star-aligned frames with the nucleus masked + nucleus-aligned frames
+        let comet = if self.comet_mode && !self.mosaic {
+            self.comet_track().map(|tr| {
+                let tref = frame_time(&rf).unwrap_or(0.0);
+                let pref = tr.at(tref);
+                let inc: Vec<usize> = (0..self.frames.len())
+                    .filter(|&i| self.frames[i].included())
+                    .collect();
+                let mut stars = frames.clone();
+                let mut cometf = frames.clone();
+                for (k, &i) in inc.iter().enumerate() {
+                    let t = self.frames[i]
+                        .info
+                        .as_ref()
+                        .and_then(frame_time)
+                        .unwrap_or(tref);
+                    let p = tr.at(t);
+                    stars[k].mask = self
+                        .comet_pos_in_frame(&tr, i)
+                        .map(|(x, y)| (x, y, self.comet_mask_r as f64));
+                    cometf[k].t =
+                        fitstack_core::align::Affine::translate(pref.0 - p.0, pref.1 - p.1)
+                            .compose(&cometf[k].t);
+                }
+                (stars, cometf)
+            })
+        } else {
+            None
+        };
+        if self.comet_mode && comet.is_none() {
+            self.status = if self.mosaic {
+                tr(
+                    "彗星モードはモザイクでは使えません（通常スタックします）",
+                    "Comet mode does not work with mosaics (stacking normally)",
+                )
+                .into()
+            } else {
+                tr("彗星モード: 核の位置を2枚以上のフレームで指定してください（通常スタックします）", "Comet mode: mark the nucleus in 2 or more frames (stacking normally)").into()
+            };
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        let neutral = self.neutral_bg;
+        let mut frames = frames;
+        if let Some((stars, cometf)) = comet {
+            let ref_bg = opts.ref_bg;
+            std::thread::spawn(move || {
+                let r = (|| -> Result<[StackResult; 3], String> {
+                    let s1 = stack(
+                        &stars,
+                        &opts,
+                        &|p, m| {
+                            let _ = tx.send(Msg::Progress(
+                                p * 0.5,
+                                trf!("星基準 {m}", "Star-aligned {m}"),
+                            ));
+                            ctx.request_repaint();
+                        },
+                        &cancel,
+                    )?;
+                    let s2 = stack(
+                        &cometf,
+                        &opts,
+                        &|p, m| {
+                            let _ = tx.send(Msg::Progress(
+                                0.5 + p * 0.45,
+                                trf!("彗星基準 {m}", "Comet-aligned {m}"),
+                            ));
+                            ctx.request_repaint();
+                        },
+                        &cancel,
+                    )?;
+                    let _ = tx.send(Msg::Progress(0.97, tr("合成中…", "Compositing…").into()));
+                    let s3 = comet_composite(&s1, &s2, ref_bg);
+                    let mut out = [s1, s2, s3];
+                    if neutral {
+                        for r in out.iter_mut() {
+                            fitstack_core::pipeline::neutralize_background(r);
+                        }
+                    }
+                    Ok(out)
+                })();
+                let _ = tx.send(Msg::CometDone(r));
+                ctx.request_repaint();
+            });
+            return;
+        }
+        std::thread::spawn(move || {
+            if !level_in.is_empty() {
+                // the level solve and local background matching run over all filters together:
+                // tried per filter (0.6.19 review), the merged M42 IRCUT+LP sky came out less flat
+                let items: Vec<LevelInput> = level_in
+                    .iter()
+                    .map(|(i, t, g)| LevelInput {
+                        info: i,
+                        t: *t,
+                        gain: *g,
+                    })
+                    .collect();
+                if do_levels {
+                    let lv = solve_levels(&items, anchor, &|p, m| {
+                        let _ = tx.send(Msg::Progress(p * 0.05, m.to_string()));
+                        ctx.request_repaint();
+                    });
+                    for (f, l) in frames.iter_mut().zip(lv) {
+                        f.level = l;
+                    }
+                }
+                if items.len() == frames.len() {
+                    let lvs: Vec<[[f32; 7]; 3]> = frames.iter().map(|f| f.level).collect();
+                    let wts: Vec<f32> = frames.iter().map(|f| f.weight).collect();
+                    let t0 = std::time::Instant::now();
+                    let corr =
+                        fitstack_core::pipeline::local_normalize(&items, &lvs, &wts, &|p, m| {
+                            let _ = tx.send(Msg::Progress(0.05 + p * 0.01, m.to_string()));
+                            ctx.request_repaint();
+                        });
+                    let mut mx = 0f32;
+                    for (f, c) in frames.iter_mut().zip(corr) {
+                        if let Some(c) = &c {
+                            for ch in 0..3 {
+                                mx = c.v[ch].iter().fold(mx, |a, &b| a.max(b.abs()));
+                            }
+                        }
+                        f.bgcorr = c.map(Arc::new);
+                    }
+                    fitstack_core::gpu::log(&format!(
+                        "local background matching {:.2}s, max correction {:.2e}",
+                        t0.elapsed().as_secs_f64(),
+                        mx
+                    ));
+                }
+            }
+            // mixed filters (IRCUT + LP): each filter is stacked on its own onto one canvas and the
+            // stacks are combined (nebula from all, stars from the reference filter)
+            let res = if mixed {
+                let (cw, ch, c2r) = fitstack_core::pipeline::canvas_for(&frames, &opts);
+                let o2 = StackOpts {
+                    canvas: Some((cw, ch, c2r)),
+                    ..opts
+                };
+                let nf = filters.len() as f32;
+                let mut parts: Vec<(StackResult, f32)> = Vec::new();
+                let mut err = None;
+                for (k, key) in filters.iter().enumerate() {
+                    let sub: Vec<StackFrame> = frames
+                        .iter()
+                        .zip(&filt)
+                        .filter(|(_, f)| *f == key)
+                        .map(|(f, _)| f.clone())
+                        .collect();
+                    let wsum: f32 = sub.iter().map(|f| f.weight).sum();
+                    let name = key
+                        .clone()
+                        .unwrap_or_else(|| tr("フィルターなし", "No filter").into());
+                    match stack(
+                        &sub,
+                        &o2,
+                        &|p, m| {
+                            let _ = tx.send(Msg::Progress(
+                                (k as f32 + p) / nf * 0.97,
+                                format!("{name} {m}"),
+                            ));
+                            ctx.request_repaint();
+                        },
+                        &cancel,
+                    ) {
+                        Ok(r) => parts.push((r, wsum)),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => {
+                        let _ = tx.send(Msg::Progress(
+                            0.98,
+                            tr(
+                                "フィルター別スタックを合成中…",
+                                "Merging the per-filter stacks…",
+                            )
+                            .into(),
+                        ));
+                        ctx.request_repaint();
+                        let mut it = parts.into_iter();
+                        let (p0, w0) = it.next().unwrap();
+                        let n_all = frames.len();
+                        let mut r =
+                            fitstack_core::pipeline::merge_filter_stacks(p0, w0, it.collect());
+                        r.n_frames = n_all;
+                        fitstack_core::gpu::log(&format!(
+                            "mixed filters: {} per-filter stacks merged",
+                            filters.len()
+                        ));
+                        Ok(r)
+                    }
+                }
+            } else {
+                stack(
+                    &frames,
+                    &opts,
+                    &|p, m| {
+                        let _ = tx.send(Msg::Progress(p, trf!("スタック中 {m}", "Stacking {m}")));
+                        ctx.request_repaint();
+                    },
+                    &cancel,
+                )
+            };
+            // background neutralization and the preview are done here, not on the UI thread
+            let res = res.map(|mut r| {
+                if neutral {
+                    let sky = fitstack_core::pipeline::neutralize_background(&mut r);
+                    fitstack_core::gpu::log(&format!("background neutralized: sky {sky:?}"));
+                }
+                let (rgba, dw, dh) = stack_preview(&r);
+                (r, rgba, dw, dh)
+            });
+            let _ = tx.send(Msg::StackDone(Box::new(res)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_save(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some(res) = self.stack.clone() else {
+            return;
+        };
+        let Some(r) = self.ref_idx else { return };
+        let rf = self.frames[r].info.clone().unwrap();
+        // totals of the frames that went into this result (recorded when the stack was started;
+        // the selection may have changed since)
+        let total_exp = self.stack_exp;
+        let ncomb = self.stack_subs;
+        let stack_method = if self.stack_method.is_empty() {
+            "KAPPA-SIGMA".to_string()
+        } else {
+            self.stack_method.clone()
+        };
+        let crop_r = self.stack_view.crop.map(|c| {
+            let x0 = (c[0].max(0.0).round() as usize).min(res.w.saturating_sub(1));
+            let y0 = (c[1].max(0.0).round() as usize).min(res.h.saturating_sub(1));
+            let x1 = (c[2].max(0.0).round() as usize).clamp(x0 + 1, res.w.max(x0 + 1));
+            let y1 = (c[3].max(0.0).round() as usize).clamp(y0 + 1, res.h.max(y0 + 1));
+            (x0, y0, x1 - x0, y1 - y0)
+        });
+        self.job = Job::Save;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<String, String> {
+                // uncropped: write the result itself (no canvas-sized copy)
+                let cropped;
+                let (data, w, h): (&[f32], usize, usize) = if let Some(rect) = crop_r {
+                    cropped = crop(&res, rect);
+                    (&cropped.0, cropped.1, cropped.2)
+                } else {
+                    (&res.data, res.w, res.h)
+                };
+                // normalise so that the brightest 0.01% maps to <=1 only if over range
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                // write to a temporary file next to the target, then replace the target in one step:
+                // an existing file is really overwritten (new timestamp), and a failed write never
+                // leaves a truncated file behind
+                let tmp = {
+                    let mut n = path
+                        .file_name()
+                        .map(|n| n.to_os_string())
+                        .unwrap_or_default();
+                    n.push(".sfs-tmp");
+                    path.with_file_name(n)
+                };
+                let written = if ext == "tif" || ext == "tiff" {
+                    fits::write_tiff16(&tmp, w, h, res.planes, &data)
+                } else {
+                    let mut extra: Vec<(String, String, bool)> = vec![
+                        ("NCOMBINE".into(), ncomb.to_string(), false),
+                        // EXPTIME = one sub (pixel values are an average), totals separately
+                        ("EXPTIME".into(), format!("{:.3}", rf.exptime), false),
+                        ("TOTALEXP".into(), format!("{total_exp:.3}"), false),
+                        ("LIVETIME".into(), format!("{total_exp:.3}"), false),
+                        (
+                            "CREATOR".into(),
+                            format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")),
+                            true,
+                        ),
+                        ("STACKMTH".into(), stack_method, true),
+                    ];
+                    if let Some(d) = &rf.date_obs {
+                        extra.push(("DATE-OBS".into(), d.clone(), true));
+                    }
+                    if let (Some(ra), Some(dec)) = (rf.ra, rf.dec) {
+                        extra.push(("RA".into(), format!("{ra:.6}"), false));
+                        extra.push(("DEC".into(), format!("{dec:.6}"), false));
+                    }
+                    if let Some(ins) = &rf.instrument {
+                        extra.push(("INSTRUME".into(), ins.clone(), true));
+                    }
+                    fits::write_fits_f32(&tmp, w, h, res.planes, &data, &extra)
+                };
+                if let Err(e) = written {
+                    // a partly written temporary file is not left behind
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(trf!(
+                        "{} に上書きできません（他のソフトで開いていませんか？）: {e}",
+                        "Cannot overwrite {} (is it open in another program?): {e}",
+                        path.display()
+                    ));
+                }
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                fitstack_core::gpu::log(&format!(
+                    "saved {} ({} bytes, {}x{})",
+                    path.display(),
+                    size,
+                    w,
+                    h
+                ));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64 + 9 * 3600)
+                    .unwrap_or(0);
+                Ok(trf!(
+                    "保存しました {:02}:{:02}:{:02}: {} ({}×{}, {} MB)",
+                    "Saved {:02}:{:02}:{:02}: {} ({}×{}, {} MB)",
+                    (now / 3600) % 24,
+                    (now / 60) % 60,
+                    now % 60,
+                    path.display(),
+                    w,
+                    h,
+                    size >> 20
+                ))
+            })();
+            if let Err(e) = &r {
+                fitstack_core::gpu::log(&format!("save failed: {e}"));
+            }
+            let _ = tx.send(Msg::Saved(r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_search(&mut self, root: PathBuf, ctx: &egui::Context) {
+        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_ref()).collect();
+        let Some(rf) = self.ref_idx.and_then(|r| self.frames[r].info.as_ref()) else {
+            self.status = tr("先にフォルダを読み込んでください", "Load a folder first").into();
+            return;
+        };
+        let targets: Vec<(f64, f64)> = infos.iter().filter_map(|i| Some((i.ra?, i.dec?))).collect();
+        if targets.is_empty() {
+            self.status = tr(
+                "FITSヘッダーに座標(RA/DEC)がないため検索できません",
+                "Cannot search: the FITS header has no coordinates (RA/DEC)",
+            )
+            .into();
+            return;
+        }
+        let fov = infos
+            .iter()
+            .filter_map(|i| i.scale_deg.map(|s| s * i.w.min(i.h) as f64))
+            .fold(f64::MAX, f64::min);
+        let fov = if fov.is_finite() && fov < 90.0 {
+            fov
+        } else {
+            1.0
+        };
+        let geom = (rf.w, rf.h);
+        let want_stacked = rf.n_sub > 1;
+        let mut skip: std::collections::HashSet<PathBuf> =
+            self.frames.iter().map(|f| f.path.clone()).collect();
+        skip.extend(
+            self.frames
+                .iter()
+                .filter_map(|f| f.path.file_name().map(PathBuf::from)),
+        );
+        self.job = Job::Search;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.status = trf!(
+            "{} 以下を検索中…（画角 {:.2}°）",
+            "Searching under {}… (field {:.2}°)",
+            root.display(),
+            fov
+        );
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let found = find_overlapping(
+                &root,
+                4,
+                &targets,
+                geom,
+                fov,
+                want_stacked,
+                &skip,
+                &|d, n| {
+                    let _ = tx.send(Msg::SearchProgress(d, n));
+                    ctx.request_repaint();
+                },
+                &cancel,
+            );
+            let _ = tx.send(Msg::Found(found));
+            ctx.request_repaint();
+        });
+    }
+
+    fn search_root_default(&self) -> PathBuf {
+        let cur = PathBuf::from(&self.folder_text);
+        cur.parent().map(|p| p.to_path_buf()).unwrap_or(cur)
+    }
+
+    fn found_window(&mut self, ctx: &egui::Context) {
+        let Some(groups) = self.found.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut add: Option<Vec<PathBuf>> = None;
+        egui::Window::new(tr("重なるFITS", "Overlapping FITS"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                if groups.is_empty() {
+                    ui.label(tr(
+                        "重なるFITSは見つかりませんでした",
+                        "No overlapping FITS found",
+                    ));
+                    return;
+                }
+                ui.label(tr(
+                    "追加するフォルダを選んでください（撮影中心が現在のフレームから画角の80%以内）",
+                    "Choose the folders to add (field centre within 80% of the field of view)",
+                ));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (dir, files, chk) in groups.iter_mut() {
+                            let dmin = files.iter().map(|f| f.dist_deg).fold(f64::MAX, f64::min);
+                            let obj = files
+                                .iter()
+                                .find_map(|f| f.object.clone())
+                                .unwrap_or_default();
+                            let dates: Vec<String> = {
+                                let mut d: Vec<String> = files
+                                    .iter()
+                                    .filter_map(|f| {
+                                        f.date.as_ref().map(|s| s.chars().take(10).collect())
+                                    })
+                                    .collect();
+                                d.sort();
+                                d.dedup();
+                                d
+                            };
+                            ui.checkbox(
+                                chk,
+                                trf!(
+                                    "{}  —  {}枚  {}  {}  （最近接 {:.2}°）",
+                                    "{}  —  {} frames  {}  {}  (nearest {:.2}°)",
+                                    dir.file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| dir.display().to_string()),
+                                    files.len(),
+                                    obj,
+                                    dates.join(", "),
+                                    dmin
+                                ),
+                            )
+                            .on_hover_text(dir.display().to_string());
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let n: usize = groups.iter().filter(|g| g.2).map(|g| g.1.len()).sum();
+                    if ui
+                        .add_enabled(
+                            n > 0,
+                            egui::Button::new(trf!(
+                                "選択した {n} 枚を追加",
+                                "Add the {n} selected frames"
+                            )),
+                        )
+                        .clicked()
+                    {
+                        add = Some(
+                            groups
+                                .iter()
+                                .filter(|g| g.2)
+                                .flat_map(|g| g.1.iter().map(|f| f.path.clone()))
+                                .collect(),
+                        );
+                    }
+                });
+            });
+        if let Some(p) = add {
+            self.found = None;
+            self.add_paths(p, ctx);
+        } else if !open {
+            self.found = None;
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Progress(p, s) => {
+                    self.progress = p;
+                    self.status = s;
+                }
+                Msg::Analyzed(i, r) => {
+                    self.analyzed += 1;
+                    let n = self.frames.len();
+                    self.progress = self.analyzed as f32 / n as f32;
+                    self.status = trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n);
+                    let f = &mut self.frames[i];
+                    match *r {
+                        Ok(mut info) => {
+                            f.thumb = std::mem::take(&mut info.thumb);
+                            f.tw = info.tw;
+                            f.th = info.th;
+                            f.info = Some(info);
+                            if let Some(stf) = &self.thumb_stf {
+                                let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, stf);
+                                let img =
+                                    egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
+                                f.tex = Some(ctx.load_texture(
+                                    format!("thumb{i}"),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            } else {
+                                // provisional stretch from this frame until reference is chosen
+                                let stf = stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22);
+                                self.thumb_stf = Some(stf);
+                                let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf);
+                                let img =
+                                    egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
+                                f.tex = Some(ctx.load_texture(
+                                    format!("thumb{i}"),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        Err(e) => f.err = Some(e),
+                    }
+                }
+                Msg::AnalyzeDone => {
+                    self.job = Job::None;
+                    if self.open_pending(ctx) {
+                        continue;
+                    }
+                    if self.cancel.load(Ordering::Relaxed) {
+                        self.status = tr("中止しました", "Cancelled").into();
+                        continue;
+                    }
+                    let infos = self.infos();
+                    // hot pixel map from frames sharing the most common geometry (single-plane
+                    // frames: CFA subs or mono; stacked RGB files have no hot-pixel candidates)
+                    let geo = {
+                        let mut cnt: std::collections::HashMap<(usize, usize), usize> =
+                            std::collections::HashMap::new();
+                        for f in infos.iter().flatten().filter(|f| f.planes == 1) {
+                            *cnt.entry((f.w, f.h)).or_default() += 1;
+                        }
+                        cnt.into_iter().max_by_key(|&(g, c)| (c, g)).map(|(g, _)| g)
+                    };
+                    if let Some(g) = geo {
+                        let same: Vec<&FrameInfo> =
+                            infos.iter().flatten().filter(|f| (f.w, f.h) == g).collect();
+                        self.hot_map = Arc::new(build_hot_map(&same, 0.5));
+                    }
+                    // subs mixed with already-stacked files (e.g. a previous result saved in the same
+                    // folder): exclude the stacked ones and pick the reference among the subs
+                    let has_sub = infos.iter().flatten().any(|i| i.n_sub == 1);
+                    // times of the subs: a stacked file of the SAME night duplicates them (exclude);
+                    // one from another night is independent data and stays in
+                    let sub_times: Vec<f64> = infos
+                        .iter()
+                        .flatten()
+                        .filter(|i| i.n_sub == 1)
+                        .filter_map(frame_time)
+                        .collect();
+                    let same_night = |i: &FrameInfo| -> bool {
+                        match frame_time(i) {
+                            Some(t) if !sub_times.is_empty() => {
+                                // DWARF stacks carry the time they were written (often the next day)
+                                let win = if i.is_dwarf
+                                    || fitstack_core::pipeline::is_dwarf(
+                                        None,
+                                        i.instrument.as_deref(),
+                                    ) {
+                                    36.0
+                                } else {
+                                    12.0
+                                };
+                                sub_times.iter().any(|&s| (s - t).abs() < win * 3600.0)
+                            }
+                            _ => true,
+                        }
+                    };
+                    let mut infos = infos;
+                    // our own results are made from other files (usually ones in this set):
+                    // re-stacking them double counts the subs. Exclude them as long as anything else
+                    // is there (can be taken back by hand)
+                    let has_other = infos.iter().flatten().any(|i| !i.by_fitstack);
+                    if has_other {
+                        for (f, inf) in self.frames.iter_mut().zip(infos.iter_mut()) {
+                            if inf.as_ref().map(|i| i.by_fitstack).unwrap_or(false) {
+                                f.manual = Manual::Exclude;
+                                f.dup = true;
+                                f.note = Some(tr("このアプリで作ったスタック結果（元データとの二重取り込みを防ぐため除外）", "Stack made by this app (excluded so the subs are not counted twice)").into());
+                                *inf = None;
+                            }
+                        }
+                    }
+                    if has_sub {
+                        let mut n_ex = 0;
+                        for (f, inf) in self.frames.iter_mut().zip(infos.iter_mut()) {
+                            if inf
+                                .as_ref()
+                                .map(|i| i.n_sub > 1 && same_night(i))
+                                .unwrap_or(false)
+                            {
+                                f.manual = Manual::Exclude;
+                                f.dup = true;
+                                f.note = Some(tr("スタック済みファイル（同じ夜のサブフレームと重複のため除外）", "Stacked file (excluded: duplicates the subs of the same night)").into());
+                                f.note_stacked = true;
+                                *inf = None;
+                                n_ex += 1;
+                            }
+                        }
+                        if n_ex > 0 {
+                            self.dist_info = None;
+                        }
+                    }
+                    let keep = if self.append_mode {
+                        self.ref_idx.filter(|&r| infos[r].is_some())
+                    } else {
+                        None
+                    };
+                    // the reference is always a sub when subs are present (stacked files of other nights
+                    // have very different noise / star statistics)
+                    let ref_pool: Vec<Option<FrameInfo>> = if has_sub {
+                        infos
+                            .iter()
+                            .map(|i| i.clone().filter(|x| x.n_sub == 1))
+                            .collect()
+                    } else {
+                        infos.clone()
+                    };
+                    self.ref_idx = keep.or_else(|| choose_reference(&ref_pool));
+                    self.mosaic_auto_checked = self.mosaic_auto_checked && !self.append_mode;
+                    self.individual_stretch = self.auto_individual() && !has_sub;
+                    if self.ref_idx.is_some() {
+                        self.rebuild_thumbs(ctx);
+                        self.start_align(ctx);
+                    } else {
+                        self.status = tr(
+                            "解析できたフレームがありません",
+                            "No frame could be analyzed",
+                        )
+                        .into();
+                    }
+                }
+                Msg::Aligned(res, dists, dinfo) => {
+                    self.job = Job::None;
+                    if self.open_pending(ctx) {
+                        continue;
+                    }
+                    for ((f, a), d) in self.frames.iter_mut().zip(res).zip(dists) {
+                        f.align = a;
+                        f.dist = d;
+                    }
+                    self.dist_info = dinfo;
+                    // cancelled: frames not reached are None - they are not "far away", so the
+                    // automatic mosaic decision must not run on a partial result
+                    let cancelled = self.cancel.load(Ordering::Relaxed);
+                    if !self.mosaic && !self.mosaic_auto_checked && !cancelled {
+                        self.mosaic_auto_checked = true;
+                        let valid: Vec<&FrameEntry> =
+                            self.frames.iter().filter(|f| f.info.is_some()).collect();
+                        let far = valid
+                            .iter()
+                            .filter(|f| match f.align {
+                                None => true,
+                                Some(a) => {
+                                    let i = f.info.as_ref().unwrap();
+                                    let (cx, cy) = a.t.apply(i.w as f64 / 2.0, i.h as f64 / 2.0);
+                                    (cx - i.w as f64 / 2.0).hypot(cy - i.h as f64 / 2.0)
+                                        > 0.3 * i.w.min(i.h) as f64
+                                }
+                            })
+                            .count();
+                        if valid.len() >= 4 && far as f32 > 0.15 * valid.len() as f32 {
+                            self.mosaic = true;
+                            self.start_align(ctx);
+                            self.status = tr("視野の大きく異なるフレームが多いため、モザイクとして位置合わせし直しています…", "Many frames point elsewhere: re-aligning as a mosaic…").into();
+                            continue;
+                        }
+                    }
+                    self.reevaluate();
+                    if cancelled {
+                        self.status = tr(
+                            "位置合わせを中止しました（未処理のフレームは位置合わせ失敗の扱い）",
+                            "Alignment cancelled (frames not reached count as not aligned)",
+                        )
+                        .into();
+                        self.progress = 1.0;
+                        continue;
+                    }
+                    let dup = self.detect_combined();
+                    let ok = self.frames.iter().filter(|f| f.included()).count();
+                    self.status = trf!(
+                        "解析完了：採用 {ok} / {} 枚。［スタック］で合成します",
+                        "Analysis done: {ok} / {} frames included. Press [Stack] to combine",
+                        self.frames.len()
+                    );
+                    if let Some(d) = dup {
+                        self.status = format!("{}　{}", self.status, d);
+                    }
+                    if let Some(d) = &self.dist_info {
+                        self.status = format!("{}　{}", self.status, d);
+                    }
+                    self.progress = 1.0;
+                }
+                Msg::StackDone(r) => {
+                    self.job = Job::None;
+                    self.progress = 1.0;
+                    let had_live = self.live_label.take().is_some();
+                    match *r {
+                        Ok((res, rgba, dw, dh)) => {
+                            self.stack_view.set(ctx, "stack", &rgba, dw, dh, false);
+                            self.stack_view.full_w = res.w;
+                            self.stack_view.full_h = res.h;
+                            self.stack_view.crop = Some(self.crop_for(&res));
+                            self.stack_info = if self.stack_subs as usize != res.n_frames {
+                                trf!(
+                                    "{}ファイル（サブ {}枚）スタック  総露出 {}  {}×{}",
+                                    "{} files ({} subs) stacked  total {}  {}×{}",
+                                    res.n_frames,
+                                    self.stack_subs,
+                                    fmt_exp(self.stack_exp),
+                                    res.w,
+                                    res.h
+                                )
+                            } else {
+                                trf!(
+                                    "{}枚スタック  総露出 {}  {}×{}",
+                                    "{} frames stacked  total {}  {}×{}",
+                                    res.n_frames,
+                                    fmt_exp(self.stack_exp),
+                                    res.w,
+                                    res.h
+                                )
+                            };
+                            self.status =
+                                trf!("スタック完了（{}）", "Stack done ({})", self.stack_info);
+                            self.stack = Some(Arc::new(res));
+                            self.comet_results = None;
+                            self.view = View::Stack;
+                        }
+                        Err(e) => {
+                            self.status = trf!("スタック失敗: {e}", "Stack failed: {e}");
+                            // the live image is not a result: back to the previous stack (or none)
+                            if had_live {
+                                self.restore_stack_view(ctx);
+                            }
+                        }
+                    }
+                }
+                Msg::LiveFrame(path) => {
+                    // follow the frame being added (selection, thumbnail list, frame view)
+                    if self.job == Job::Stack {
+                        if let Some(i) = self.frames.iter().position(|f| f.path == path) {
+                            if self.selected != Some(i) {
+                                self.selected = Some(i);
+                                self.scroll_to_sel = true;
+                                self.update_frame_marks();
+                                self.start_preview(i, ctx);
+                            }
+                        }
+                    }
+                }
+                Msg::LiveImage(rgba, w, h, label) => {
+                    if self.job == Job::Stack {
+                        let first = self.live_label.is_none();
+                        self.stack_view.set(ctx, "stack_live", &rgba, w, h, first);
+                        self.stack_view.full_w = w;
+                        self.stack_view.full_h = h;
+                        self.stack_view.crop = None;
+                        self.live_label = Some(label);
+                        if first && self.view == View::Frame && self.stack.is_none() {
+                            self.view = View::Stack;
+                        }
+                    }
+                }
+                Msg::Preview(i, path, rgba, w, h) => {
+                    // ignore previews of a folder that has been replaced meanwhile
+                    if self.selected == Some(i)
+                        && self.frames.get(i).map(|f| f.path == path).unwrap_or(false)
+                    {
+                        self.frame_view.set(ctx, "frame", &rgba, w, h, false);
+                        if let Some(info) = self.frames[i].info.as_ref() {
+                            self.frame_view.full_w = info.w;
+                            self.frame_view.full_h = info.h;
+                        }
+                        self.update_frame_marks();
+                    }
+                }
+                Msg::CometMark(i, path, r, click) => {
+                    if self.frames.get(i).map(|f| f.path != path).unwrap_or(true) {
+                        continue;
+                    }
+                    match r {
+                        Some(p) => {
+                            self.comet_marks.insert(i, p);
+                            self.status = trf!(
+                                "彗星核を指定: #{i} ({:.1}, {:.1})　指定 {}枚",
+                                "Nucleus marked: #{i} ({:.1}, {:.1})  marked in {} frames",
+                                p.0,
+                                p.1,
+                                self.comet_marks.len()
+                            );
+                        }
+                        None => {
+                            self.comet_marks.insert(i, click);
+                            self.status = trf!(
+                                "#{i}: 核が見つからないためクリック位置で指定しました",
+                                "#{i}: no nucleus found, using the clicked position"
+                            );
+                        }
+                    }
+                    self.update_frame_marks();
+                }
+                Msg::CometDone(r) => {
+                    self.job = Job::None;
+                    self.progress = 1.0;
+                    let had_live = self.live_label.take().is_some();
+                    match r {
+                        Ok([a, b, c]) => {
+                            self.comet_results = Some([Arc::new(a), Arc::new(b), Arc::new(c)]);
+                            self.stack_view.crop = None;
+                            let which = self.comet_view;
+                            self.show_comet_result(which, ctx);
+                            let n = self.stack.as_ref().map(|s| s.n_frames).unwrap_or(0);
+                            self.stack_info = trf!(
+                                "彗星スタック {}枚  総露出 {}",
+                                "Comet stack {} frames  total {}",
+                                n,
+                                fmt_exp(self.stack_exp)
+                            );
+                            self.status =
+                                trf!("スタック完了（{}）", "Stack done ({})", self.stack_info);
+                            self.view = View::Stack;
+                        }
+                        Err(e) => {
+                            self.status = trf!("スタック失敗: {e}", "Stack failed: {e}");
+                            // the live image is not a result: back to the previous stack (or none)
+                            if had_live {
+                                self.restore_stack_view(ctx);
+                            }
+                        }
+                    }
+                }
+                Msg::SearchProgress(d, n) => {
+                    self.progress = d as f32 / n.max(1) as f32;
+                    self.status = trf!("ヘッダー検索中 {d}/{n}", "Reading headers {d}/{n}");
+                }
+                Msg::Found(list) => {
+                    self.job = Job::None;
+                    let mut groups: Vec<(PathBuf, Vec<FoundFits>, bool)> = Vec::new();
+                    for f in list {
+                        let dir = f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                        match groups.iter_mut().find(|g| g.0 == dir) {
+                            Some(g) => g.1.push(f),
+                            None => groups.push((dir, vec![f], true)),
+                        }
+                    }
+                    let n: usize = groups.iter().map(|g| g.1.len()).sum();
+                    self.status = trf!(
+                        "重なるFITS: {} フォルダ・{} 枚",
+                        "Overlapping FITS: {} folders, {} frames",
+                        groups.len(),
+                        n
+                    );
+                    if self.cancel.load(Ordering::Relaxed) {
+                        self.status = trf!(
+                            "検索を中止しました（{}）",
+                            "Search cancelled ({})",
+                            self.status
+                        );
+                    }
+                    self.found = Some(groups);
+                }
+                Msg::Saved(r) => {
+                    self.job = Job::None;
+                    self.status = match r {
+                        Ok(s) => s,
+                        Err(e) => {
+                            #[cfg(windows)]
+                            {
+                                let _ = rfd::MessageDialog::new()
+                                    .set_level(rfd::MessageLevel::Error)
+                                    .set_title(tr("保存失敗", "Save failed"))
+                                    .set_description(&e)
+                                    .show();
+                            }
+                            trf!("保存失敗: {e}", "Save failed: {e}")
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// stack_<フォルダ名>_<撮影日(UTC=夜の日付)>.fits
+    fn default_save_name(&self) -> String {
+        let folder = self
+            .frames
+            .first()
+            .and_then(|f| f.path.parent())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "stack".into());
+        // date of the LAST observation among the included frames, in Japan time (UTC+9)
+        const JST: f64 = 9.0 * 3600.0;
+        let last = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .filter_map(|f| {
+                f.info
+                    .as_ref()
+                    .and_then(fitstack_core::pipeline::frame_time)
+            })
+            .fold(f64::NAN, f64::max);
+        let secs = if last.is_finite() {
+            last + JST
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+                + JST
+        };
+        let date = ymd_from_days((secs / 86400.0).floor() as i64);
+        let clean: String = folder
+            .chars()
+            .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+            .collect();
+        format!("SFStacker_{clean}_{date}.fits")
+    }
+
+    /// (number of subs, total exposure seconds) of the included files
+    fn included_exposure(&self) -> (u64, f64) {
+        self.frames
+            .iter()
+            .filter(|f| f.included())
+            .filter_map(|f| f.info.as_ref())
+            .fold((0, 0.0), |(n, e), i| (n + i.n_sub as u64, e + i.total_exp))
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() || self.frames.is_empty() {
+            return;
+        }
+        // consume the keys so that a focused button is not activated by Space / arrows
+        let (left, right, up, down, space, shift) = ctx.input_mut(|i| {
+            let shift = i.modifiers.shift;
+            let m = i.modifiers;
+            (
+                i.consume_key(m, egui::Key::ArrowLeft),
+                i.consume_key(m, egui::Key::ArrowRight),
+                i.consume_key(m, egui::Key::ArrowUp),
+                i.consume_key(m, egui::Key::ArrowDown),
+                i.consume_key(m, egui::Key::Space),
+                shift,
+            )
+        });
+        if shift {
+            // Shift + 矢印: 表示中の画像をパン
+            let step = 80.0;
+            let d = Vec2::new(
+                if left {
+                    step
+                } else if right {
+                    -step
+                } else {
+                    0.0
+                },
+                if up {
+                    step
+                } else if down {
+                    -step
+                } else {
+                    0.0
+                },
+            );
+            if d != Vec2::ZERO {
+                match self.view {
+                    View::Stack => self.stack_view.pan += d,
+                    View::Frame => self.frame_view.pan += d,
+                }
+            }
+            return;
+        }
+        if space {
+            if let Some(i) = self.selected {
+                let f = &mut self.frames[i];
+                f.manual = if f.included() {
+                    Manual::Exclude
+                } else {
+                    Manual::Include
+                };
+            }
+        }
+        if !(left || right || up || down) {
+            return;
+        }
+        let visible: Vec<usize> = (0..self.frames.len())
+            .filter(|&i| {
+                let f = &self.frames[i];
+                !self.show_only_rejected || !(f.included() || (f.info.is_none() && f.err.is_none()))
+            })
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = self
+            .selected
+            .and_then(|s| visible.iter().position(|&i| i == s));
+        let n = visible.len();
+        let cols = self.thumb_cols.max(1);
+        let next = match pos {
+            None => 0,
+            Some(p) => {
+                if left {
+                    p.saturating_sub(1) // 左端なら1段上の右端（並びが折り返しなので前の要素）
+                } else if right {
+                    (p + 1).min(n - 1) // 右端なら1段下の左端
+                } else if up {
+                    if p >= cols {
+                        p - cols
+                    } else {
+                        p
+                    } // 最上段ならそのまま
+                } else if p + cols < n {
+                    p + cols
+                } else if p / cols < (n - 1) / cols {
+                    n - 1 // 下の段が短い場合はその段の最後へ
+                } else {
+                    p // 最下段ならそのまま
+                }
+            }
+        };
+        let i = visible[next];
+        if Some(i) != self.selected || self.view != View::Frame {
+            self.selected = Some(i);
+            self.view = View::Frame;
+            self.scroll_to_sel = true;
+            self.update_frame_marks();
+            self.start_preview(i, ctx);
+        }
+    }
+
+    /// A stacked file whose sub count equals the sum of other stacked files (>=2 of them)
+    /// is a combination of those files: exclude it to avoid using the same data twice.
+    fn detect_combined(&mut self) -> Option<String> {
+        let stacks: Vec<(usize, u32)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                f.info
+                    .as_ref()
+                    .filter(|x| x.n_sub > 1)
+                    .map(|x| (i, x.n_sub))
+            })
+            .collect();
+        if stacks.len() < 3 {
+            return None;
+        }
+        let mut msgs = Vec::new();
+        let times: Vec<Option<f64>> = self
+            .frames
+            .iter()
+            .map(|f| {
+                f.info
+                    .as_ref()
+                    .and_then(fitstack_core::pipeline::frame_time)
+            })
+            .collect();
+        let time = |i: usize| times[i];
+        for &(i, target) in &stacks {
+            // parts of a combination cannot be older than the combined file's first night
+            let ti = time(i);
+            let others: Vec<(usize, u32)> = stacks
+                .iter()
+                .copied()
+                .filter(|&(j, n)| j != i && n < target)
+                .filter(|&(j, _)| match (ti, time(j)) {
+                    (Some(a), Some(b)) => b >= a - 86400.0,
+                    _ => true,
+                })
+                .collect();
+            // subset sum with reconstruction (target is at most a few thousand; a corrupt header
+            // with a huge sub count is skipped instead of allocating the table)
+            if target > 100_000 {
+                continue;
+            }
+            let t = target as usize;
+            let mut from: Vec<Option<(usize, usize)>> = vec![None; t + 1]; // sum -> (prev sum, item idx)
+            let mut reach = vec![false; t + 1];
+            reach[0] = true;
+            for (k, &(_, n)) in others.iter().enumerate() {
+                let n = n as usize;
+                for sum in (n..=t).rev() {
+                    if !reach[sum] && reach[sum - n] {
+                        reach[sum] = true;
+                        from[sum] = Some((sum - n, k));
+                    }
+                }
+            }
+            if !reach[t] {
+                continue;
+            }
+            let mut parts = Vec::new();
+            let mut cur = t;
+            while cur > 0 {
+                let (prev, k) = from[cur].unwrap();
+                parts.push(others[k].0);
+                cur = prev;
+            }
+            if parts.len() < 2 {
+                continue;
+            }
+            // ... and the combined file starts with its earliest part (same night)
+            if let Some(a) = ti {
+                let first = parts
+                    .iter()
+                    .filter_map(|&j| time(j))
+                    .fold(f64::MAX, f64::min);
+                if first < f64::MAX && (first - a).abs() > 86400.0 {
+                    continue;
+                }
+            }
+            let names: Vec<String> = parts.iter().map(|&j| format!("#{j}")).collect();
+            let note = trf!(
+                "{} の合成済みファイル（サブ枚数 {} が一致）のため除外",
+                "Excluded: combination of {} (sub count {} matches)",
+                names.join("+"),
+                target
+            );
+            let f = &mut self.frames[i];
+            f.manual = Manual::Exclude;
+            f.dup = true;
+            f.note = Some(note);
+            msgs.push(trf!(
+                "#{i} は {} の合成済み",
+                "#{i} = {} combined",
+                names.join("+")
+            ));
+        }
+        (!msgs.is_empty()).then(|| {
+            trf!(
+                "二重合成を防ぐため除外: {}（右クリックで変更可）",
+                "Excluded to avoid double counting: {} (right-click to change)",
+                msgs.join(" / ")
+            )
+        })
+    }
+
+    /// Notice when the adopted frames were taken through different filters (e.g. IRCUT + LP).
+    fn mixed_filter_note(&self) -> Option<String> {
+        let rf = self.ref_idx.and_then(|r| self.frames[r].info.as_ref())?;
+        let mut fs: Vec<String> = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .filter_map(|f| f.info.as_ref())
+            .map(|i| {
+                i.filter
+                    .clone()
+                    .unwrap_or_else(|| tr("なし", "none").into())
+            })
+            .collect();
+        fs.sort();
+        fs.dedup();
+        if fs.len() < 2 {
+            return None;
+        }
+        let main = rf
+            .filter
+            .clone()
+            .unwrap_or_else(|| tr("なし", "none").into());
+        Some(trf!("※フィルター混在（{}）：フィルターごとにスタックし、{} に全体のレベルを合わせて合成します", "* Mixed filters ({}): each filter is stacked separately, then matched to {} as a whole and combined", fs.join(tr("・", "/")), main))
+    }
+
+    /// Observing nights (frames more than 4 h apart start a new night, as in the evaluation).
+    /// Label: JST date of the evening the night began (03:00 on 12/01 belongs to "11/30").
+    fn nights(&self) -> Vec<Night> {
+        const JST: f64 = 9.0 * 3600.0;
+        let mut ts: Vec<(f64, usize)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                f.info
+                    .as_ref()
+                    .and_then(fitstack_core::pipeline::frame_time)
+                    .map(|t| (t, i))
+            })
+            .collect();
+        ts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<Night> = Vec::new();
+        let mut cur: Vec<(f64, usize)> = Vec::new();
+        let flush = |cur: &mut Vec<(f64, usize)>, out: &mut Vec<Night>| {
+            if cur.is_empty() {
+                return;
+            }
+            let (t0, t1) = (cur[0].0 + JST, cur[cur.len() - 1].0 + JST);
+            let d = ymd_from_days(((t0 - 12.0 * 3600.0) / 86400.0).floor() as i64); // YYYYMMDD
+            let label = format!(
+                "{}/{}",
+                d[4..6].trim_start_matches('0'),
+                d[6..8].trim_start_matches('0')
+            );
+            let hm = |t: f64| {
+                let s = t.rem_euclid(86400.0) as i64;
+                format!("{:02}:{:02}", s / 3600, s / 60 % 60)
+            };
+            let mut members: Vec<usize> = cur.iter().map(|c| c.1).collect();
+            members.sort_unstable();
+            let inc = members
+                .iter()
+                .filter(|&&i| self.frames[i].included())
+                .count();
+            let tip = trf!(
+                "{}/{}/{} の夜　{} 〜 {}（JST）\n{} 枚・採用 {} 枚\nクリックでこの夜の先頭へ", "Night of {}-{}-{}  {} – {} (JST)\n{} frames, {} included\nClick to jump to its first frame",
+                &d[0..4],
+                &d[4..6],
+                &d[6..8],
+                hm(t0),
+                hm(t1),
+                members.len(),
+                inc
+            );
+            out.push(Night {
+                label,
+                range: format!("{}–{}", hm(t0), hm(t1)),
+                tip,
+                members,
+                inc,
+            });
+            cur.clear();
+        };
+        for &(t, i) in &ts {
+            if let Some(&(tl, _)) = cur.last() {
+                if t - tl > 4.0 * 3600.0 {
+                    flush(&mut cur, &mut out);
+                }
+            }
+            cur.push((t, i));
+        }
+        flush(&mut cur, &mut out);
+        out
+    }
+
+    /// Rejection reasons with counts (rejected frames only).
+    /// (short label, full label, count) per rejection reason
+    fn reject_counts(&self) -> Vec<(&'static str, &'static str, usize)> {
+        let mut counts: Vec<(&str, &str, usize)> = Vec::new();
+        for f in &self.frames {
+            if f.included() || f.info.is_none() && f.err.is_none() {
+                continue;
+            }
+            if f.manual == Manual::Exclude {
+                if f.dup {
+                    bump(&mut counts, tr("重複", "duplicate"), tr("重複(スタック済み)", "duplicate (stacked)"));
+                } else {
+                    bump(&mut counts, tr("手動", "manual"), tr("手動除外", "excluded by hand"));
+                }
+                continue;
+            }
+            for r in &f.verdict.reasons {
+                bump(&mut counts, r.short(), r.label());
+            }
+        }
+        counts
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            // opening another folder is possible while one is still being read (it is cancelled)
+            let loading = matches!(self.job, Job::Analyze | Job::Align);
+            ui.add_enabled_ui(!self.busy() || loading, |ui| {
+                if ui.button(tr("フォルダを開く…", "Open folder…")).clicked() {
+                    #[cfg(windows)]
+                    {
+                        let mut dlg = rfd::FileDialog::new();
+                        if !self.folder_text.is_empty() {
+                            dlg = dlg.set_directory(&self.folder_text);
+                        }
+                        if let Some(d) = dlg.pick_folder() {
+                            self.request_open(list_fits(&d), &ctx);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let p = PathBuf::from(&self.folder_text);
+                        self.request_open(list_fits(&p), &ctx);
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.folder_text).desired_width(260.0).hint_text(tr("フォルダのパス", "Folder path")));
+                if ui.button(tr("再読込", "Reload")).on_hover_text(tr("パス欄のフォルダを読み込み直す", "Reload the folder in the path box")).clicked() {
+                    let p = PathBuf::from(&self.folder_text);
+                    self.request_open(list_fits(&p), &ctx);
+                }
+            });
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                if ui.add_enabled(!self.frames.is_empty(), egui::Button::new(tr("＋フォルダ追加…", "+ Add folder…"))).on_hover_text(tr("別のフォルダのFITSを現在のセットに追加", "Add the FITS files of another folder to the current set")).clicked() {
+                    #[cfg(windows)]
+                    {
+                        let mut dlg = rfd::FileDialog::new();
+                        let d = self.search_root_default();
+                        dlg = dlg.set_directory(&d);
+                        if let Some(d) = dlg.pick_folder() {
+                            self.add_paths(list_fits(&d), &ctx);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if let Ok(d) = std::env::var("FITSTACK_ADD") {
+                            self.add_paths(list_fits(Path::new(&d)), &ctx);
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(self.ref_idx.is_some(), egui::Button::new(tr("重なるFITSを探す…", "Find overlapping FITS…")))
+                    .on_hover_text(tr("指定フォルダ以下（4階層）から、同じセンサーで撮影範囲が重なるFITSを探す", "Search a folder (4 levels deep) for FITS from the same sensor that overlap this field"))
+                    .clicked()
+                {
+                    #[cfg(windows)]
+                    {
+                        let dlg = rfd::FileDialog::new().set_directory(self.search_root_default()).set_title(tr("検索するフォルダ（この下を探します）", "Folder to search (including subfolders)"));
+                        if let Some(d) = dlg.pick_folder() {
+                            self.start_search(d, &ctx);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let d = self.search_root_default();
+                        self.start_search(d, &ctx);
+                    }
+                }
+                ui.separator();
+                let can_stack = self.ref_idx.is_some() && self.frames.iter().any(|f| f.included());
+                if ui.add_enabled(can_stack, primary_button(tr("▶ スタック", "▶ Stack"))).clicked() {
+                    self.start_stack(&ctx);
+                }
+                if ui.add_enabled(self.stack.is_some(), outline_button(tr("保存…", "Save…"))).clicked() {
+                    #[cfg(windows)]
+                    {
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter("FITS (32bit float)", &["fits", "fit"])
+                            .add_filter("TIFF (16bit)", &["tif", "tiff"])
+                            .set_file_name(self.default_save_name());
+                        if !self.folder_text.is_empty() {
+                            dlg = dlg.set_directory(&self.folder_text);
+                        }
+                        if let Some(p) = dlg.save_file() {
+                            self.start_save(p, &ctx);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let p = PathBuf::from(&self.folder_text).join(self.default_save_name());
+                        self.start_save(p, &ctx);
+                    }
+                }
+            });
+            if self.busy() && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            // UI language at the right end (saved with the settings)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut en = fitstack_core::i18n::english();
+                let before = en;
+                ui.selectable_value(&mut en, true, "English");
+                ui.selectable_value(&mut en, false, "日本語");
+                if en != before {
+                    fitstack_core::i18n::set_english(en);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            let pb = egui::ProgressBar::new(self.progress)
+                .desired_width(220.0)
+                .show_percentage();
+            ui.add(pb);
+            ui.label(&self.status);
+        });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CollapsingHeader::new(tr("判定しきい値（リファレンス比）", "Rejection thresholds (vs reference)")).default_open(false).show(ui, |ui| {
+            let mut changed = false;
+            changed |= th_slider(ui, &mut self.th.min_star_ratio, 0.1..=1.0, 0.05, false, tr("星数 下限", "Stars min"), None);
+            changed |= th_slider(ui, &mut self.th.max_fwhm_ratio, 1.0..=3.0, 0.05, false, tr("FWHM 上限", "FWHM max"), None);
+            changed |= th_slider(ui, &mut self.th.max_cloud, 0.1..=5.0, 0.05, true, tr("背景むら(雲) 上限(σ)", "Clouds max (σ)"), None);
+            changed |= th_slider(
+                ui,
+                &mut self.th.max_haze,
+                0.2..=10.0,
+                0.05,
+                true,
+                tr("もや 上限(‰)", "Haze max (‰)"),
+                Some(tr("リファレンスと比べた淡い背景むら（背景の千分率）。薄雲・もやの前後のフレームを除外。小さいほど厳しい", "Faint background unevenness vs the reference (per mille of the background). Rejects frames around thin cloud or haze. Smaller is stricter")),
+            );
+            changed |= th_slider(
+                ui,
+                &mut self.th.max_noise,
+                1.1..=5.0,
+                0.05,
+                true,
+                tr("ノイズ 上限(倍)", "Noise max (×)"),
+                Some(tr("リファレンス（同じフィルター）と比べた空のノイズ（露出で補正）。明るい月・薄明で空が明るい夜を除外。小さいほど厳しい", "Sky noise vs the reference of the same filter (exposure-corrected). Rejects nights with a sky brightened by the moon or twilight. Smaller is stricter")),
+            );
+            changed |= th_slider(ui, &mut self.th.min_transparency, 0.1..=1.0, 0.05, false, tr("透明度 下限", "Transparency min"), None);
+            changed |= th_slider(ui, &mut self.th.min_local_tr, 0.1..=1.0, 0.05, false, tr("局所透明度 下限", "Local transparency min"), None);
+            changed |= th_slider(ui, &mut self.th.max_bg_rise, 1.0..=200.0, 1.0, true, tr("背景上昇 上限(σ)", "Background rise max (σ)"), None);
+            changed |= th_slider(ui, &mut self.th.max_ell, 1.1..=3.0, 0.05, false, tr("楕円率 上限", "Elongation max"), None);
+            if ui.button(tr("既定値に戻す", "Reset to defaults")).clicked() {
+                self.th = Thresholds::default();
+                changed = true;
+            }
+            if changed {
+                self.reevaluate();
+            }
+        });
+        egui::CollapsingHeader::new(tr("彗星モード", "Comet mode")).default_open(self.comet_mode).show(ui, |ui| {
+            if ui.checkbox(&mut self.comet_mode, tr("彗星モード（星基準＋彗星基準＋合成）", "Comet mode (star-aligned + comet-aligned + composite)")).changed() {
+                self.update_frame_marks();
+            }
+            ui.add_enabled_ui(self.comet_mode, |ui| {
+                ui.label(tr("「選択フレーム」で核をクリック → 2枚以上（最初と最後が理想）", "Click the nucleus in the Frame view → 2 or more frames (first and last are best)"));
+                if ui.add(egui::Slider::new(&mut self.comet_mask_r, 10.0..=400.0).logarithmic(true).text(tr("星基準で除く核の半径(px)", "Nucleus radius removed from the star stack (px)"))).changed() {
+                    self.update_frame_marks();
+                }
+                let tr = self.comet_track();
+                match tr {
+                    Some(t) => {
+                        let v = (t.v.0 * t.v.0 + t.v.1 * t.v.1).sqrt() * 3600.0;
+                        ui.label(trf!("指定 {}枚・移動 {:.1} px/時", "Marked {} frames, motion {:.1} px/h", self.comet_marks.len(), v));
+                    }
+                    None => {
+                        ui.label(trf!("指定 {}枚（2枚以上必要）", "Marked {} frames (2 or more needed)", self.comet_marks.len()));
+                    }
+                }
+            });
+        });
+        egui::CollapsingHeader::new(tr("スタック設定", "Stack settings")).default_open(false).show(ui, |ui| {
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                let before = self.mosaic;
+                ui.checkbox(&mut self.mosaic, tr("モザイク（パネルを連鎖位置合わせ・継ぎ目補正）", "Mosaic (chain-align panels, match seams)"));
+                if before != self.mosaic && self.ref_idx.is_some() {
+                    self.start_align(&ctx);
+                }
+                ui.checkbox(&mut self.drizzle, tr("ドリズル 2倍（ベイヤードリズル、出力が縦横2倍）", "Drizzle 2× (Bayer drizzle, output twice the size)"))
+                    .on_hover_text(tr("ディザ（位置ずれ）のある多数枚で効果。デベイヤー設定は使いません。メモリは通常の約4〜8倍", "Works with many dithered frames. The debayer setting is not used. Needs about 4–8× the memory"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("デベイヤー", "Debayer"));
+                    ui.selectable_value(&mut self.debayer, DebayerMode::Bilinear, tr("バイリニア", "Bilinear"));
+                    ui.selectable_value(&mut self.debayer, DebayerMode::SuperPixel, tr("スーパーピクセル(1/2)", "Super pixel (1/2)"));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.sigma_clip, tr("κσクリップ", "κσ clipping"));
+                    ui.add_enabled(self.sigma_clip, egui::Slider::new(&mut self.kappa, 1.5..=5.0).text("κ"));
+                });
+                ui.checkbox(&mut self.hot_fix, trf!("ホットピクセル補正（検出 {}）", "Hot pixel removal ({} found)", self.hot_map.len()));
+                ui.checkbox(&mut self.normalize, tr("透明度で明るさを正規化", "Normalize brightness by transparency"));
+                ui.checkbox(&mut self.snr_weight, tr("SNRで重み付け（ノイズの少ないフレームを重く）", "SNR weighting (less noisy frames count more)"));
+                ui.checkbox(&mut self.neutral_bg, tr("背景をニュートラルに（空の色かぶりを除去）", "Neutral background (remove the sky colour cast)"))
+                    .on_hover_text(tr("結果の R・B を一律にずらして、空（星雲のない部分）を灰色にします。\n星雲の色は変わりません。光害で空が赤い/オレンジのとき、他のソフトで開いても真っ赤になりません。\n次のスタックから有効", "Shifts R and B of the result so that the sky (areas without nebula) becomes grey.\nNebula colours are not changed; a red/orange light-polluted sky no longer turns the image red in other programs.\nApplies from the next stack"));
+                ui.checkbox(&mut self.flatten, tr("フレームごとに背景の傾きを除去", "Remove the background gradient of each frame"));
+                let before = self.distortion_on;
+                ui.checkbox(&mut self.distortion_on, tr("歪み補正（全フレームの星から多項式で補正）", "Distortion correction (polynomial from the stars of all frames)"));
+                if before != self.distortion_on && self.ref_idx.is_some() {
+                    self.start_align(&ctx);
+                }
+                ui.checkbox(&mut self.low_memory, tr("省メモリ（大きいキャンバスを帯に分けて処理、約2.5GB）", "Low memory (large canvases in strips, about 2.5 GB)"))
+                    .on_hover_text(tr("OFF: キャンバス全体を一度に処理（速いがモザイクでは数GB〜十数GB使用）", "OFF: whole canvas at once (faster, but mosaics can use several GB to over 10 GB)"));
+                let gname = match self.gpu_name.get() {
+                    None => tr("確認中…", "checking…").to_string(),
+                    Some(None) => tr("使用不可 → CPU", "not available → CPU").to_string(),
+                    Some(Some(n)) => n.clone(),
+                };
+                ui.checkbox(&mut self.use_gpu, trf!("GPUでスタック（{gname}）", "Stack on the GPU ({gname})"))
+                    .on_hover_text(tr("失敗した場合は自動でCPU処理に切り替えます。ログ: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log", "Falls back to the CPU automatically if it fails. Log: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("ベイヤー配列", "Bayer pattern"));
+                    egui::ComboBox::from_id_salt("cfa").selected_text(self.cfa_sel.label()).show_ui(ui, |ui| {
+                        for c in [CfaSel::Auto, CfaSel::Mono, CfaSel::RGGB, CfaSel::BGGR, CfaSel::GRBG, CfaSel::GBRG] {
+                            ui.selectable_value(&mut self.cfa_sel, c, c.label());
+                        }
+                    });
+                });
+                ui.add(egui::Slider::new(&mut self.detect_sigma, 3.0..=15.0).text(tr("星検出しきい値(σ)", "Star detection threshold (σ)")));
+                if ui.button(tr("この設定で再解析", "Re-analyze with these settings")).clicked() && !self.frames.is_empty() {
+                    let paths: Vec<PathBuf> = self.frames.iter().map(|f| f.path.clone()).collect();
+                    self.open_paths(paths, &ctx);
+                }
+            });
+        });
+    }
+
+    /// Overview card: included count, rejection reasons, list options and the night list.
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let n = self.frames.len();
+        let inc = self.frames.iter().filter(|f| f.included()).count();
+        let (subs, exp) = self.included_exposure();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(inc.to_string())
+                    .size(24.0)
+                    .strong()
+                    .color(pal::FG),
+            );
+            let rest = if subs as usize != inc {
+                trf!(
+                    "/ {n} 枚採用 · サブ {subs}枚 · 総露出 {}",
+                    "/ {n} included · {subs} subs · total {}",
+                    fmt_exp(exp)
+                )
+            } else {
+                trf!(
+                    "/ {n} 枚採用 · 総露出 {}",
+                    "/ {n} included · total {}",
+                    fmt_exp(exp)
+                )
+            };
+            ui.label(egui::RichText::new(rest).color(pal::MUTED));
+        });
+        let counts = self.reject_counts();
+        if !counts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                // short labels keep this to one line, so the night list below does not jump
+                for (k, long, v) in &counts {
+                    chip(ui, &format!("{k} {v}"), pal::WARN, pal::WARN_BG).on_hover_text(*long);
+                }
+            });
+        }
+        if let Some(msg) = self.mixed_filter_note() {
+            ui.add(egui::Label::new(egui::RichText::new(msg).color(pal::AMBER)).wrap());
+        }
+        if ui
+            .checkbox(&mut self.accept_all, tr("自動除外しない（全フレーム採用）", "No automatic rejection (include all frames)"))
+            .on_hover_text(tr("雲・もや・星像などの判定で除外せず、位置合わせできた全フレームをスタック\n（手動の除外と、重複するスタック済みファイルの除外は有効）", "Stacks every aligned frame, skipping the cloud/haze/star checks\n(manual exclusions and excluded duplicate stacked files still apply)"))
+            .changed()
+        {
+            self.reevaluate();
+            self.status = if self.accept_all { tr("自動除外オフ：全フレーム採用", "Automatic rejection off: all frames included").into() } else { tr("自動除外オン：しきい値で判定", "Automatic rejection on: judged by the thresholds").into() };
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.thumb_size, 70.0..=240.0).text(tr("サイズ", "Size")));
+            ui.checkbox(&mut self.show_only_rejected, tr("除外のみ", "Rejected only"));
+            if ui
+                .checkbox(&mut self.individual_stretch, tr("個別ストレッチ", "Per-frame stretch"))
+                .on_hover_text(tr("OFF: REF基準の共通ストレッチ（雲や明るさの違いが分かる）\nON: 1枚ずつ自動ストレッチ（別の夜・スタック済みファイル向け）", "OFF: one stretch from the REF (shows clouds and brightness differences)\nON: auto stretch per frame (for other nights and stacked files)"))
+                .changed()
+            {
+                self.rebuild_thumbs(&ctx);
+            }
+            if ui.small_button(tr("全て自動判定", "All automatic")).on_hover_text(tr("手動の採用/除外を解除（重複するスタック済みファイルの除外は維持）", "Clear manual include/exclude (duplicate stacked files stay excluded)")).clicked() {
+                for f in &mut self.frames {
+                    f.manual = if f.dup { Manual::Exclude } else { Manual::Auto };
+                }
+            }
+        });
+        self.night_list(ui);
+    }
+
+    /// One row per observing night: use / exclude the whole night, included share, jump to it.
+    fn night_list(&mut self, ui: &mut egui::Ui) {
+        let nights = self.nights();
+        if nights.len() < 2 {
+            return;
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("夜", "Nights")).strong());
+            let used: usize = nights.iter().map(|n| n.inc).sum();
+            ui.label(
+                egui::RichText::new(trf!(
+                    "{}夜 · 採用 {} / {}",
+                    "{} nights · {} / {} included",
+                    nights.len(),
+                    used,
+                    self.frames.len()
+                ))
+                .color(pal::MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(tr("クリックで先頭へ", "click: jump"))
+                        .small()
+                        .color(pal::MUTED),
+                );
+            });
+        });
+        const ROW: f32 = 26.0;
+        let mut toggle: Option<usize> = None;
+        let mut jump: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("nights")
+            .max_height(ROW * 5.0 + 8.0) // at most 5 rows, then scroll inside
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (k, nt) in nights.iter().enumerate() {
+                    // state of the night from the manual marks of its (non-duplicate) frames
+                    let own: Vec<_> = nt
+                        .members
+                        .iter()
+                        .map(|&i| &self.frames[i])
+                        .filter(|f| !f.dup)
+                        .collect();
+                    let off = !own.is_empty() && own.iter().all(|f| f.manual == Manual::Exclude);
+                    let mixed = !off && own.iter().any(|f| f.manual != Manual::Auto);
+                    let (rect, resp) = ui
+                        .allocate_exact_size(egui::vec2(ui.available_width(), ROW), Sense::click());
+                    let p = ui.painter();
+                    if resp.hovered() {
+                        p.rect_filled(rect, 6.0, pal::HOVER);
+                    } else if !off {
+                        p.rect_filled(rect, 6.0, pal::PANEL2);
+                    }
+                    let cb = Rect::from_center_size(
+                        rect.left_center() + egui::vec2(16.0, 0.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    if off {
+                        p.rect_stroke(cb, 4.0, Stroke::new(1.5, pal::LINE2), StrokeKind::Inside);
+                    } else {
+                        p.rect_filled(cb, 4.0, pal::SKY);
+                        let mark = if mixed { "−" } else { "✓" };
+                        p.text(
+                            cb.center(),
+                            Align2::CENTER_CENTER,
+                            mark,
+                            FontId::proportional(13.0),
+                            pal::BG,
+                        );
+                    }
+                    let fg = if off { pal::MUTED } else { pal::FG };
+                    let y = rect.center().y;
+                    p.text(
+                        egui::pos2(rect.left() + 34.0, y),
+                        Align2::LEFT_CENTER,
+                        &nt.label,
+                        FontId::proportional(13.0),
+                        fg,
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + 82.0, y),
+                        Align2::LEFT_CENTER,
+                        &nt.range,
+                        FontId::proportional(12.0),
+                        pal::MUTED,
+                    );
+                    let cnt = format!("{}/{}", nt.inc, nt.members.len());
+                    p.text(
+                        egui::pos2(rect.left() + 222.0, y),
+                        Align2::RIGHT_CENTER,
+                        cnt,
+                        FontId::monospace(12.0),
+                        fg,
+                    );
+                    let bar = Rect::from_min_max(
+                        egui::pos2(rect.left() + 232.0, y - 3.0),
+                        egui::pos2(rect.right() - 10.0, y + 3.0),
+                    );
+                    if bar.width() > 10.0 {
+                        p.rect_filled(bar, 3.0, pal::LINE);
+                        let frac = nt.inc as f32 / nt.members.len().max(1) as f32;
+                        let fill = Rect::from_min_size(
+                            bar.min,
+                            egui::vec2(bar.width() * frac, bar.height()),
+                        );
+                        p.rect_filled(fill, 3.0, if frac < 0.5 { pal::WARN } else { pal::SKY });
+                    }
+                    let resp = resp.on_hover_text(format!(
+                        "{}\n{}",
+                        nt.tip,
+                        if off {
+                            tr(
+                                "☐：この夜は除外（クリックで使う）",
+                                "☐: night excluded (click the box to use it)",
+                            )
+                        } else {
+                            tr(
+                                "☑：この夜を使う（クリックで夜ごと除外）",
+                                "☑: night used (click the box to exclude it)",
+                            )
+                        }
+                    ));
+                    if resp.clicked() {
+                        let on_box = resp
+                            .interact_pointer_pos()
+                            .map(|q| q.x < rect.left() + 30.0)
+                            .unwrap_or(false);
+                        if on_box {
+                            toggle = Some(k);
+                        } else {
+                            jump = Some(k);
+                        }
+                    }
+                }
+            });
+        if let Some(k) = toggle {
+            let nt = &nights[k];
+            let own: Vec<usize> = nt
+                .members
+                .iter()
+                .copied()
+                .filter(|&i| !self.frames[i].dup)
+                .collect();
+            let off = !own.is_empty()
+                && own
+                    .iter()
+                    .all(|&i| self.frames[i].manual == Manual::Exclude);
+            for i in own {
+                // on -> whole night excluded; off or partly manual -> back to automatic
+                self.frames[i].manual = if off || self.frames[i].manual != Manual::Auto {
+                    Manual::Auto
+                } else {
+                    Manual::Exclude
+                };
+            }
+        }
+        if let Some(k) = jump {
+            let shown = |i: usize| {
+                let f = &self.frames[i];
+                !(self.show_only_rejected
+                    && (f.included() || (f.info.is_none() && f.err.is_none())))
+            };
+            self.scroll_to_top = nights[k].members.iter().copied().find(|&i| shown(i));
+        }
+    }
+
+    fn thumbs(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ts = self.thumb_size;
+        let weights: Vec<f32> = self.frames.iter().map(|f| self.frame_weight(f)).collect();
+        let inc_w: Vec<f32> = self
+            .frames
+            .iter()
+            .zip(&weights)
+            .filter(|(f, _)| f.included())
+            .map(|(_, w)| *w)
+            .collect();
+        let mean_w = if inc_w.is_empty() {
+            1.0
+        } else {
+            inc_w.iter().sum::<f32>() / inc_w.len() as f32
+        };
+        let mut action: Option<(usize, u8)> = None; // 0 select,1 ref,2 inc,3 exc,4 auto,5 toggle
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail = ui.available_width();
+                self.thumb_cols = (((avail + 6.0) / (ts + 6.0)).floor() as usize).max(1);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (i, f) in self.frames.iter().enumerate() {
+                        if self.show_only_rejected
+                            && (f.included() || (f.info.is_none() && f.err.is_none()))
+                        {
+                            continue;
+                        }
+                        let size = Vec2::new(ts, ts + 30.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        if self.scroll_to_top == Some(i) {
+                            resp.scroll_to_me(Some(egui::Align::Min));
+                        }
+                        if !ui.is_rect_visible(rect) {
+                            if self.scroll_to_sel && self.selected == Some(i) {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            continue;
+                        }
+                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                        let painter = &painter;
+                        let img_rect = Rect::from_min_size(rect.min, Vec2::new(ts, ts));
+                        painter.rect_filled(img_rect, 4.0, pal::VIEW);
+                        let inc = f.included();
+                        if let Some(tex) = &f.tex {
+                            let a = f.tw as f32 / f.th.max(1) as f32;
+                            let (w, h) = if a > 1.0 { (ts, ts / a) } else { (ts * a, ts) };
+                            let r = Rect::from_center_size(img_rect.center(), Vec2::new(w, h));
+                            let tint = if inc
+                                || f.align.is_none() && f.info.is_some() && self.job != Job::None
+                            {
+                                Color32::WHITE
+                            } else if inc {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_gray(110)
+                            };
+                            painter.image(
+                                tex.id(),
+                                r,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                tint,
+                            );
+                        } else if f.err.is_some() {
+                            painter.text(
+                                img_rect.center(),
+                                Align2::CENTER_CENTER,
+                                tr("読込失敗", "Load failed"),
+                                FontId::proportional(12.0),
+                                Color32::RED,
+                            );
+                        } else {
+                            painter.text(
+                                img_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "…",
+                                FontId::proportional(16.0),
+                                Color32::GRAY,
+                            );
+                        }
+                        let is_ref = self.ref_idx == Some(i);
+                        let pending =
+                            f.info.is_none() || (f.align.is_none() && self.job == Job::Align);
+                        let border = if is_ref {
+                            pal::AMBER
+                        } else if pending {
+                            pal::LINE
+                        } else if inc {
+                            pal::OK_DIM
+                        } else {
+                            pal::WARN_DIM
+                        };
+                        if self.selected == Some(i) {
+                            // selection: sky outline, status colour just inside it
+                            painter.rect_stroke(
+                                img_rect,
+                                4.0,
+                                Stroke::new(3.0, pal::SKY),
+                                StrokeKind::Inside,
+                            );
+                            painter.rect_stroke(
+                                img_rect.shrink(3.0),
+                                3.0,
+                                Stroke::new(1.5, border),
+                                StrokeKind::Inside,
+                            );
+                        } else {
+                            painter.rect_stroke(
+                                img_rect,
+                                4.0,
+                                Stroke::new(2.0, border),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        // status badge: ★ REF / ✓ / × reason (symbol and colour)
+                        if !pending || f.err.is_some() {
+                            let (txt, fg, bg) = if is_ref {
+                                ("★ REF".to_string(), pal::REF_FG, pal::REF_BG)
+                            } else if inc {
+                                ("✓".to_string(), pal::OK, pal::OK_BG)
+                            } else {
+                                let why = if f.err.is_some() {
+                                    tr("読込×", "load×")
+                                } else if f.note.is_some() && f.note_stacked {
+                                    tr("スタック済", "stacked")
+                                } else if f.note.is_some() {
+                                    tr("合成済", "combined")
+                                } else if f.manual == Manual::Exclude {
+                                    tr("手動", "manual")
+                                } else {
+                                    f.verdict.reasons.first().map(|r| r.short()).unwrap_or("")
+                                };
+                                (format!("× {why}"), pal::WARN, pal::WARN_BG)
+                            };
+                            let galley =
+                                painter.layout_no_wrap(txt, FontId::proportional(11.0), fg);
+                            let pos = img_rect.left_top() + Vec2::new(6.0, 5.0);
+                            let bgr = Rect::from_min_size(pos, galley.size())
+                                .expand2(Vec2::new(5.0, 1.5));
+                            painter.rect_filled(bgr, 8.0, bg);
+                            painter.galley(pos, galley, fg);
+                        }
+                        // manual exclusion already reads "× 手動" in the badge
+                        if f.manual == Manual::Include {
+                            painter.text(
+                                img_rect.right_top() + Vec2::new(-6.0, 5.0),
+                                Align2::RIGHT_TOP,
+                                tr("手動", "manual"),
+                                FontId::proportional(11.0),
+                                pal::AMBER,
+                            );
+                        }
+                        // stacked file: sub count and total exposure, always visible
+                        if let Some(info) = f.info.as_ref().filter(|i| i.n_sub > 1) {
+                            let txt = trf!(
+                                "{}枚 {}",
+                                "{} subs {}",
+                                info.n_sub,
+                                fmt_exp_short(info.total_exp)
+                            );
+                            let font = FontId::proportional(11.0);
+                            let galley = painter.layout_no_wrap(txt, font, Color32::WHITE);
+                            let pos =
+                                img_rect.left_bottom() + Vec2::new(5.0, -5.0 - galley.size().y);
+                            let bg = Rect::from_min_size(pos, galley.size())
+                                .expand2(Vec2::new(3.0, 1.0));
+                            painter.rect_filled(bg, 3.0, Color32::from_black_alpha(170));
+                            painter.galley(pos, galley, Color32::WHITE);
+                        }
+                        let line1 = format!("#{i} {}", short(&f.name, (ts / 7.0) as usize));
+                        let line2 = match &f.info {
+                            Some(info) => {
+                                let tag = if !inc && f.note.is_some() && f.note_stacked {
+                                    tr("スタック済", "stacked").to_string()
+                                } else if !inc && f.note.is_some() {
+                                    tr("合成済", "combined").to_string()
+                                } else if !inc && f.manual == Manual::Exclude {
+                                    tr("手動", "manual").to_string()
+                                } else if !inc {
+                                    f.verdict
+                                        .reasons
+                                        .iter()
+                                        .map(|r| r.short())
+                                        .collect::<Vec<_>>()
+                                        .join(tr("・", "/"))
+                                } else {
+                                    String::new()
+                                };
+                                trf!(
+                                    "★{} F{:.1} 雲{:.1} {}",
+                                    "★{} F{:.1} C{:.1} {}",
+                                    info.n_stars,
+                                    info.fwhm,
+                                    f.verdict.cloud,
+                                    tag
+                                )
+                            }
+                            None => f
+                                .err
+                                .clone()
+                                .map(|_| tr("エラー", "Error").into())
+                                .unwrap_or_default(),
+                        };
+                        let (c1, c2, cbad) = (pal::FG2, pal::MUTED, pal::WARN);
+                        painter.text(
+                            rect.min + Vec2::new(2.0, ts + 2.0),
+                            Align2::LEFT_TOP,
+                            line1,
+                            FontId::proportional(11.0),
+                            c1,
+                        );
+                        painter.text(
+                            rect.min + Vec2::new(2.0, ts + 16.0),
+                            Align2::LEFT_TOP,
+                            line2,
+                            FontId::proportional(11.0),
+                            if inc { c2 } else { cbad },
+                        );
+                        if self.scroll_to_sel && self.selected == Some(i) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        let wt = f
+                            .info
+                            .as_ref()
+                            .map(|_| (weights[i], weights[i] / mean_w.max(1e-9)));
+                        let resp = resp.on_hover_ui(|ui| tile_tooltip(ui, f, is_ref, wt));
+                        if resp.clicked() {
+                            action = Some((i, 0));
+                        }
+                        if resp.double_clicked() {
+                            action = Some((i, 5));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui
+                                .button(tr("★ リファレンスに設定", "★ Set as reference"))
+                                .clicked()
+                            {
+                                action = Some((i, 1));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(tr("採用に固定", "Always include")).clicked() {
+                                action = Some((i, 2));
+                                ui.close();
+                            }
+                            if ui.button(tr("除外に固定", "Always exclude")).clicked() {
+                                action = Some((i, 3));
+                                ui.close();
+                            }
+                            if ui
+                                .button(tr("自動判定に戻す", "Back to automatic"))
+                                .clicked()
+                            {
+                                action = Some((i, 4));
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            });
+        self.scroll_to_sel = false;
+        self.scroll_to_top = None;
+        if let Some((i, a)) = action {
+            match a {
+                0 => {
+                    self.selected = Some(i);
+                    self.view = View::Frame;
+                    self.update_frame_marks();
+                    self.start_preview(i, &ctx);
+                }
+                1 => self.set_reference(i, &ctx),
+                2 => {
+                    self.frames[i].manual = Manual::Include;
+                    self.frames[i].note = None;
+                }
+                3 => self.frames[i].manual = Manual::Exclude,
+                4 => {
+                    self.frames[i].manual = Manual::Auto;
+                    self.frames[i].note = None;
+                }
+                5 => {
+                    let f = &mut self.frames[i];
+                    f.manual = if f.included() {
+                        Manual::Exclude
+                    } else {
+                        Manual::Include
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Header items of the stack result (comet result tabs, result info).
+    fn stack_header(&mut self, ui: &mut egui::Ui) {
+        if self.comet_results.is_some() {
+            let ctx = ui.ctx().clone();
+            for (k, name) in [
+                tr("星基準", "Stars"),
+                tr("彗星基準", "Comet"),
+                tr("合成", "Composite"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if ui.selectable_label(self.comet_view == k, *name).clicked()
+                    && self.comet_view != k
+                {
+                    self.show_comet_result(k, &ctx);
+                }
+            }
+            ui.separator();
+        }
+        if let Some(l) = &self.live_label {
+            ui.label(egui::RichText::new(l).color(pal::AMBER));
+            return;
+        }
+        ui.label(if self.stack.is_some() {
+            self.stack_info.clone()
+        } else {
+            tr("未スタック", "Not stacked").into()
+        });
+    }
+
+    /// Header items of the selected frame (comet nucleus marks, name, rotation and shift).
+    fn frame_header(&mut self, ui: &mut egui::Ui) {
+        if self.comet_mode {
+            ui.label(egui::RichText::new(trf!("彗星核 {}枚指定", "Nucleus marked in {} frames", self.comet_marks.len())).color(if ui.visuals().dark_mode { Color32::from_rgb(80, 200, 255) } else { Color32::from_rgb(0, 90, 170) }))
+                .on_hover_text(tr("核をクリックで指定（2枚以上。最初と最後のフレームが理想）。黄=指定、水色=予測位置とマスク範囲", "Click the nucleus to mark it (2 or more frames; first and last are best). Yellow = marked, cyan = predicted position and mask"));
+            if let Some(i) = self.selected {
+                if self.comet_marks.contains_key(&i)
+                    && ui
+                        .small_button(tr("この指定を削除", "Remove this mark"))
+                        .clicked()
+                {
+                    self.comet_marks.remove(&i);
+                    self.update_frame_marks();
+                }
+            }
+            if !self.comet_marks.is_empty()
+                && ui.small_button(tr("全て解除", "Clear all")).clicked()
+            {
+                self.comet_marks.clear();
+                self.update_frame_marks();
+            }
+            ui.separator();
+        }
+        if let Some(i) = self.selected {
+            let f = &self.frames[i];
+            let mut s = f.name.clone();
+            if let Some(a) = f.align {
+                s.push_str(&trf!(
+                    "  回転 {:.2}°  移動 ({:.1}, {:.1})",
+                    "  rotation {:.2}°  shift ({:.1}, {:.1})",
+                    a.t.rotation_deg(),
+                    a.t.m[2],
+                    a.t.m[5]
+                ));
+            }
+            // one line (side by side the panes must start at the same height)
+            ui.add(egui::Label::new(s).truncate())
+                .on_hover_text(&self.frames[i].name);
+        }
+    }
+
+    fn central(&mut self, ui: &mut egui::Ui) {
+        // side by side for tall images (Seestar), one at a time for wide ones (DRACO, mosaics)
+        let tall = {
+            let v = if self.stack_view.tex.is_some() {
+                &self.stack_view
+            } else {
+                &self.frame_view
+            };
+            v.h > v.w
+        };
+        let split = (self.stack.is_some() || self.live_label.is_some())
+            && match self.layout {
+                Layout::Split => true,
+                Layout::Single => false,
+                Layout::Auto => tall,
+            };
+        ui.horizontal(|ui| {
+            // version first (right edge), the rest gets what is left so long names truncate
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{APP_NAME} v{VERSION}")).weak());
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(tr("表示", "View")).color(pal::MUTED));
+                    for (l, name) in [
+                        (Layout::Auto, tr("自動", "Auto")),
+                        (Layout::Split, tr("並べる", "Side by side")),
+                        (Layout::Single, tr("1枚", "Single")),
+                    ] {
+                        ui.selectable_value(&mut self.layout, l, name);
+                    }
+                    if self.layout == Layout::Auto && self.stack.is_some() {
+                        ui.label(
+                            egui::RichText::new(if tall {
+                                tr("縦長 → 並べて表示", "tall → side by side")
+                            } else {
+                                tr("横長 → 1枚ずつ", "wide → one at a time")
+                            })
+                            .small()
+                            .color(pal::MUTED),
+                        );
+                    }
+                    ui.separator();
+                    // live view while stacking (takes effect from the next stack)
+                    ui.add_enabled_ui(!self.busy(), |ui| {
+                        ui.label(egui::RichText::new(tr("途中経過", "Live")).color(pal::MUTED))
+                            .on_hover_text(tr(
+                                "スタック中に、足しているフレームとそこまでの結果を表示（オンにするとスタックが遅くなります）",
+                                "While stacking, show the frame being added and the result so far (slows stacking down)",
+                            ));
+                        for (m, name) in [
+                            (LiveMode::Off, tr("オフ", "Off")),
+                            (LiveMode::Sec1, tr("1秒", "1 s")),
+                            (LiveMode::Every, tr("全部", "Every frame")),
+                        ] {
+                            ui.selectable_value(&mut self.live_mode, m, name);
+                        }
+                    });
+                    ui.separator();
+                    if !split {
+                        ui.selectable_value(
+                            &mut self.view,
+                            View::Stack,
+                            tr("スタック結果", "Stack"),
+                        );
+                        ui.selectable_value(
+                            &mut self.view,
+                            View::Frame,
+                            tr("選択フレーム", "Frame"),
+                        );
+                        ui.separator();
+                        match self.view {
+                            View::Stack => self.stack_header(ui),
+                            View::Frame => self.frame_header(ui),
+                        }
+                    }
+                });
+            });
+        });
+        if split || self.view == View::Stack {
+            // (not over a live image: the crop belongs to the finished result)
+            if let Some(res) = self.stack.clone().filter(|_| self.live_label.is_none()) {
+                ui.horizontal(|ui| {
+                    ui.toggle_value(&mut self.stack_view.crop_edit, tr("クロップ編集", "Edit crop"))
+                        .on_hover_text(tr("枠の辺・角をドラッグで調整（Ctrl+ドラッグで枠ごと移動）。保存はこの範囲", "Drag the edges or corners (Ctrl+drag moves the whole frame). Saving uses this area"));
+                    if ui.small_button(tr("自動", "Auto")).on_hover_text(tr("欠けのない範囲", "Area without gaps")).clicked() {
+                        self.stack_view.crop = Some(self.crop_for(&res));
+                    }
+                    if ui
+                        .add_enabled(!self.stack_geo.is_empty(), egui::Button::new(tr("共通範囲", "Common area")).small())
+                        .on_hover_text(tr("全フレームが重なる範囲だけにする（枚数が減る縁のつなぎ目を落とす）", "Only the area covered by all frames (drops the thinner edges)"))
+                        .clicked()
+                    {
+                        match self.common_crop(&res) {
+                            Some(c) => self.stack_view.crop = Some(c),
+                            None => self.status = tr("全フレームが重なる範囲がありません（モザイクなど）", "No area is covered by all frames (a mosaic?)").into(),
+                        }
+                    }
+                    if ui.small_button(tr("全体", "Full")).clicked() {
+                        self.stack_view.crop = None;
+                    }
+                    match self.stack_view.crop {
+                        Some(c) => ui.label(trf!("保存範囲 {}×{}", "Save area {}×{}", (c[2] - c[0]).round(), (c[3] - c[1]).round())),
+                        None => ui.label(trf!("保存範囲 全体 {}×{}", "Save area: full {}×{}", res.w, res.h)),
+                    };
+                });
+            }
+        }
+        if split {
+            // zoom and position follow each other. Compared with the last synced state (not
+            // only the state before this frame's input), so a reset outside the UI — a new
+            // stack result or a frame of another size shown at fit — is followed too.
+            self.sync_split_views();
+            ui.columns(2, |cols| {
+                cols[0].horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr("スタック結果", "Stack")).strong());
+                    self.stack_header(ui);
+                });
+                self.stack_view.show(&mut cols[0]);
+                cols[1].horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr("選択フレーム", "Frame")).strong());
+                    self.frame_header(ui);
+                });
+                self.frame_view.show(&mut cols[1]);
+            });
+            self.sync_split_views();
+        } else {
+            match self.view {
+                View::Stack => self.stack_view.show(ui),
+                View::Frame => self.frame_view.show(ui),
+            }
+        }
+        if let Some((x, y)) = self.frame_view.clicked.take() {
+            if self.comet_mode {
+                if let Some(i) = self.selected {
+                    let ctx = ui.ctx().clone();
+                    self.start_comet_mark(i, x, y, &ctx);
+                }
+            }
+        }
+        self.stack_view.clicked = None;
+    }
+}
+
+/// Largest-ish rectangle without missing data: coverage >= 50% of max (single field) or >= 1 (mosaic).
+fn auto_crop(res: &StackResult, mosaic: bool) -> [f32; 4] {
+    let maxc = *res.coverage.iter().max().unwrap_or(&1);
+    let minc = if mosaic {
+        1
+    } else {
+        ((maxc as f32) * 0.5).ceil() as u16
+    };
+    let (x, y, w, h) = crop_rect(&res.coverage, res.w, res.h, minc.max(1));
+    [x as f32, y as f32, (x + w) as f32, (y + h) as f32]
+}
+
+/// Compact exposure for thumbnails: "3h42m", "36m", "45s".
+fn fmt_exp_short(sec: f64) -> String {
+    let s = sec.round() as u64;
+    let (h, m) = (s / 3600, (s % 3600) / 60);
+    if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn fmt_exp(sec: f64) -> String {
+    let s = sec.round() as u64;
+    let (h, m, ss) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        trf!("{h}時間{m:02}分{ss:02}秒", "{h}h {m:02}m {ss:02}s")
+    } else if m > 0 {
+        trf!("{m}分{ss:02}秒", "{m}m {ss:02}s")
+    } else {
+        trf!("{ss}秒", "{ss}s")
+    }
+}
+
+/// YYYYMMDD from unix days (UTC)
+/// One observing night in the thumbnail list (frame indices in list order).
+struct Night {
+    label: String,
+    /// "03:02–04:49" (JST)
+    range: String,
+    tip: String,
+    members: Vec<usize>,
+    inc: usize,
+}
+
+fn ymd_from_days(z: i64) -> String {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}{:02}{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn bump<'a>(v: &mut Vec<(&'a str, &'a str, usize)>, short: &'a str, long: &'a str) {
+    if let Some(e) = v.iter_mut().find(|e| e.1 == long) {
+        e.2 += 1;
+    } else {
+        v.push((short, long, 1));
+    }
+}
+
+fn short(s: &str, n: usize) -> String {
+    let c: Vec<char> = s.chars().collect();
+    if c.len() <= n {
+        s.to_string()
+    } else {
+        let k = n.saturating_sub(1);
+        format!("…{}", c[c.len() - k..].iter().collect::<String>())
+    }
+}
+
+fn tile_tooltip(ui: &mut egui::Ui, f: &FrameEntry, is_ref: bool, weight: Option<(f32, f32)>) {
+    // readable in both themes (yellow is invisible on the light background)
+    let dark = ui.visuals().dark_mode;
+    let warn = if dark {
+        Color32::from_rgb(255, 200, 40)
+    } else {
+        Color32::from_rgb(160, 85, 0)
+    };
+    let bad = if dark {
+        Color32::from_rgb(240, 120, 120)
+    } else {
+        Color32::from_rgb(180, 30, 30)
+    };
+
+    ui.label(egui::RichText::new(&f.name).strong());
+    if let Some(e) = &f.err {
+        ui.colored_label(Color32::RED, e);
+        return;
+    }
+    let Some(i) = &f.info else {
+        ui.label(tr("解析中…", "Analyzing…"));
+        return;
+    };
+    if i.n_sub > 1 {
+        ui.label(trf!(
+            "{}×{}  スタック済み: サブ {}枚 × {:.0}s（総露出 {}）",
+            "{}×{}  stacked: {} subs × {:.0}s (total {})",
+            i.w,
+            i.h,
+            i.n_sub,
+            i.exptime,
+            fmt_exp(i.total_exp)
+        ));
+    } else {
+        ui.label(trf!(
+            "{}×{}  {}  露出 {:.1}s",
+            "{}×{}  {}  exposure {:.1}s",
+            i.w,
+            i.h,
+            i.cfa.map(|c| c.name()).unwrap_or("Mono/RGB"),
+            i.exptime
+        ));
+    }
+    if let Some(d) = &i.date_obs {
+        ui.label(format!("DATE-OBS {d}"));
+    }
+    ui.label(trf!(
+        "星数 {}   FWHM {:.2}px   楕円率 {:.2}",
+        "Stars {}   FWHM {:.2}px   elongation {:.2}",
+        i.n_stars,
+        i.fwhm,
+        i.ell
+    ));
+    ui.label(trf!(
+        "背景 {:.4}   ノイズ {:.5}",
+        "Background {:.4}   noise {:.5}",
+        i.bg,
+        i.noise
+    ));
+    if is_ref {
+        ui.colored_label(warn, tr("リファレンス", "Reference"));
+    }
+    match f.align {
+        Some(a) => {
+            ui.label(trf!(
+                "位置合わせ: 一致 {}星  残差 {:.2}px  回転 {:.2}°",
+                "Alignment: {} stars matched  residual {:.2}px  rotation {:.2}°",
+                a.n_match,
+                a.rms,
+                a.t.rotation_deg()
+            ));
+            let v = &f.verdict;
+            ui.label(trf!(
+                "比較: 星数 {:.0}%  FWHM {:.0}%  背景 {:+.1}σ  ノイズ {}  (パネル{})",
+                "vs ref: stars {:.0}%  FWHM {:.0}%  background {:+.1}σ  noise {}  (panel {})",
+                v.star_ratio * 100.0,
+                v.fwhm_ratio * 100.0,
+                v.bg_rise,
+                if v.noise_ratio > 0.0 {
+                    trf!("{:.2}倍", "{:.2}×", v.noise_ratio)
+                } else {
+                    "—".into()
+                },
+                v.group + 1
+            ));
+            ui.label(trf!(
+                "雲: 背景むら {:.2}σ  もや {:.2}‰{}   透明度 {:.0}%（最悪区画 {:.0}%）",
+                "Clouds {:.2}σ  haze {:.2}‰{}   transparency {:.0}% (worst cell {:.0}%)",
+                v.cloud,
+                v.haze,
+                if v.haze_cross {
+                    tr("（別の夜と比較）", " (vs other nights)")
+                } else {
+                    ""
+                },
+                v.transparency * 100.0,
+                v.local_tr * 100.0
+            ));
+        }
+        None => {
+            ui.colored_label(bad, tr("位置合わせ失敗", "Not aligned"));
+        }
+    }
+    if let Some((w, rel)) = weight {
+        ui.label(trf!(
+            "スタック重み {:.2}（採用平均比 {:.0}%）",
+            "Stack weight {:.2} ({:.0}% of the included mean)",
+            w,
+            rel * 100.0
+        ));
+    }
+    if !f.verdict.reasons.is_empty() {
+        ui.colored_label(
+            bad,
+            trf!(
+                "自動判定: 除外（{}）",
+                "Automatic: rejected ({})",
+                f.verdict
+                    .reasons
+                    .iter()
+                    .map(|r| r.label())
+                    .collect::<Vec<_>>()
+                    .join(tr("・", "/"))
+            ),
+        );
+    }
+    if let Some(n) = &f.note {
+        ui.colored_label(warn, n);
+    }
+    match f.manual {
+        Manual::Include => {
+            ui.colored_label(warn, tr("手動: 採用", "Manual: included"));
+        }
+        Manual::Exclude => {
+            ui.colored_label(warn, tr("手動: 除外", "Manual: excluded"));
+        }
+        Manual::Auto => {}
+    }
+    ui.weak(tr(
+        "クリック:表示  ダブルクリック:採用/除外切替  右クリック:メニュー",
+        "Click: view  Double-click: include/exclude  Right-click: menu",
+    ));
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings_if_changed();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        self.handle_keys(&ctx);
+        // settings are compared (JSON) at most once a second, and once more on exit
+        if self.settings_checked.elapsed().as_secs_f32() >= 1.0 {
+            self.settings_checked = std::time::Instant::now();
+            self.save_settings_if_changed();
+        }
+        self.found_window(&ctx);
+        // drag & drop
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let paths = if dropped.len() == 1 && dropped[0].is_dir() {
+                list_fits(&dropped[0])
+            } else {
+                dropped
+            };
+            self.open_paths(paths, &ctx);
+        }
+        egui::Panel::top("top")
+            .frame(
+                egui::Frame::new()
+                    .fill(pal::SIDE)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .stroke(Stroke::new(1.0, pal::LINE)),
+            )
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                self.top_bar(ui);
+                ui.add_space(2.0);
+            });
+        egui::Panel::left("left")
+            .resizable(true)
+            .default_size(440.0)
+            .min_size(260.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal::SIDE)
+                    .inner_margin(10)
+                    .stroke(Stroke::new(1.0, pal::LINE)),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                card(ui, |ui| self.settings(ui));
+                card(ui, |ui| self.overview(ui));
+                self.thumbs(ui);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal::BG).inner_margin(10))
+            .show(ui, |ui| {
+                self.central(ui);
+            });
+    }
+}
+
+/// UI language at start: the saved choice, else the OS language (Japanese if the OS is Japanese,
+/// English otherwise).
+fn initial_english() -> bool {
+    if let Some(l) = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+        .and_then(|s| s.lang)
+    {
+        return l != "ja";
+    }
+    !os_is_japanese()
+}
+
+#[cfg(windows)]
+fn os_is_japanese() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: no arguments, returns the LANGID of the user's UI language
+    let id = unsafe { GetUserDefaultUILanguage() };
+    id & 0x3ff == 0x11 // LANG_JAPANESE
+}
+
+#[cfg(not(windows))]
+fn os_is_japanese() -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .map(|v| v.starts_with("ja"))
+        .unwrap_or(false)
+}
+
+/// Second handle to the log file, written without allocating when memory runs out.
+static CRASH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// The system allocator, noting failed allocations in the log (the process then aborts with
+/// 0xc0000409 and nothing else would say that memory ran out).
+struct LoggingAlloc;
+
+impl LoggingAlloc {
+    fn failed(size: usize) {
+        use std::io::Write;
+        if let Some(mut f) = CRASH_LOG.get() {
+            // format the size without allocating
+            let mut buf = [0u8; 20];
+            let mut i = buf.len();
+            let mut n = size;
+            loop {
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 || i == 0 {
+                    break;
+                }
+            }
+            let _ = f.write_all(b"OUT OF MEMORY: allocation of ");
+            let _ = f.write_all(&buf[i..]);
+            let _ = f.write_all(b" bytes failed\n");
+        }
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for LoggingAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            Self::failed(l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if p.is_null() {
+            Self::failed(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if q.is_null() {
+            Self::failed(n);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: LoggingAlloc = LoggingAlloc;
+
+fn main() -> eframe::Result {
+    migrate_old_settings();
+    fitstack_core::i18n::set_english(initial_english());
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1500.0, 950.0])
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }))
+            .with_title(APP_NAME),
+        ..Default::default()
+    };
+    eframe::run_native(APP_DIR, opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Threshold slider with [-] [+] buttons (step), returns true when changed.
+fn th_slider(
+    ui: &mut egui::Ui,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    log: bool,
+    label: &str,
+    hover: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (lo, hi) = (*range.start(), *range.end());
+        if ui.small_button("－").clicked() {
+            *v = (((*v - step) / step).round() * step).clamp(lo, hi);
+            changed = true;
+        }
+        // [-] bar [+] value label
+        let r = ui.add(egui::Slider::new(v, range.clone()).logarithmic(log).show_value(false));
+        if ui.small_button("＋").clicked() {
+            *v = (((*v + step) / step).round() * step).clamp(lo, hi);
+            changed = true;
+        }
+        let decimals = (-step.log10()).ceil().max(0.0) as usize;
+        let d = ui.add(egui::DragValue::new(v).range(range).speed(step).fixed_decimals(decimals));
+        let l = ui.label(label);
+        if let Some(h) = hover {
+            r.clone().on_hover_text(h);
+            d.clone().on_hover_text(h);
+            l.on_hover_text(h);
+        }
+        changed |= r.changed() || d.changed();
+    });
+    changed
+}

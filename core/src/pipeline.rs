@@ -1,0 +1,3441 @@
+//! High-level pipeline: analyze -> reference -> align (incl. mosaic chaining) -> evaluate -> stack.
+
+use crate::i18n::tr;
+use crate::trf;
+use crate::align::{align, Affine, AlignOpts, AlignResult};
+use crate::cfa::{self, Cfa};
+use crate::fits;
+use crate::stars::{detect_stars, shape_stats, Star};
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfaChoice {
+    Auto,
+    Mono,
+    Force(Cfa),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebayerMode {
+    Bilinear,
+    SuperPixel,
+}
+
+#[derive(Clone)]
+pub struct FrameInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub w: usize,
+    pub h: usize,
+    pub planes: usize,
+    pub cfa: Option<Cfa>,
+    pub exptime: f64,
+    /// number of sub-exposures already combined in this file (stacked input), 1 for a single sub
+    pub n_sub: u32,
+    /// pixel scale (deg/px) from the header, if known
+    pub scale_deg: Option<f64>,
+    /// total integration of this file in seconds
+    pub total_exp: f64,
+    pub date_obs: Option<String>,
+    pub ra: Option<f64>,  // degrees
+    pub dec: Option<f64>, // degrees
+    pub filter: Option<String>,
+    pub instrument: Option<String>,
+    pub stars: Vec<Star>,
+    pub n_stars: usize,
+    pub fwhm: f32,
+    pub ell: f32,
+    pub bg: f32,
+    pub noise: f32,
+    pub chan_bg: [f32; 3],
+    pub chan_noise: [f32; 3],
+    pub thumb: Vec<f32>,
+    pub tw: usize,
+    pub th: usize,
+    pub hot: Vec<u32>,
+    /// coarse background map (luminance, detection scale)
+    pub bg_grid: Vec<f32>,
+    pub bg_gw: usize,
+    pub bg_gh: usize,
+    pub bg_tile: usize,
+    pub det_scale: usize,
+    /// small luminance image (same geometry as the thumbnail)
+    pub lum_small: Vec<f32>,
+    /// small colour image (3 planes, same geometry as lum_small)
+    pub small_rgb: Vec<f32>,
+    pub sw: usize,
+    pub sh: usize,
+    /// full-resolution pixels per small pixel
+    pub small_px: f64,
+    /// valid rectangle (x0, y0, x1, y1) of a stacked/processed input whose borders hold no data
+    /// (zeros) or only a few subs (noisy rim); None = whole frame
+    pub valid: Option<[usize; 4]>,
+    /// written by FitStack (a re-stack: wider, drifted canvas)
+    pub by_fitstack: bool,
+    /// DWARFLAB telescope (DATE-OBS = end of exposure), from ORIGIN / TELESCOP / INSTRUME
+    pub is_dwarf: bool,
+    /// which program made a stacked file: 1 = camera (STACKCNT: Seestar, DWARF), 2 = other (NCOMBINE/WZNSUBS)
+    pub stack_kind: u8,
+}
+
+fn parse_sexa(s: &str, hours: bool) -> Option<f64> {
+    let s = s.trim();
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(v);
+    }
+    let neg = s.starts_with('-');
+    let parts: Vec<f64> = s
+        .trim_start_matches(['-', '+'])
+        .split(|c: char| c == ':' || c == ' ' || c == 'h' || c == 'm' || c == 'd' || c == 's')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut v = parts[0];
+    if parts.len() > 1 {
+        v += parts[1] / 60.0;
+    }
+    if parts.len() > 2 {
+        v += parts[2] / 3600.0;
+    }
+    if neg {
+        v = -v;
+    }
+    Some(if hours { v * 15.0 } else { v })
+}
+
+/// RA/DEC (degrees) from a header (decimal RA/DEC or sexagesimal OBJCTRA/OBJCTDEC).
+pub fn header_radec(hd: &fits::Header) -> Option<(f64, f64)> {
+    let ra = hd
+        .get_str("RA")
+        .and_then(|s| parse_sexa(&s, false))
+        .or_else(|| hd.get_str("OBJCTRA").and_then(|s| parse_sexa(&s, true)))?;
+    let dec = hd
+        .get_str("DEC")
+        .and_then(|s| parse_sexa(&s, false))
+        .or_else(|| hd.get_str("OBJCTDEC").and_then(|s| parse_sexa(&s, false)))?;
+    Some((ra, dec))
+}
+
+/// Pixel scale in degrees/pixel from FOCALLEN (mm) and XPIXSZ (µm), or from a CD matrix.
+pub fn header_scale_deg(hd: &fits::Header) -> Option<f64> {
+    if let (Some(f), Some(p)) = (hd.get_f64("FOCALLEN"), hd.get_f64("XPIXSZ")) {
+        if f > 0.0 && p > 0.0 {
+            return Some(p / f * 206.265 / 3600.0);
+        }
+    }
+    let c11 = hd.get_f64("CD1_1")?;
+    let c21 = hd.get_f64("CD2_1").unwrap_or(0.0);
+    Some((c11 * c11 + c21 * c21).sqrt())
+}
+
+pub fn ang_dist_deg(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (r1, d1, r2, d2) = (a.0.to_radians(), a.1.to_radians(), b.0.to_radians(), b.1.to_radians());
+    let c = d1.sin() * d2.sin() + d1.cos() * d2.cos() * (r1 - r2).cos();
+    c.clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// A FITS file found by the overlap search.
+#[derive(Clone, Debug)]
+pub struct FoundFits {
+    pub path: PathBuf,
+    pub dist_deg: f64,
+    pub object: Option<String>,
+    pub date: Option<String>,
+    pub n_sub: u32,
+}
+
+/// Walk `root` (depth <= max_depth) for FITS files that overlap the given pointings.
+/// `skip`: paths or bare file names already loaded. `targets`: RA/DEC of loaded frames; `geom`: required (NAXIS1, NAXIS2); `fov_deg`: short side of the field.
+pub fn find_overlapping(
+    root: &Path,
+    max_depth: usize,
+    targets: &[(f64, f64)],
+    geom: (usize, usize),
+    fov_deg: f64,
+    want_stacked: bool,
+    skip: &std::collections::HashSet<PathBuf>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+) -> Vec<FoundFits> {
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let hidden = p.file_name().map(|n| {
+                    let n = n.to_string_lossy();
+                    n == "__MACOSX" || n.starts_with('.')
+                });
+                if depth < max_depth && hidden != Some(true) {
+                    stack.push((p, depth + 1));
+                }
+            } else if is_fits_file(&p)
+                && !skip.contains(&p)
+                && !p.file_name().map(|n| skip.contains(Path::new(n))).unwrap_or(false)
+            {
+                files.push(p);
+            }
+        }
+    }
+    let n = files.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let lim = 0.8 * fov_deg;
+    let mut out: Vec<FoundFits> = files
+        .par_iter()
+        .filter_map(|p| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if d % 20 == 0 || d == n {
+                progress(d, n);
+            }
+            let (h, _) = fits::read_header(p).ok()?;
+            let w = h.get_i64("NAXIS1")? as usize;
+            let hh = h.get_i64("NAXIS2")? as usize;
+            if (w, hh) != geom {
+                return None;
+            }
+            let n_sub = h.get_i64("STACKCNT").or_else(|| h.get_i64("NCOMBINE")).unwrap_or(1).max(1) as u32;
+            if (n_sub > 1) != want_stacked {
+                return None;
+            }
+            // never offer FitStack's own results
+            let ours = h.get_str("CREATOR").map(|c| is_own_creator(&c)).unwrap_or(false)
+                || h.get_str("STACKMTH").map(|m| m.trim() == "KAPPA-SIGMA").unwrap_or(false);
+            if ours {
+                return None;
+            }
+            let rd = header_radec(&h)?;
+            let dist = targets.iter().map(|t| ang_dist_deg(*t, rd)).fold(f64::MAX, f64::min);
+            (dist < lim).then(|| FoundFits { path: p.clone(), dist_deg: dist, object: h.get_str("OBJECT"), date: h.get_str("DATE-OBS"), n_sub })
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+pub fn header_cfa(h: &fits::Header) -> Option<Cfa> {
+    let p = h.get_str("BAYERPAT").or_else(|| h.get_str("COLORTYP")).and_then(|s| Cfa::parse(&s))?;
+    let dx = h.get_i64("XBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
+    let dy = h.get_i64("YBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
+    Some(p.shifted(dx, dy))
+}
+
+/// Load a frame as processed pixels (raw CFA kept as 1 plane) and its CFA.
+pub fn load_raw(path: &Path, choice: CfaChoice) -> Result<(fits::FitsImage, Option<Cfa>), String> {
+    let img = fits::read_fits(path)?;
+    let cfa = if img.planes != 1 {
+        None
+    } else {
+        match choice {
+            CfaChoice::Auto => header_cfa(&img.header),
+            CfaChoice::Mono => None,
+            CfaChoice::Force(c) => Some(c),
+        }
+    };
+    Ok((img, cfa))
+}
+
+pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<FrameInfo, String> {
+    let (img, cfa) = load_raw(path, choice)?;
+    let (w, h) = (img.w, img.h);
+    let hd = img.header.clone();
+    let hd = &hd;
+    let exptime = hd.get_f64("EXPTIME").or_else(|| hd.get_f64("EXPOSURE")).unwrap_or(1.0).max(1e-6);
+    let n_sub = hd
+        .get_i64("STACKCNT")
+        .or_else(|| hd.get_i64("NCOMBINE"))
+        .or_else(|| hd.get_i64("WZNSUBS"))
+        .unwrap_or(1)
+        .max(1) as u32;
+    // DWARFLAB (Draco/Dwarf) stacks store the TOTAL exposure in EXPTIME
+    let dwarf = is_dwarf(hd.get_str("ORIGIN").as_deref(), hd.get_str("TELESCOP").as_deref().or(hd.get_str("INSTRUME").as_deref()));
+    // FitStack up to 0.6.8 also wrote the total into EXPTIME (recognisable by STACKMTH)
+    let fitstack_old = hd.get_str("STACKMTH").map(|m| m.trim() == "KAPPA-SIGMA").unwrap_or(false) && hd.get_f64("TOTALEXP").is_none();
+    let (exptime, dwarf_total) = if (dwarf || fitstack_old) && n_sub > 1 { (exptime / n_sub as f64, Some(exptime)) } else { (exptime, None) };
+    let total_exp = hd
+        .get_f64("TOTALEXP")
+        .or_else(|| hd.get_f64("LIVETIME"))
+        .or(dwarf_total)
+        .unwrap_or(exptime * n_sub as f64);
+    let ra = hd
+        .get_str("RA")
+        .and_then(|s| parse_sexa(&s, false))
+        .or_else(|| hd.get_str("OBJCTRA").and_then(|s| parse_sexa(&s, true)));
+    let dec = hd
+        .get_str("DEC")
+        .and_then(|s| parse_sexa(&s, false))
+        .or_else(|| hd.get_str("OBJCTDEC").and_then(|s| parse_sexa(&s, false)));
+
+    let mut img = img;
+    let (chan_bg, chan_noise, hot) = if img.planes == 1 {
+        let (m, s) = cfa::cfa_channel_stats(&img.data, w, h, cfa);
+        let hot = cfa::hot_candidates(&img.data, w, h, cfa, &m, &s);
+        // remove single-pixel spikes before star detection / thumbnail
+        cfa::fix_pixels(&mut img.data, w, h, cfa, &hot);
+        (m, s, hot)
+    } else {
+        let n = w * h;
+        let mut m = [0f32; 3];
+        let mut s = [0f32; 3];
+        for c in 0..3 {
+            let p = c.min(img.planes - 1);
+            let st = cfa::robust_stats(img.data[p * n..(p + 1) * n].iter().step_by((n / 300_000).max(1)).copied());
+            m[c] = st.0;
+            s[c] = st.1;
+        }
+        (m, s, Vec::new())
+    };
+
+    // luminance for detection + colour preview for thumbnail
+    let (lum, lw, lh, scale, col, cw, ch, cplanes) = if let Some(c) = cfa {
+        let (l, lw, lh) = cfa::bin2(&img.data, w, h);
+        let (sp, sw, sh) = cfa::superpixel(&img.data, w, h, c);
+        (l, lw, lh, 2usize, sp, sw, sh, 3usize)
+    } else if img.planes >= 3 {
+        let n = w * h;
+        let mut l = vec![0f32; n];
+        for i in 0..n {
+            l[i] = (img.data[i] + img.data[n + i] + img.data[2 * n + i]) / 3.0;
+        }
+        let col = img.data[..3 * n].to_vec();
+        if n > 16_000_000 {
+            let (b, bw, bh) = cfa::bin2(&l, w, h);
+            (b, bw, bh, 2, col, w, h, 3)
+        } else {
+            (l, w, h, 1, col, w, h, 3)
+        }
+    } else if w * h > 16_000_000 {
+        let (b, bw, bh) = cfa::bin2(&img.data, w, h);
+        (b.clone(), bw, bh, 2, b, bw, bh, 1)
+    } else {
+        (img.data.clone(), w, h, 1, img.data.clone(), w, h, 1)
+    };
+
+    let det = detect_stars(&lum, lw, lh, sigma, 600);
+    let s = scale as f64;
+    let off = (s - 1.0) / 2.0;
+    let stars: Vec<Star> = det
+        .stars
+        .iter()
+        // flux in full-resolution pixel units (the detection image may be a 2x2 average), so that
+        // transparency ratios between CFA subs and RGB stacked files are comparable
+        .map(|st| Star { x: st.x * s + off, y: st.y * s + off, fwhm: st.fwhm * scale as f32, flux: st.flux * (scale * scale) as f32, ..*st })
+        .collect();
+    let mut stars = stars;
+    if let Some(c) = cfa {
+        crate::stars::refine_centroids_cfa(&img.data, w, h, c, &mut stars);
+    }
+    let (fwhm, ell) = shape_stats(&stars);
+    let (thumb, tw, th) = crate::stretch::downsample(&col, cw, ch, cplanes, 256);
+    let fd = ((cw.max(ch) as f64 / 256.0).ceil()).max(1.0);
+    let col_scale = w as f64 / cw as f64;
+    let tn = tw * th;
+    let lum_small: Vec<f32> = (0..tn).map(|i| (0..cplanes).map(|c| thumb[c * tn + i]).sum::<f32>() / cplanes as f32).collect();
+    let thumb = if cplanes == 1 {
+        let mut t = thumb.clone();
+        t.extend_from_slice(&thumb);
+        t.extend_from_slice(&thumb);
+        t
+    } else {
+        thumb
+    };
+
+    let small_rgb = thumb.clone();
+    let valid = if cfa.is_none() { valid_rect(&img.data, w, h, img.planes) } else { None };
+    Ok(FrameInfo {
+        name: path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        path: path.to_path_buf(),
+        w,
+        h,
+        planes: img.planes,
+        cfa,
+        exptime,
+        n_sub,
+        scale_deg: header_scale_deg(hd),
+        total_exp,
+        date_obs: hd.get_str("DATE-OBS"),
+        ra,
+        dec,
+        filter: hd.get_str("FILTER"),
+        instrument: hd.get_str("INSTRUME").or_else(|| hd.get_str("TELESCOP")),
+        stars,
+        n_stars: det.n_total,
+        fwhm,
+        ell,
+        bg: det.bg,
+        noise: det.noise,
+        chan_bg,
+        chan_noise,
+        thumb,
+        tw,
+        th,
+        hot,
+        bg_grid: det.grid.clone(),
+        bg_gw: det.gw,
+        bg_gh: det.gh,
+        bg_tile: det.tile,
+        det_scale: scale,
+        lum_small,
+        small_rgb,
+        sw: tw,
+        sh: th,
+        small_px: fd * col_scale,
+        valid,
+        stack_kind: if n_sub <= 1 { 0 } else if hd.get_i64("STACKCNT").is_some() { 1 } else { 2 },
+        by_fitstack: hd.get_str("CREATOR").map(|c| is_own_creator(&c)).unwrap_or(false) || hd.get_str("STACKMTH").map(|m| m.trim() == "KAPPA-SIGMA").unwrap_or(false),
+        is_dwarf: dwarf,
+    })
+}
+
+/// Valid area of a non-CFA input: blocks touching the border that are empty (zeros / NaN) or much
+/// noisier than the frame (rim of a stack covered by few subs) are cut off; returns the largest
+/// rectangle without such blocks, or None when the whole frame is fine.
+pub fn valid_rect(data: &[f32], w: usize, h: usize, planes: usize) -> Option<[usize; 4]> {
+    const B: usize = 32;
+    let (gw, gh) = (w / B, h / B);
+    if gw < 8 || gh < 8 || data.len() < w * h {
+        return None;
+    }
+    let n = w * h;
+    let lum = |i: usize| -> f32 {
+        let mut s = 0f32;
+        for c in 0..planes.min(3) {
+            s += data[c * n + i];
+        }
+        s / planes.min(3) as f32
+    };
+    let stats: Vec<(f32, f32)> = (0..gw * gh)
+        .into_par_iter()
+        .map(|k| {
+            let (bx, by) = (k % gw, k / gw);
+            let mut zeros = 0usize;
+            let mut d: Vec<f32> = Vec::with_capacity(B * B);
+            for y in by * B..(by + 1) * B {
+                for x in bx * B..(bx + 1) * B - 1 {
+                    let (a, b) = (lum(y * w + x), lum(y * w + x + 1));
+                    if !a.is_finite() || a == 0.0 {
+                        zeros += 1;
+                        continue;
+                    }
+                    if b.is_finite() && b != 0.0 {
+                        d.push((a - b).abs());
+                    }
+                }
+            }
+            let zf = zeros as f32 / (B * (B - 1)) as f32;
+            let noise = if d.len() > 20 { cfa::median_of(&mut d) } else { f32::INFINITY };
+            (zf, noise)
+        })
+        .collect();
+    let mut ns: Vec<f32> = stats.iter().filter(|s| s.0 < 0.02 && s.1.is_finite()).map(|s| s.1).collect();
+    if ns.len() < 16 {
+        return None;
+    }
+    let med = cfa::median_of(&mut ns).max(1e-12);
+    let bad: Vec<bool> = stats.iter().map(|&(zf, nz)| zf > 0.02 || !nz.is_finite() || nz > 1.8 * med).collect();
+    // only bad blocks connected to the border count (bright nebula inside is fine)
+    let mut rim = vec![false; gw * gh];
+    let mut stack: Vec<usize> = Vec::new();
+    for k in 0..gw * gh {
+        let (x, y) = (k % gw, k / gw);
+        if (x == 0 || y == 0 || x == gw - 1 || y == gh - 1) && bad[k] {
+            rim[k] = true;
+            stack.push(k);
+        }
+    }
+    while let Some(k) = stack.pop() {
+        let (x, y) = ((k % gw) as i64, (k / gw) as i64);
+        for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+            let (xx, yy) = (x + dx, y + dy);
+            if xx < 0 || yy < 0 || xx >= gw as i64 || yy >= gh as i64 {
+                continue;
+            }
+            let kk = yy as usize * gw + xx as usize;
+            if bad[kk] && !rim[kk] {
+                rim[kk] = true;
+                stack.push(kk);
+            }
+        }
+    }
+    if !rim.iter().any(|&r| r) {
+        return None;
+    }
+    let good: Vec<u16> = rim.iter().map(|&r| if r { 0 } else { 1 }).collect();
+    let (x, y, rw, rh) = crop_rect(&good, gw, gh, 1);
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    // one extra block of margin inside the cut, the partial last block counts as outside
+    let x0 = ((x + 1) * B).min(w);
+    let y0 = ((y + 1) * B).min(h);
+    let x1 = ((x + rw).saturating_sub(1) * B).max(x0 + 1).min(w);
+    let y1 = ((y + rh).saturating_sub(1) * B).max(y0 + 1).min(h);
+    Some([x0, y0, x1, y1])
+}
+
+/// Pixels that are hot in at least `frac` of frames (same geometry as frames[0]).
+pub fn build_hot_map(frames: &[&FrameInfo], frac: f32) -> Vec<u32> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for f in frames {
+        for &i in &f.hot {
+            *counts.entry(i).or_default() += 1;
+        }
+    }
+    let need = ((frames.len() as f32 * frac).ceil() as u32).max(2);
+    let mut v: Vec<u32> = counts.into_iter().filter(|&(_, c)| c >= need).map(|(i, _)| i).collect();
+    v.sort();
+    v
+}
+
+pub fn quality_score(f: &FrameInfo) -> f64 {
+    if f.fwhm <= 0.0 {
+        return 0.0;
+    }
+    f.n_stars as f64 / (f.fwhm as f64).max(0.5) / (1.0 + (f.ell as f64 - 1.0) * 2.0)
+}
+
+/// Reference frame: it fixes the canvas geometry and is the yardstick for the checks, so it should be
+/// a typical native frame, not the deepest file. Subs are preferred over stacked files; among stacked
+/// files those with the most common (sensor) size, not re-stacked by FitStack, ranked by quality.
+pub fn choose_reference(frames: &[Option<FrameInfo>]) -> Option<usize> {
+    let all: Vec<(usize, &FrameInfo)> = frames.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (i, f))).collect();
+    if all.is_empty() {
+        return None;
+    }
+    let subs: Vec<(usize, &FrameInfo)> = all.iter().copied().filter(|(_, f)| f.n_sub <= 1).collect();
+    if !subs.is_empty() {
+        return subs.iter().max_by(|a, b| quality_score(a.1).partial_cmp(&quality_score(b.1)).unwrap()).map(|x| x.0);
+    }
+    // only stacked files: most common size first, native (camera / other software) over FitStack re-stacks
+    let mut sizes: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for (_, f) in &all {
+        *sizes.entry((f.w, f.h)).or_default() += 1;
+    }
+    let common = sizes.iter().max_by_key(|(_, &c)| c).map(|(k, _)| *k).unwrap();
+    let mut pool: Vec<(usize, &FrameInfo)> = all.iter().copied().filter(|(_, f)| (f.w, f.h) == common && !f.by_fitstack).collect();
+    if pool.is_empty() {
+        pool = all.iter().copied().filter(|(_, f)| (f.w, f.h) == common).collect();
+    }
+    // within native stacks of the same size, more stars (depth, transparency) and sharp round stars
+    // make the best yardstick
+    pool.iter().max_by(|a, b| quality_score(a.1).partial_cmp(&quality_score(b.1)).unwrap()).map(|x| x.0)
+}
+
+fn ang_dist(a: &FrameInfo, b: &FrameInfo) -> Option<f64> {
+    let (ra1, de1, ra2, de2) = (a.ra?, a.dec?, b.ra?, b.dec?);
+    let (r1, d1, r2, d2) = (ra1.to_radians(), de1.to_radians(), ra2.to_radians(), de2.to_radians());
+    let c = d1.sin() * d2.sin() + d1.cos() * d2.cos() * (r1 - r2).cos();
+    Some(c.clamp(-1.0, 1.0).acos().to_degrees())
+}
+
+/// Align all frames to `ref_idx`. In mosaic mode, frames that do not overlap the
+/// reference are chained through already-aligned neighbours.
+pub fn align_all(
+    frames: &[Option<FrameInfo>],
+    ref_idx: usize,
+    mosaic: bool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+) -> Vec<Option<AlignResult>> {
+    let n = frames.len();
+    let mut res: Vec<Option<AlignResult>> = vec![None; n];
+    let Some(rf) = frames[ref_idx].as_ref() else { return res };
+    res[ref_idx] = Some(AlignResult { t: Affine::identity(), n_match: rf.stars.len(), rms: 0.0, flux_ratio: 1.0, flux_local_min: 1.0 });
+    let opts = AlignOpts::default();
+    let done = std::sync::atomic::AtomicUsize::new(1);
+    let exp_norm = |f: &FrameInfo, g: &FrameInfo| f.exptime / g.exptime;
+
+    // Pass 1: direct to reference
+    let direct: Vec<(usize, Option<AlignResult>)> = (0..n)
+        .into_par_iter()
+        .filter(|&i| i != ref_idx)
+        .map(|i| {
+            if cancel.load(Ordering::Relaxed) {
+                return (i, None);
+            }
+            let r = frames[i].as_ref().and_then(|f| {
+                align(&f.stars, &rf.stars, &opts).map(|mut a| {
+                    a.flux_ratio /= exp_norm(f, rf);
+                    a.flux_local_min /= exp_norm(f, rf);
+                    a
+                })
+            });
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            progress(d.min(n), n);
+            (i, r)
+        })
+        .collect();
+    for (i, r) in direct {
+        res[i] = r;
+    }
+    if !mosaic {
+        return res;
+    }
+
+    // Pass 2..: chain via aligned anchors
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let pending: Vec<usize> = (0..n).filter(|&i| res[i].is_none() && frames[i].is_some()).collect();
+        if pending.is_empty() {
+            break;
+        }
+        let aligned: Vec<usize> = (0..n).filter(|&i| res[i].is_some()).collect();
+        let snapshot = res.clone();
+        let found: Vec<(usize, AlignResult)> = pending
+            .par_iter()
+            .filter_map(|&i| {
+                let f = frames[i].as_ref()?;
+                let mut cands: Vec<(f64, usize)> = aligned
+                    .iter()
+                    .filter(|&&j| j != ref_idx)
+                    .map(|&j| {
+                        let g = frames[j].as_ref().unwrap();
+                        let d = ang_dist(f, g).unwrap_or((i as f64 - j as f64).abs() * 1e-3);
+                        (d, j)
+                    })
+                    .collect();
+                cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                // try nearest anchors, but spread across distinct positions
+                let mut tried = 0;
+                let mut used_pos: Vec<(f64, f64)> = Vec::new();
+                for (_, j) in cands {
+                    if tried >= 6 {
+                        break;
+                    }
+                    let g = frames[j].as_ref().unwrap();
+                    let aj = snapshot[j].unwrap();
+                    let c = aj.t.apply(g.w as f64 / 2.0, g.h as f64 / 2.0);
+                    if used_pos.iter().any(|p| (p.0 - c.0).abs() < g.w as f64 * 0.05 && (p.1 - c.1).abs() < g.h as f64 * 0.05) {
+                        continue;
+                    }
+                    used_pos.push(c);
+                    tried += 1;
+                    if let Some(a) = align(&f.stars, &g.stars, &opts) {
+                        if std::env::var("ALIGNDBG").is_ok() {
+                            eprintln!("ALIGNDBG {i} via {j}: rot {:.2} n {} rms {:.2} -> total rot {:.2}", a.t.rotation_deg(), a.n_match, a.rms, aj.t.compose(&a.t).rotation_deg());
+                        }
+                        return Some((
+                            i,
+                            AlignResult {
+                                t: aj.t.compose(&a.t),
+                                n_match: a.n_match,
+                                rms: a.rms,
+                                flux_ratio: a.flux_ratio / exp_norm(f, g) * aj.flux_ratio,
+                                flux_local_min: a.flux_local_min / exp_norm(f, g) * aj.flux_ratio,
+                            },
+                        ));
+                    }
+                }
+                None
+            })
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for (i, a) in found {
+            res[i] = Some(a);
+        }
+        let d = res.iter().filter(|r| r.is_some()).count();
+        progress(d, n);
+    }
+    // chained frames: adjust all together so that overlapping panels agree
+    if !cancel.load(Ordering::Relaxed) {
+        crate::mosaic::adjust(frames, ref_idx, &mut res);
+    }
+    res
+}
+
+#[derive(Clone, Debug)]
+pub struct Thresholds {
+    pub min_star_ratio: f32,
+    pub max_fwhm_ratio: f32,
+    pub min_transparency: f32,
+    pub max_bg_rise: f32, // in units of reference noise
+    pub max_ell: f32,
+    pub max_cloud: f32,       // background structure vs reference, in units of pixel noise
+    pub min_local_tr: f32,    // worst-cell transparency
+    pub max_haze: f32,        // faint large-scale background structure vs reference, per-mille of background
+    pub max_noise: f32,       // sky noise vs reference (exposure-normalized), ratio
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds {
+            min_star_ratio: 0.5,
+            max_fwhm_ratio: 1.5,
+            min_transparency: 0.75,
+            max_bg_rise: 30.0,
+            max_ell: 1.6,
+            max_cloud: 0.5,
+            min_local_tr: 0.7,
+            max_haze: 0.8,
+            max_noise: 1.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reason {
+    LoadError,
+    AlignFail,
+    FewStars,
+    Fwhm,
+    Transparency,
+    Background,
+    Elongation,
+    Cloud,
+    LocalTransparency,
+    Haze,
+    Noise,
+}
+
+impl Reason {
+    pub fn short(&self) -> &'static str {
+        match self {
+            Reason::LoadError => tr("読込×", "load×"),
+            Reason::AlignFail => tr("位置×", "align×"),
+            Reason::FewStars => tr("星数", "stars"),
+            Reason::Fwhm => "FWHM",
+            Reason::Transparency => tr("透明度", "transp."),
+            Reason::Background => tr("背景", "bg"),
+            Reason::Elongation => tr("流れ", "trail"),
+            Reason::Cloud => tr("雲", "cloud"),
+            Reason::LocalTransparency => tr("局所透明", "local"),
+            Reason::Haze => tr("もや", "haze"),
+            Reason::Noise => tr("ノイズ", "noise"),
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Reason::LoadError => tr("読込失敗", "Load failed"),
+            Reason::AlignFail => tr("位置合わせ失敗", "Not aligned"),
+            Reason::FewStars => tr("星数低下", "Few stars"),
+            Reason::Fwhm => tr("星像肥大", "Large FWHM"),
+            Reason::Transparency => tr("透明度低下(雲)", "Low transparency (cloud)"),
+            Reason::Background => tr("背景上昇", "Bright background"),
+            Reason::Elongation => tr("星像流れ", "Trailed stars"),
+            Reason::Cloud => tr("雲(背景むら)", "Clouds (uneven background)"),
+            Reason::LocalTransparency => tr("局所透明度低下", "Low local transparency"),
+            Reason::Haze => tr("もや(淡い背景むら)", "Haze (faint unevenness)"),
+            Reason::Noise => tr("ノイズ大(月・薄明)", "High noise (moon/twilight)"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Verdict {
+    pub ok: bool,
+    /// star-flux ratio of this frame's filter to the reference filter (0 = same filter)
+    pub filter_ratio: f32,
+    pub reasons: Vec<Reason>,
+    pub group: usize,
+    pub star_ratio: f32,
+    pub fwhm_ratio: f32,
+    pub transparency: f32,
+    pub bg_rise: f32,
+    pub cloud: f32,
+    pub local_tr: f32,
+    /// faint background structure vs reference, per-mille of the background
+    pub haze: f32,
+    /// haze measured against another night (stack without a same-night partner)
+    pub haze_cross: bool,
+    /// sky noise vs the photometric reference, exposure-normalized (bright moon / twilight)
+    pub noise_ratio: f32,
+}
+
+/// Evaluate frames. Each frame is compared against the reference of its mosaic panel group.
+pub fn evaluate(
+    frames: &[Option<FrameInfo>],
+    aligns: &[Option<AlignResult>],
+    ref_idx: usize,
+    th: &Thresholds,
+    mosaic: bool,
+) -> Vec<Verdict> {
+    let n = frames.len();
+    let mut group = vec![usize::MAX; n];
+    let mut group_ref: Vec<usize> = Vec::new();
+    if let Some(rf) = frames[ref_idx].as_ref() {
+        let tol = rf.w.min(rf.h) as f64 * 0.25;
+        let mut centers: Vec<(f64, f64)> = Vec::new();
+        let mut order: Vec<usize> = (0..n).filter(|&i| aligns[i].is_some()).collect();
+        order.sort_by_key(|&i| if i == ref_idx { 0 } else { 1 });
+        for i in order {
+            let f = frames[i].as_ref().unwrap();
+            let c = if mosaic { aligns[i].unwrap().t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0) } else { (0.0, 0.0) };
+            let g = centers.iter().position(|p| (p.0 - c.0).hypot(p.1 - c.1) < tol);
+            let g = match g {
+                Some(g) => g,
+                None => {
+                    centers.push(c);
+                    group_ref.push(i);
+                    centers.len() - 1
+                }
+            };
+            group[i] = g;
+            // best frame of group becomes group reference (ref frame stays for its own group)
+            if group_ref[g] != ref_idx {
+                let cur = frames[group_ref[g]].as_ref().unwrap();
+                if quality_score(f) > quality_score(cur) {
+                    group_ref[g] = i;
+                }
+            }
+        }
+    }
+    // background reference per group for the cloud/haze metrics: among the best-quality frames, the one
+    // whose background is most typical (smallest median haze against other frames of the group), so that
+    // a frame taken in haze never becomes the yardstick
+    // ... and per night: background structure (light pollution, gradients) differs from night to night,
+    // so each night is judged against its own most typical frame
+    let night: Vec<usize> = {
+        let mut ts: Vec<(f64, usize)> = (0..n).filter_map(|i| frames[i].as_ref().and_then(frame_time).map(|t| (t, i))).collect();
+        ts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut id = vec![0usize; n];
+        let mut cur = 0usize;
+        for k in 0..ts.len() {
+            if k > 0 && ts[k].0 - ts[k - 1].0 > 4.0 * 3600.0 && std::env::var("FS_ONE_NIGHT").is_err() {
+                cur += 1;
+            }
+            id[ts[k].1] = cur;
+        }
+        id
+    };
+    // ... and per filter: the sky through IRCUT and LP differs in level and structure, so a frame is
+    // compared with a typical frame of its own filter from the same night
+    let filt = |i: usize| frames[i].as_ref().and_then(|f| f.filter.clone());
+    // overlap fraction of frame i with the footprint of group g's reference (axis-aligned estimate)
+    let overlap_with = |i: usize, g: usize| -> f64 {
+        let (fi, fr) = (frames[i].as_ref().unwrap(), frames[group_ref[g]].as_ref().unwrap());
+        let ci = aligns[i].unwrap().t.apply(fi.w as f64 / 2.0, fi.h as f64 / 2.0);
+        let cr = aligns[group_ref[g]].unwrap().t.apply(fr.w as f64 / 2.0, fr.h as f64 / 2.0);
+        let ox = (fr.w as f64 - (ci.0 - cr.0).abs()).max(0.0) / fr.w as f64;
+        let oy = (fr.h as f64 - (ci.1 - cr.1).abs()).max(0.0) / fr.h as f64;
+        ox * oy
+    };
+    // the most typical frame of a set: among the best-quality frames, the one with the smallest
+    // median haze against frames spread over the set
+    // `clear`: cross-panel cloud values; in a tiny set the clearest frame is taken then (a panel
+    // that has only two or three frames, half of them under a passing cloud)
+    let typical = |mut members: Vec<usize>, clear: Option<&[f32]>| -> Option<usize> {
+        if members.is_empty() {
+            return None;
+        }
+        if members.len() < 4 {
+            if let Some(c) = clear {
+                return members.iter().copied().min_by(|&a, &b| {
+                    c[a].partial_cmp(&c[b]).unwrap().then(
+                        quality_score(frames[b].as_ref().unwrap()).partial_cmp(&quality_score(frames[a].as_ref().unwrap())).unwrap(),
+                    )
+                });
+            }
+            // tiny set: best quality frame
+            return members
+                .iter()
+                .copied()
+                .max_by(|&a, &b| quality_score(frames[a].as_ref().unwrap()).partial_cmp(&quality_score(frames[b].as_ref().unwrap())).unwrap());
+        }
+        members.sort_by(|&a, &b| quality_score(frames[b].as_ref().unwrap()).partial_cmp(&quality_score(frames[a].as_ref().unwrap())).unwrap());
+        let cands: Vec<usize> = members.iter().copied().take(8).collect();
+        let step = (members.len() as f64 / 16.0).max(1.0);
+        // up to 16 frames spread over the set (each at most once)
+        let sample: Vec<usize> = (0..16.min(members.len())).map(|k| members[((k as f64 * step) as usize).min(members.len() - 1)]).collect();
+        let scores: Vec<(usize, f32)> = cands
+            .par_iter()
+            .map(|&c| {
+                let (fc, ac) = (frames[c].as_ref().unwrap(), aligns[c].unwrap());
+                let mut hz: Vec<f32> = sample
+                    .iter()
+                    .filter(|&&j| j != c)
+                    .map(|&j| haze_metric(frames[j].as_ref().unwrap(), &aligns[j].unwrap().t, fc, &ac.t))
+                    .collect();
+                (c, if hz.is_empty() { f32::MAX } else { cfa::median_of(&mut hz) })
+            })
+            .collect();
+        scores.iter().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|s| s.0)
+    };
+    let usable = |i: usize, nt: usize, fl: &Option<String>| night[i] == nt && filt(i) == *fl && frames[i].is_some() && aligns[i].is_some();
+    let mut keys: Vec<(usize, usize, Option<String>)> =
+        (0..n).filter(|&i| group[i] != usize::MAX).map(|i| (group[i], night[i], filt(i))).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    // Mosaic: a panel's own frames can all be cloudy (a panel shot while a cloud passed), and then
+    // the in-panel comparison sees nothing - its best frame is measured against itself. Each frame is
+    // therefore also compared with a typical frame of the same night chosen from every panel that
+    // overlaps it by half or more. Only the cloud value is used across panels: it removes the
+    // large-scale gradient and works on tile medians, so it stays near 0.1-0.2 between clear frames
+    // of different panels, while the finer haze value picks up the fixed sensor pattern (vignetting,
+    // amp glow) shifted between panels and would flag clear frames.
+    let xref_map: std::collections::HashMap<(usize, usize, Option<String>), usize> = if mosaic {
+        keys.iter()
+            .filter_map(|(g, nt, fl)| {
+                let m: Vec<usize> = (0..n).filter(|&i| usable(i, *nt, fl) && (group[i] == *g || overlap_with(i, *g) >= 0.5)).collect();
+                typical(m, None).map(|r| ((*g, *nt, fl.clone()), r))
+            })
+            .collect()
+    } else {
+        Default::default()
+    };
+    let xcloud: Vec<f32> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (Some(f), Some(a)) = (frames[i].as_ref(), aligns[i]) else { return 0.0 };
+            if group[i] == usize::MAX || f.n_sub > 1 {
+                return 0.0;
+            }
+            match xref_map.get(&(group[i], night[i], filt(i))) {
+                Some(&r) if r != i && frames[r].as_ref().map(|g| g.n_sub <= 1).unwrap_or(false) => {
+                    cloud_metric(f, &a.t, frames[r].as_ref().unwrap(), &aligns[r].unwrap().t)
+                }
+                _ => 0.0,
+            }
+        })
+        .collect();
+    // background reference per group/night/filter: the typical frame of the panel, never one that is
+    // cloudy against the other panels. usize::MAX: no usable frame in the panel (only the
+    // cross-panel cloud check applies then).
+    let bg_ref_map: std::collections::HashMap<(usize, usize, Option<String>), usize> = keys
+        .iter()
+        .map(|(g, nt, fl)| {
+            let key = (*g, *nt, fl.clone());
+            let m: Vec<usize> = (0..n).filter(|&i| group[i] == *g && usable(i, *nt, fl) && xcloud[i] <= th.max_cloud).collect();
+            (key, typical(m, if mosaic { Some(&xcloud) } else { None }).unwrap_or(usize::MAX))
+        })
+        .collect();
+    let mut photo_ref: std::collections::HashMap<(usize, Option<String>), usize> = std::collections::HashMap::new();
+    for i in 0..n {
+        if group[i] == usize::MAX || aligns[i].is_none() {
+            continue;
+        }
+        let Some(f) = frames[i].as_ref() else { continue };
+        let gr = group_ref[group[i]];
+        let key = (group[i], f.filter.clone());
+        if frames[gr].as_ref().map(|g| g.filter == f.filter).unwrap_or(false) {
+            photo_ref.insert(key, gr);
+            continue;
+        }
+        let better = match photo_ref.get(&key) {
+            Some(&c) => quality_score(f) > quality_score(frames[c].as_ref().unwrap()),
+            None => true,
+        };
+        if better {
+            photo_ref.insert(key, i);
+        }
+    }
+    // brightness ratio between filters (photometric reference of a filter vs the group reference):
+    // matched on the extended object when there is one, else on the stars
+    let filter_ratio: std::collections::HashMap<usize, f32> = photo_ref
+        .iter()
+        .filter(|(k, &pr)| pr != group_ref[k.0])
+        .map(|(k, &pr)| {
+            let g0 = group_ref[k.0];
+            let (fp, ap) = (frames[pr].as_ref().unwrap(), aligns[pr].unwrap());
+            let (fg, ag) = (frames[g0].as_ref().unwrap(), aligns[g0].unwrap());
+            let r = object_ratio(fp, &ap.t, fg, &ag.t).unwrap_or((ap.flux_ratio / ag.flux_ratio.max(1e-6)) as f32);
+            (pr, r)
+        })
+        .collect();
+    let out = (0..n)
+        .map(|i| {
+            let mut v = Verdict { group: group[i], ..Default::default() };
+            let Some(f) = frames[i].as_ref() else {
+                v.reasons.push(Reason::LoadError);
+                return v;
+            };
+            let Some(a) = aligns[i] else {
+                v.reasons.push(Reason::AlignFail);
+                return v;
+            };
+            // photometric reference: the group reference, or - when this frame was taken through
+            // another filter (Seestar IRCUT vs LP) - the best frame of the group with the same filter,
+            // because star counts and fluxes are not comparable across filters
+            let pr = photo_ref.get(&(group[i], f.filter.clone())).copied().unwrap_or(group_ref[group[i]]);
+            let gr = frames[pr].as_ref().unwrap();
+            let gra = aligns[pr].unwrap();
+            if pr != group_ref[group[i]] {
+                v.filter_ratio = filter_ratio.get(&pr).copied().unwrap_or(1.0);
+            }
+            // background-based checks (rise, cloud, haze) use this night's typical frame of the group
+            let br = match bg_ref_map.get(&(group[i], night[i], f.filter.clone())).copied() {
+                Some(usize::MAX) => i, // no clear frame in this panel: compared with itself = no in-panel check
+                Some(r) => r,
+                None => group_ref[group[i]],
+            };
+            let (bgf, bga) = (frames[br].as_ref().unwrap(), aligns[br].unwrap());
+            // Sky-given quantities (seeing -> FWHM, sky noise) are the same for every panel of a
+            // mosaic, so they are compared with the reference of the main panel (same filter), not
+            // with the frame's own panel: a panel shot only on poor nights would otherwise pass
+            // against its own poor reference. Star counts, fluxes and background depend on the field
+            // and stay per panel.
+            let ng = match group.get(ref_idx) {
+                Some(&g0) if g0 != usize::MAX => photo_ref.get(&(g0, f.filter.clone())).copied().unwrap_or(pr),
+                _ => pr,
+            };
+            let ng = frames[ng].as_ref().unwrap();
+            v.star_ratio = f.n_stars as f32 / gr.n_stars.max(1) as f32;
+            v.fwhm_ratio = if ng.fwhm > 0.0 { f.fwhm / ng.fwhm } else { 1.0 };
+            v.transparency = (a.flux_ratio / gra.flux_ratio.max(1e-6)) as f32;
+            let rate = |x: &FrameInfo| x.bg / x.exptime as f32;
+            v.bg_rise = (rate(f) - rate(bgf)) * bgf.exptime as f32 / bgf.noise.max(1e-7);
+            // a stacked input differs from a sub (and from other stacks) in depth and scaling: star
+            // counts, flux ratios and background statistics are not comparable, only star shapes are
+            let stacked = f.n_sub > 1 || gr.n_sub > 1;
+            // two stacks made the same way (same program, instrument and size, e.g. Seestar
+            // "Stacked_*" files) share scaling and background handling: they are judged like subs,
+            // with the star count corrected for depth (more subs -> fainter stars)
+            let same_kind = f.n_sub > 1
+                && gr.n_sub > 1
+                && f.w == gr.w
+                && f.h == gr.h
+                && f.instrument == gr.instrument
+                && f.stack_kind == gr.stack_kind
+                && f.by_fitstack == gr.by_fitstack;
+            if same_kind {
+                v.star_ratio /= ((f.n_sub as f32) / (gr.n_sub as f32)).powf(0.45);
+            }
+            // a shorter exposure reaches fewer faint stars (same depth law as for stacks)
+            if (f.exptime - gr.exptime).abs() > 1e-3 * gr.exptime {
+                v.star_ratio /= ((f.exptime / gr.exptime) as f32).powf(0.45);
+            }
+            if v.star_ratio < th.min_star_ratio && (!stacked || same_kind) {
+                v.reasons.push(Reason::FewStars);
+            }
+            if v.fwhm_ratio > th.max_fwhm_ratio {
+                v.reasons.push(Reason::Fwhm);
+            }
+            if v.transparency < th.min_transparency && (!stacked || same_kind) {
+                v.reasons.push(Reason::Transparency);
+            }
+            if v.bg_rise > th.max_bg_rise && !stacked {
+                v.reasons.push(Reason::Background);
+            }
+            if f.ell > th.max_ell {
+                v.reasons.push(Reason::Elongation);
+            }
+            // sky noise against the reference of the same filter, across nights: a whole night under a
+            // bright moon (or in twilight) has a uniformly bright sky, so the in-night background checks
+            // below do not see it. Background-limited noise grows as sqrt(exposure); stacks are averages
+            // (noise ~ 1/sqrt(n_sub)), comparable only with a stack of the same kind.
+            let sky_noise = |x: &FrameInfo| x.noise * (x.n_sub.max(1) as f32 / x.exptime.max(1e-3) as f32).sqrt();
+            let n_same = f.n_sub > 1
+                && ng.n_sub > 1
+                && f.w == ng.w
+                && f.h == ng.h
+                && f.instrument == ng.instrument
+                && f.stack_kind == ng.stack_kind
+                && f.by_fitstack == ng.by_fitstack;
+            let n_stacked = f.n_sub > 1 || ng.n_sub > 1;
+            v.noise_ratio = if (!n_stacked || n_same) && ng.noise > 0.0 && f.noise.is_finite() {
+                sky_noise(f) / sky_noise(ng)
+            } else {
+                0.0
+            };
+            if v.noise_ratio > th.max_noise {
+                v.reasons.push(Reason::Noise);
+            }
+            v.local_tr = (a.flux_local_min / gra.flux_ratio.max(1e-6)) as f32;
+            if v.local_tr < th.min_local_tr && !v.reasons.contains(&Reason::Transparency) && (!stacked || same_kind) {
+                v.reasons.push(Reason::LocalTransparency);
+            }
+            // background comparisons are made within one night (bgf is this night's typical frame).
+            // Stacks are compared with a stack of the same kind from the same night (several Seestar
+            // "Stacked_*" files of one night); the cloud value is expressed in single-sub noise so that
+            // deep stacks are not over-sensitive. A stack that is alone in its night has no partner:
+            // its clouds show up as lower transparency / fewer stars instead.
+            let bg_kind = f.n_sub > 1
+                && bgf.n_sub > 1
+                && f.w == bgf.w
+                && f.h == bgf.h
+                && f.instrument == bgf.instrument
+                && f.stack_kind == bgf.stack_kind
+                && f.by_fitstack == bgf.by_fitstack;
+            let bg_ok = !std::ptr::eq(f, bgf) && (if f.n_sub > 1 || bgf.n_sub > 1 { bg_kind } else { true });
+            v.cloud = if bg_ok { cloud_metric(f, &a.t, bgf, &bga.t) / (bgf.n_sub.max(1) as f32).sqrt() } else { 0.0 };
+            v.cloud = v.cloud.max(xcloud[i]);
+            if v.cloud > th.max_cloud {
+                v.reasons.push(Reason::Cloud);
+            }
+            v.haze = if bg_ok { haze_metric(f, &a.t, bgf, &bga.t) } else { 0.0 };
+            if v.haze > th.max_haze && !v.reasons.contains(&Reason::Cloud) {
+                v.reasons.push(Reason::Haze);
+            }
+            // a stack alone in its night: compare with the reference stack of another night; judged
+            // below against what is normal between nights
+            if !bg_ok && same_kind && !std::ptr::eq(f, gr) {
+                v.haze = haze_metric(f, &a.t, gr, &gra.t);
+                v.haze_cross = true;
+            }
+            v.ok = v.reasons.is_empty();
+            v
+        })
+        .collect::<Vec<Verdict>>();
+    out.pipe_cross(th)
+}
+
+trait PipeCross {
+    fn pipe_cross(self, th: &Thresholds) -> Vec<Verdict>;
+}
+
+impl PipeCross for Vec<Verdict> {
+    /// Between nights the background pattern always differs (light pollution, airglow: typically
+    /// ~3 per-mille), so a stack compared across nights is cloudy only when it stands out from the
+    /// other nights: above 1.5x their median, and never below 4x the in-night haze limit.
+    fn pipe_cross(mut self, th: &Thresholds) -> Vec<Verdict> {
+        let mut xs: Vec<f32> = self.iter().filter(|v| v.haze_cross).map(|v| v.haze).collect();
+        if xs.is_empty() {
+            return self;
+        }
+        let med = if xs.len() >= 3 { cfa::median_of(&mut xs) } else { 0.0 };
+        let limit = (1.5 * med).max(4.0 * th.max_haze);
+        for v in self.iter_mut().filter(|v| v.haze_cross) {
+            if v.haze > limit && !v.reasons.contains(&Reason::Cloud) && !v.reasons.contains(&Reason::Haze) {
+                v.reasons.push(Reason::Haze);
+                v.ok = false;
+            }
+        }
+        self
+    }
+}
+
+/// Large-scale background structure of `f` relative to `g` (both aligned to the reference
+/// via `tf`, `tg`). The small luminance image of `f` is compared with that of `g` resampled
+/// into f's geometry; tile medians of the difference minus a robust plane (gradient drift);
+/// spread P95-P5 of the residual in units of g's pixel noise. Nebulae and stars cancel.
+pub fn cloud_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f32 {
+    if f.lum_small.is_empty() || g.lum_small.is_empty() {
+        return 0.0;
+    }
+    let f_to_g = tg.inverse().compose(tf);
+    let k = (f.exptime / g.exptime) as f32;
+    let (fw, fh) = (f.sw, f.sh);
+    let mut diff = vec![f32::NAN; fw * fh];
+    for v in 1..fh.saturating_sub(1) {
+        for u in 1..fw.saturating_sub(1) {
+            let xf = (u as f64 + 0.5) * f.small_px - 0.5;
+            let yf = (v as f64 + 0.5) * f.small_px - 0.5;
+            let (xg, yg) = f_to_g.apply(xf, yf);
+            let ug = (xg + 0.5) / g.small_px - 0.5;
+            let vg = (yg + 0.5) / g.small_px - 0.5;
+            if ug < 1.0 || vg < 1.0 || ug > (g.sw - 2) as f64 || vg > (g.sh - 2) as f64 {
+                continue;
+            }
+            let x0 = ug.floor() as usize;
+            let y0 = vg.floor() as usize;
+            let tx = (ug - x0 as f64) as f32;
+            let ty = (vg - y0 as f64) as f32;
+            let q = |x: usize, y: usize| g.lum_small[y * g.sw + x];
+            let gv = (q(x0, y0) * (1.0 - tx) + q(x0 + 1, y0) * tx) * (1.0 - ty) + (q(x0, y0 + 1) * (1.0 - tx) + q(x0 + 1, y0 + 1) * tx) * ty;
+            diff[v * fw + u] = f.lum_small[v * fw + u] / k - gv;
+        }
+    }
+    let tile = 8usize;
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+    let mut ty = 0;
+    while ty + tile <= fh {
+        let mut tx = 0;
+        while tx + tile <= fw {
+            let mut d: Vec<f32> = Vec::with_capacity(tile * tile);
+            for y in ty..ty + tile {
+                for x in tx..tx + tile {
+                    let v = diff[y * fw + x];
+                    if v.is_finite() {
+                        d.push(v);
+                    }
+                }
+            }
+            if d.len() >= tile * tile / 2 {
+                let m = cfa::median_of(&mut d) as f64;
+                pts.push(((tx + tile / 2) as f64 / fw as f64 - 0.5, (ty + tile / 2) as f64 / fh as f64 - 0.5, m));
+            }
+            tx += tile;
+        }
+        ty += tile;
+    }
+    if pts.len() < 12 {
+        return 0.0;
+    }
+    let mut keep = vec![true; pts.len()];
+    let mut coef = [0f64; 3];
+    for _ in 0..3 {
+        let mut a = [[0f64; 3]; 3];
+        let mut b = [0f64; 3];
+        for (i, p) in pts.iter().enumerate() {
+            if !keep[i] {
+                continue;
+            }
+            let r = [1.0, p.0, p.1];
+            for j in 0..3 {
+                for l in 0..3 {
+                    a[j][l] += r[j] * r[l];
+                }
+                b[j] += r[j] * p.2;
+            }
+        }
+        let Some(c) = solve3(a, b) else { break };
+        coef = c;
+        let res: Vec<f32> = pts.iter().map(|p| (p.2 - (c[0] + c[1] * p.0 + c[2] * p.1)) as f32).collect();
+        let mut ar: Vec<f32> = res.iter().map(|r| r.abs()).collect();
+        let sg = cfa::median_of(&mut ar) * 1.4826 + 1e-9;
+        for (i, r) in res.iter().enumerate() {
+            keep[i] = r.abs() < 2.5 * sg;
+        }
+    }
+    let mut res: Vec<f32> = pts.iter().map(|p| (p.2 - (coef[0] + coef[1] * p.0 + coef[2] * p.1)) as f32).collect();
+    res.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let q = |p: f32| res[((res.len() - 1) as f32 * p) as usize];
+    (q(0.95) - q(0.05)) / g.noise.max(1e-7)
+}
+
+/// Thin haze: low-amplitude, large-scale background structure of `f` relative to `g`, in per-mille
+/// of the background level. Like `cloud_metric`, but a quadratic (not just a plane) is removed and the
+/// tile residual is smoothed over 3x3 tiles, with the remaining noise floor subtracted, so that faint
+/// bands/patches that are far below the pixel noise become measurable.
+/// Brightness ratio of frame `f` to frame `g` from the extended object (nebula) itself:
+/// sky-subtracted tile medians (stars mostly removed by the median), fitted through the origin
+/// over the tiles where `g` shows clear signal. Used to scale frames taken through another filter
+/// (Seestar LP vs IRCUT): the star ratio would over-amplify the nebula, which the LP filter keeps.
+/// None when the field has too little extended signal.
+pub fn object_ratio(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> Option<f32> {
+    if f.lum_small.is_empty() || g.lum_small.is_empty() || g.bg <= 0.0 {
+        return None;
+    }
+    let f_to_g = tg.inverse().compose(tf);
+    let k = (f.exptime / g.exptime) as f32;
+    let tile = 6usize;
+    let (gw, gh) = (f.sw / tile, f.sh / tile);
+    if gw < 6 || gh < 6 {
+        return None;
+    }
+    let mut pairs: Vec<(f32, f32)> = Vec::new();
+    let mut fb: Vec<f32> = Vec::with_capacity(tile * tile);
+    let mut gb: Vec<f32> = Vec::with_capacity(tile * tile);
+    let mut all_f: Vec<f32> = Vec::new();
+    let mut all_g: Vec<f32> = Vec::new();
+    for gy in 0..gh {
+        for gx in 0..gw {
+            fb.clear();
+            gb.clear();
+            for v in gy * tile..(gy + 1) * tile {
+                for u in gx * tile..(gx + 1) * tile {
+                    let xf = (u as f64 + 0.5) * f.small_px - 0.5;
+                    let yf = (v as f64 + 0.5) * f.small_px - 0.5;
+                    let (xg, yg) = f_to_g.apply(xf, yf);
+                    let ug = ((xg + 0.5) / g.small_px - 0.5).round();
+                    let vg = ((yg + 0.5) / g.small_px - 0.5).round();
+                    if ug < 0.0 || vg < 0.0 || ug >= g.sw as f64 || vg >= g.sh as f64 {
+                        continue;
+                    }
+                    fb.push(f.lum_small[v * f.sw + u] / k);
+                    gb.push(g.lum_small[vg as usize * g.sw + ug as usize]);
+                }
+            }
+            if fb.len() >= tile * tile / 2 {
+                let (a, b) = (cfa::median_of(&mut fb), cfa::median_of(&mut gb));
+                all_f.push(a);
+                all_g.push(b);
+            }
+        }
+    }
+    if all_g.len() < 40 {
+        return None;
+    }
+    // sky level and tile scatter of each frame
+    let sky = |v: &[f32]| {
+        let mut c = v.to_vec();
+        let m = cfa::median_of(&mut c);
+        let mut d: Vec<f32> = v.iter().map(|x| (x - m).abs()).collect();
+        (m, cfa::median_of(&mut d) * 1.4826 + 1e-9)
+    };
+    let (sf, _) = sky(&all_f);
+    let (sg, ng) = sky(&all_g);
+    for (a, b) in all_f.iter().zip(&all_g) {
+        if b - sg > 8.0 * ng {
+            pairs.push((b - sg, a - sf));
+        }
+    }
+    if pairs.len() < 12 {
+        return None;
+    }
+    // robust slope through the origin: median of ratios, then a weighted mean around it
+    let mut r: Vec<f32> = pairs.iter().map(|(x, y)| y / x).collect();
+    let m = cfa::median_of(&mut r);
+    let (mut sxy, mut sxx) = (0f64, 0f64);
+    for (x, y) in &pairs {
+        if (y / x - m).abs() < 0.5 * m.abs().max(1e-6) {
+            sxy += (*x as f64) * (*y as f64);
+            sxx += (*x as f64) * (*x as f64);
+        }
+    }
+    if sxx <= 0.0 {
+        return None;
+    }
+    let s = (sxy / sxx) as f32;
+    (s.is_finite() && s > 0.01 && s < 100.0).then_some(s)
+}
+
+pub fn haze_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f32 {
+    if f.lum_small.is_empty() || g.lum_small.is_empty() || g.bg <= 0.0 {
+        return 0.0;
+    }
+    let f_to_g = tg.inverse().compose(tf);
+    let k = (f.exptime / g.exptime) as f32;
+    let (fw, fh) = (f.sw, f.sh);
+    let tile = 6usize;
+    let (gw, gh) = (fw / tile, fh / tile);
+    if gw < 6 || gh < 6 {
+        return 0.0;
+    }
+    let mut grid = vec![f64::NAN; gw * gh];
+    // reference brightness per tile: a transparency change scales the object itself,
+    // which must not count as haze (bright extended targets such as M42)
+    let mut gref = vec![f64::NAN; gw * gh];
+    let mut buf: Vec<f32> = Vec::with_capacity(tile * tile);
+    let mut gbuf: Vec<f32> = Vec::with_capacity(tile * tile);
+    let mut fbuf: Vec<f32> = Vec::with_capacity(tile * tile);
+    let mut fobj = vec![0f64; gw * gh];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            buf.clear();
+            gbuf.clear();
+            fbuf.clear();
+            for v in gy * tile..(gy + 1) * tile {
+                for u in gx * tile..(gx + 1) * tile {
+                    let xf = (u as f64 + 0.5) * f.small_px - 0.5;
+                    let yf = (v as f64 + 0.5) * f.small_px - 0.5;
+                    let (xg, yg) = f_to_g.apply(xf, yf);
+                    let ug = (xg + 0.5) / g.small_px - 0.5;
+                    let vg = (yg + 0.5) / g.small_px - 0.5;
+                    if ug < 1.0 || vg < 1.0 || ug > (g.sw - 2) as f64 || vg > (g.sh - 2) as f64 {
+                        continue;
+                    }
+                    let x0 = ug.floor() as usize;
+                    let y0 = vg.floor() as usize;
+                    let tx = (ug - x0 as f64) as f32;
+                    let ty = (vg - y0 as f64) as f32;
+                    let q = |x: usize, y: usize| g.lum_small[y * g.sw + x];
+                    let gv = (q(x0, y0) * (1.0 - tx) + q(x0 + 1, y0) * tx) * (1.0 - ty) + (q(x0, y0 + 1) * (1.0 - tx) + q(x0 + 1, y0 + 1) * tx) * ty;
+                    buf.push(f.lum_small[v * fw + u] / k - gv);
+                    gbuf.push(gv);
+                    fbuf.push(f.lum_small[v * fw + u]);
+                }
+            }
+            if buf.len() >= tile * tile / 2 {
+                grid[gy * gw + gx] = cfa::median_of(&mut buf) as f64;
+                gref[gy * gw + gx] = (cfa::median_of(&mut gbuf) - g.bg) as f64 / g.bg as f64;
+                if f.bg > 0.0 {
+                    fobj[gy * gw + gx] = (cfa::median_of(&mut fbuf) - f.bg) as f64 / f.bg as f64;
+                }
+            }
+        }
+    }
+    // robust quadratic removal
+    const NB: usize = 7;
+    let basis = |gx: usize, gy: usize| -> [f64; NB] {
+        let u = (gx as f64 + 0.5) / gw as f64 - 0.5;
+        let v = (gy as f64 + 0.5) / gh as f64 - 0.5;
+        let o = gref[gy * gw + gx];
+        [1.0, u, v, u * u, u * v, v * v, if o.is_finite() { o } else { 0.0 }]
+    };
+    // bright object tiles (> 5 % above the sky) carry seeing / alignment residuals of the
+    // object itself, not haze: leave them out (M42 core etc.)
+    for k in 0..gw * gh {
+        if (gref[k].is_finite() && gref[k] > 0.05) || fobj[k] > 0.05 {
+            grid[k] = f64::NAN;
+        }
+    }
+    let mut keep: Vec<bool> = grid.iter().map(|v| v.is_finite()).collect();
+    let mut coef = [0f64; NB];
+    for _ in 0..3 {
+        let mut a = vec![0f64; NB * NB];
+        let mut b = vec![0f64; NB];
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let k = gy * gw + gx;
+                if !keep[k] {
+                    continue;
+                }
+                let r = basis(gx, gy);
+                for i in 0..NB {
+                    for j in 0..NB {
+                        a[i * NB + j] += r[i] * r[j];
+                    }
+                    b[i] += r[i] * grid[k];
+                }
+            }
+        }
+        for i in 0..NB {
+            a[i * NB + i] += 1e-12;
+        }
+        // small ridge on the object term: faint fields have (almost) no object signal
+        a[NB * NB - 1] += 1e-4 * keep.iter().filter(|&&x| x).count() as f64;
+        let Some(c) = cholesky_solve(&mut a, &b, NB) else { return 0.0 };
+        coef.copy_from_slice(&c);
+        let mut ar: Vec<f32> = Vec::new();
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let k = gy * gw + gx;
+                if grid[k].is_finite() {
+                    let r = basis(gx, gy);
+                    ar.push((grid[k] - (0..NB).map(|i| coef[i] * r[i]).sum::<f64>()).abs() as f32);
+                }
+            }
+        }
+        let sg = cfa::median_of(&mut ar) as f64 * 1.4826 + 1e-12;
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let k = gy * gw + gx;
+                if grid[k].is_finite() {
+                    let r = basis(gx, gy);
+                    keep[k] = (grid[k] - (0..NB).map(|i| coef[i] * r[i]).sum::<f64>()).abs() < 4.0 * sg;
+                }
+            }
+        }
+    }
+    let mut res = vec![f64::NAN; gw * gh];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let k = gy * gw + gx;
+            if grid[k].is_finite() {
+                let r = basis(gx, gy);
+                res[k] = grid[k] - (0..NB).map(|i| coef[i] * r[i]).sum::<f64>();
+            }
+        }
+    }
+    // tile noise from neighbour differences (structure-insensitive)
+    let mut dd: Vec<f32> = Vec::new();
+    for gy in 0..gh {
+        for gx in 0..gw.saturating_sub(1) {
+            let (a, b) = (res[gy * gw + gx], res[gy * gw + gx + 1]);
+            if a.is_finite() && b.is_finite() {
+                dd.push((a - b).abs() as f32);
+            }
+        }
+    }
+    if dd.len() < 20 {
+        return 0.0;
+    }
+    let sig_t = cfa::median_of(&mut dd) as f64 * 1.4826 / std::f64::consts::SQRT_2;
+    // 3x3 box smoothing (needs >= 6 valid)
+    let mut sm: Vec<f64> = Vec::new();
+    for gy in 1..gh - 1 {
+        for gx in 1..gw - 1 {
+            let (mut s, mut n) = (0f64, 0f64);
+            for yy in gy - 1..=gy + 1 {
+                for xx in gx - 1..=gx + 1 {
+                    let v = res[yy * gw + xx];
+                    if v.is_finite() {
+                        s += v;
+                        n += 1.0;
+                    }
+                }
+            }
+            if n >= 6.0 {
+                sm.push(s / n);
+            }
+        }
+    }
+    if sm.len() < 12 {
+        return 0.0;
+    }
+    let mean = sm.iter().sum::<f64>() / sm.len() as f64;
+    let var = sm.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / sm.len() as f64;
+    let excess = (var - sig_t * sig_t / 9.0).max(0.0).sqrt();
+    (excess / g.bg as f64 * 1000.0) as f32
+}
+
+// ---------------------------------------------------------------- stacking
+
+#[derive(Clone)]
+pub struct StackFrame {
+    pub path: PathBuf,
+    pub cfa: Option<Cfa>,
+    pub t: Affine, // frame full-res -> reference full-res
+    pub chan_bg: [f32; 3],
+    pub gain: f32, // multiplicative normalisation
+    pub weight: f32, // e.g. number of subs in a stacked input
+    /// per-channel background plane to subtract: a + bx*u + by*v, u,v = frame coords normalised to [-0.5,0.5]
+    /// per channel: background surface (1,u,v,u²,uv,v²) and [6] = gain correction k (value·(1+k))
+    pub level: [[f32; 7]; 3],
+    pub w: usize,
+    pub h: usize,
+    pub group: usize,
+    /// optical distortion of this frame (frame px -> undistorted), None = affine only
+    pub dist: Option<std::sync::Arc<crate::distortion::Distortion>>,
+    /// exclude a circle (frame full-res px: cx, cy, r), e.g. the comet in the star-aligned stack
+    pub mask: Option<(f64, f64, f64)>,
+    /// local background correction grid (subtracted), from `local_normalize`
+    pub bgcorr: Option<std::sync::Arc<BgCorr>>,
+    /// valid rectangle of the frame (x0, y0, x1, y1), outside = no data
+    pub valid: Option<[usize; 4]>,
+}
+
+pub struct StackOpts {
+    pub kappa: f32,
+    pub sigma_clip: bool,
+    pub debayer: DebayerMode,
+    pub mosaic: bool,
+    pub hot: Vec<u32>,
+    pub ref_bg: [f32; 3],
+    pub ref_w: usize,
+    pub ref_h: usize,
+    pub choice: CfaChoice,
+    pub flatten_bg: bool,
+    /// limit accumulator memory by processing the canvas in strips
+    pub low_memory: bool,
+    /// Bayer drizzle onto a 2x finer grid
+    pub drizzle: bool,
+    /// use the GPU when available (falls back to the CPU on any error)
+    pub gpu: bool,
+    /// fixed output canvas (w, h, canvas->ref), e.g. to stack subsets onto the same grid
+    pub canvas: Option<(usize, usize, Affine)>,
+    /// live view while stacking (None = off)
+    pub live: Option<std::sync::Arc<crate::live::Live>>,
+}
+
+pub struct StackResult {
+    pub w: usize,
+    pub h: usize,
+    pub planes: usize,
+    pub data: Vec<f32>, // planar
+    pub coverage: Vec<u16>,
+    pub n_frames: usize,
+    pub canvas_to_ref: Affine,
+}
+
+struct Prepared {
+    img: Vec<f32>, // interleaved
+    w: usize,
+    h: usize,
+    m: Affine, // canvas pixel -> image pixel (affine path)
+    weight: f32,
+    feather: f32,
+    /// distortion path: canvas -> ref (c2r) -> A^-1 -> distort -> image px (finv)
+    dist: Option<(Affine, Affine, Affine, std::sync::Arc<crate::distortion::Distortion>)>,
+}
+
+fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine) -> Result<Prepared, String> {
+    let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
+    let cfa = cfa.or(sf.cfa).filter(|_| img.planes == 1);
+    let (w, h) = (img.w, img.h);
+    // hot pixels (CFA or mono; the map is built from single-plane frames of the reference size)
+    if !o.hot.is_empty() && w == o.ref_w && h == o.ref_h && (cfa.is_some() || img.planes == 1) {
+        cfa::fix_pixels(&mut img.data, w, h, cfa, &o.hot);
+    }
+    let (data, iw, ih, s): (Vec<f32>, usize, usize, f64) = if let Some(c) = cfa {
+        match o.debayer {
+            DebayerMode::Bilinear => (cfa::debayer_bilinear(&img.data, w, h, c), w, h, 1.0),
+            DebayerMode::SuperPixel => {
+                let (d, sw, sh) = cfa::superpixel(&img.data, w, h, c);
+                (d, sw, sh, 2.0)
+            }
+        }
+    } else {
+        (img.data, w, h, 1.0)
+    };
+    let src_planes = if cfa.is_some() { 3 } else { img.planes };
+    let n = iw * ih;
+    let mut data = data;
+    if o.flatten_bg {
+        for p in 0..src_planes.min(3) {
+            flatten_plane(&mut data[p * n..(p + 1) * n], iw, ih);
+        }
+    }
+    let mut inter = vec![0f32; n * planes];
+    let lv = sf.level;
+    let (fw, fh) = (sf.w as f32, sf.h as f32);
+    let sf32 = s as f32;
+    inter.par_chunks_mut(planes * iw).enumerate().for_each(|(y, row)| {
+        let v = (sf32 * y as f32 + (sf32 - 1.0) / 2.0) / fh - 0.5;
+        for x in 0..iw {
+            let u = (sf32 * x as f32 + (sf32 - 1.0) / 2.0) / fw - 0.5;
+            let i = y * iw + x;
+            for c in 0..planes {
+                let p = c.min(src_planes - 1);
+                let cc = c.min(2);
+                let bg = sf.chan_bg[cc];
+                let l = lv[cc];
+                let corr = match &sf.bgcorr {
+                    Some(g) => g.at(cc, (u + 0.5) * fw, (v + 0.5) * fh),
+                    None => 0.0,
+                };
+                row[x * planes + c] = (data[p * n + i] - bg) * sf.gain * (1.0 + l[6]) + o.ref_bg[cc] - level_at(&l, u, v) - corr;
+            }
+        }
+    });
+    if let Some([vx0, vy0, vx1, vy1]) = sf.valid {
+        // outside the valid area of a stacked input: no data
+        let to_img = |v: usize| -> f64 { (v as f64 - (s - 1.0) / 2.0) / s };
+        let (x0, y0, x1, y1) = (to_img(vx0), to_img(vy0), to_img(vx1), to_img(vy1));
+        inter.par_chunks_mut(iw * planes).enumerate().for_each(|(y, row)| {
+            let yo = (y as f64) < y0 || (y as f64) >= y1;
+            for x in 0..iw {
+                if yo || (x as f64) < x0 || (x as f64) >= x1 {
+                    for c in 0..planes {
+                        row[x * planes + c] = f32::NAN;
+                    }
+                }
+            }
+        });
+    }
+    if let Some((mx, my, mr)) = sf.mask {
+        let (cx, cy, r) = ((mx - (s - 1.0) / 2.0) / s, (my - (s - 1.0) / 2.0) / s, mr / s);
+        let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil().max(0.0) as usize).min(ih));
+        let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil().max(0.0) as usize).min(iw));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if (x as f64 - cx).hypot(y as f64 - cy) <= r {
+                    for c in 0..planes {
+                        inter[(y * iw + x) * planes + c] = f32::NAN;
+                    }
+                }
+            }
+        }
+    }
+    let f = Affine::scale_offset(s, (s - 1.0) / 2.0);
+    let m = f.inverse().compose(&sf.t.inverse()).compose(canvas_to_ref);
+    let dist = sf
+        .dist
+        .as_ref()
+        .filter(|d| d.w == sf.w && d.h == sf.h && !d.is_identity())
+        .map(|d| (*canvas_to_ref, sf.t.inverse(), f.inverse(), d.clone()));
+    Ok(Prepared { img: inter, w: iw, h: ih, m, weight: sf.weight.max(1e-6), feather: if o.mosaic { FEATHER } else { 0.0 }, dist })
+}
+
+/// Fit and subtract a plane (keeping the mean level) using star-free tile medians.
+/// Background gradient removal on an unprocessed frame (GPU and drizzle paths, which work on the
+/// raw data): each Bayer site (2x2 sub-image) or each plane gets its own plane fit, the same model
+/// the CPU path fits per colour channel after debayering.
+pub fn flatten_raw(d: &mut [f32], w: usize, h: usize, planes: usize, cfa: Option<Cfa>) {
+    if cfa.is_some() && planes == 1 {
+        let (sw, sh) = (w / 2, h / 2);
+        for (dx, dy) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
+            let mut sub: Vec<f32> = (0..sw * sh).map(|k| d[(2 * (k / sw) + dy) * w + 2 * (k % sw) + dx]).collect();
+            flatten_plane(&mut sub, sw, sh);
+            for (k, v) in sub.into_iter().enumerate() {
+                d[(2 * (k / sw) + dy) * w + 2 * (k % sw) + dx] = v;
+            }
+        }
+    } else {
+        let n = w * h;
+        for p in 0..planes.min(3) {
+            flatten_plane(&mut d[p * n..(p + 1) * n], w, h);
+        }
+    }
+}
+
+pub fn flatten_plane(d: &mut [f32], w: usize, h: usize) {
+    let tile = (w.min(h) / 16).max(16);
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+    let mut ty = 0;
+    while ty + tile <= h {
+        let mut tx = 0;
+        while tx + tile <= w {
+            let mut v = Vec::with_capacity(tile * tile / 4);
+            for y in (ty..ty + tile).step_by(2) {
+                for x in (tx..tx + tile).step_by(2) {
+                    v.push(d[y * w + x]);
+                }
+            }
+            let m = cfa::median_of(&mut v) as f64;
+            pts.push(((tx + tile / 2) as f64 / w as f64 - 0.5, (ty + tile / 2) as f64 / h as f64 - 0.5, m));
+            tx += tile;
+        }
+        ty += tile;
+    }
+    if pts.len() < 6 {
+        return;
+    }
+    let mut keep = vec![true; pts.len()];
+    let mut coef = [0f64; 3];
+    for _ in 0..4 {
+        let mut a = [[0f64; 3]; 3];
+        let mut b = [0f64; 3];
+        for (i, p) in pts.iter().enumerate() {
+            if !keep[i] {
+                continue;
+            }
+            let r = [1.0, p.0, p.1];
+            for j in 0..3 {
+                for k in 0..3 {
+                    a[j][k] += r[j] * r[k];
+                }
+                b[j] += r[j] * p.2;
+            }
+        }
+        let Some(c) = solve3(a, b) else { return };
+        coef = c;
+        let mut res: Vec<f32> = pts.iter().map(|p| (p.2 - (c[0] + c[1] * p.0 + c[2] * p.1)) as f32).collect();
+        let mut ar: Vec<f32> = res.iter().map(|r| r.abs()).collect();
+        let s = cfa::median_of(&mut ar) * 1.4826 + 1e-9;
+        for (i, r) in res.iter_mut().enumerate() {
+            // tiles brighter than the plane are likely nebula / stars: reject asymmetrically
+            keep[i] = *r < 2.0 * s && *r > -4.0 * s;
+        }
+    }
+    let (b1, b2) = (coef[1] as f32, coef[2] as f32);
+    d.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let fy = y as f32 / h as f32 - 0.5;
+        for (x, v) in row.iter_mut().enumerate() {
+            let fx = x as f32 / w as f32 - 0.5;
+            *v -= b1 * fx + b2 * fy;
+        }
+    });
+}
+
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(a);
+    if d.abs() < 1e-15 {
+        return None;
+    }
+    let mut r = [0.0; 3];
+    for k in 0..3 {
+        let mut m = a;
+        for i in 0..3 {
+            m[i][k] = b[i];
+        }
+        r[k] = det(m) / d;
+    }
+    Some(r)
+}
+
+impl Prepared {
+    #[inline]
+    fn map(&self, u: f64, v: f64) -> (f64, f64) {
+        match &self.dist {
+            None => self.m.apply(u, v),
+            Some((c2r, ainv, finv, d)) => {
+                let (rx, ry) = c2r.apply(u, v);
+                let (qx, qy) = ainv.apply(rx, ry);
+                let (px, py) = d.distort(qx, qy);
+                finv.apply(px, py)
+            }
+        }
+    }
+}
+
+#[inline]
+fn sample(p: &Prepared, planes: usize, x: f64, y: f64, out: &mut [f32; 4]) -> bool {
+    if x < 0.0 || y < 0.0 || x > (p.w - 1) as f64 || y > (p.h - 1) as f64 {
+        return false;
+    }
+    let x0 = (x.floor() as usize).min(p.w - 2);
+    let y0 = (y.floor() as usize).min(p.h - 2);
+    let tx = (x - x0 as f64) as f32;
+    let ty = (y - y0 as f64) as f32;
+    let i00 = (y0 * p.w + x0) * planes;
+    let i10 = i00 + planes;
+    let i01 = i00 + p.w * planes;
+    let i11 = i01 + planes;
+    let d = &p.img;
+    for c in 0..planes {
+        let a = d[i00 + c] + (d[i10 + c] - d[i00 + c]) * tx;
+        let b = d[i01 + c] + (d[i11 + c] - d[i01 + c]) * tx;
+        out[c] = a + (b - a) * ty;
+    }
+    out[0].is_finite()
+}
+
+pub fn canvas_for(frames: &[StackFrame], o: &StackOpts) -> (usize, usize, Affine) {
+    if let Some(c) = o.canvas {
+        return c;
+    }
+    let s = if o.drizzle {
+        0.5
+    } else if o.debayer == DebayerMode::SuperPixel && frames.iter().any(|f| f.cfa.is_some()) {
+        2.0
+    } else {
+        1.0
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (0.0f64, 0.0f64, o.ref_w as f64, o.ref_h as f64);
+    if o.mosaic {
+        for f in frames {
+            for (cx, cy) in [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)] {
+                let (x, y) = f.t.apply(cx, cy);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        x0 = x0.floor();
+        y0 = y0.floor();
+    }
+    let cw = ((x1 - x0) / s).ceil() as usize;
+    let ch = ((y1 - y0) / s).ceil() as usize;
+    let c2r = Affine { m: [s, 0.0, x0 + (s - 1.0) / 2.0, 0.0, s, y0 + (s - 1.0) / 2.0] };
+    (cw.min(40000), ch.min(40000), c2r)
+}
+
+/// Memory budget for one canvas strip (accumulators), bytes.
+const STRIP_BUDGET: usize = 2_500_000_000;
+
+pub fn stack(
+    frames: &[StackFrame],
+    o: &StackOpts,
+    progress: &(dyn Fn(f32, &str) + Sync),
+    cancel: &AtomicBool,
+) -> Result<StackResult, String> {
+    if frames.is_empty() {
+        return Err(tr("スタック対象のフレームがありません", "No frames to stack").into());
+    }
+    let planes = if frames.iter().any(|f| f.cfa.is_some()) {
+        3
+    } else {
+        let (h, _) = fits::read_header(&frames[0].path)?;
+        if h.get_i64("NAXIS").unwrap_or(2) >= 3 { 3 } else { 1 }
+    };
+    let (cw, ch, c2r) = canvas_for(frames, o);
+    let npx = cw * ch;
+    // accumulators ~ planes*16 bytes + 2 per pixel (pass 1), similar in pass 2
+    let per_px = if o.drizzle { planes * 40 + 4 } else { planes * 16 + 4 };
+    let mut rows = if o.low_memory { (STRIP_BUDGET / (per_px * cw).max(1)).clamp(64, ch.max(64)).min(ch) } else { ch };
+    // memory: the output (planar f32 + coverage) plus frames being read (a few per loader thread)
+    // must fit; the CPU accumulators are then cut into strips so that they fit what is left
+    let out_bytes = (npx * planes * 4 + npx * 2) as u64;
+    let frame_bytes = frames.iter().map(|f| f.w * f.h * 16).max().unwrap_or(0) as u64;
+    let loaders = (rayon::current_num_threads().min(8) * 2) as u64;
+    let base = out_bytes + loaders * frame_bytes + (512u64 << 20);
+    crate::sysmem::check(base, &trf!("出力 {cw}×{ch}", "the {cw}×{ch} output"))?;
+    if let Some((_, commit)) = crate::sysmem::available() {
+        let left = commit.saturating_sub(base) as usize;
+        let fit = (left / (per_px * cw).max(1)).max(64);
+        if fit < rows {
+            crate::gpu::log(&format!("memory: CPU strips cut to {fit} rows (was {rows})"));
+            rows = fit.min(ch);
+        }
+    }
+    let nstrips = ch.div_ceil(rows);
+    let out_gb = (npx * planes * 4 + npx * 2) as f64 / 1e9;
+    progress(0.0, &trf!("キャンバス {cw}×{ch}（{nstrips}分割、出力 {out_gb:.1} GB）", "Canvas {cw}×{ch} ({nstrips} strips, output {out_gb:.1} GB)"));
+    let live = o.live.as_deref().map(|l| crate::live::LiveCanvas::new(l, cw, ch, planes));
+    let live = live.as_ref();
+
+    #[cfg(feature = "gpu")]
+    if o.gpu && crate::gpu::get().is_some() {
+        match crate::gpu::stack_canvas(frames, o, planes, cw, ch, c2r, progress, cancel, live) {
+            Ok((data, cov)) => {
+                progress(1.0, tr("完了", "Done"));
+                return Ok(StackResult { w: cw, h: ch, planes, data, coverage: cov, n_frames: frames.len(), canvas_to_ref: c2r });
+            }
+            Err(e) if crate::i18n::is_cancelled(&e) => return Err(e),
+            Err(e) => {
+                crate::gpu::log(&format!("GPU failed, falling back to CPU: {e}"));
+                progress(0.0, &trf!("GPUで失敗（{e}）→ CPUで処理します", "GPU failed ({e}) → using the CPU"));
+            }
+        }
+    }
+    let t_cpu = std::time::Instant::now();
+    let mut data = crate::sysmem::try_vec(npx * planes, 0f32)?;
+    let mut cov = crate::sysmem::try_vec(npx, 0u16)?;
+    let r2c = c2r.inverse();
+    // vertical extent of each frame on the canvas
+    let extents: Vec<(f64, f64)> = frames
+        .iter()
+        .map(|f| {
+            let m = r2c.compose(&f.t);
+            let ys: Vec<f64> = [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)]
+                .iter()
+                .map(|&(x, y)| m.apply(x, y).1)
+                .collect();
+            (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max))
+        })
+        .collect();
+    let work: Vec<usize> = (0..nstrips)
+        .map(|k| {
+            let (y0, y1) = ((k * rows) as f64, ((k + 1) * rows).min(ch) as f64);
+            extents.iter().filter(|e| e.1 >= y0 - 2.0 && e.0 <= y1 + 2.0).count()
+        })
+        .collect();
+    let total: f32 = work.iter().sum::<usize>().max(1) as f32;
+    let mut done = 0usize;
+    for k in 0..nstrips {
+        let y0 = k * rows;
+        let y1 = ((k + 1) * rows).min(ch);
+        let sel: Vec<&StackFrame> = frames
+            .iter()
+            .zip(&extents)
+            .filter(|(_, e)| e.1 >= y0 as f64 - 2.0 && e.0 <= y1 as f64 + 2.0)
+            .map(|(f, _)| f)
+            .collect();
+        let p0 = done as f32 / total;
+        done += sel.len();
+        let p1 = done as f32 / total;
+        if sel.is_empty() {
+            continue;
+        }
+        let sub = c2r.compose(&Affine::translate(0.0, y0 as f64));
+        let sh = y1 - y0;
+        let label = if nstrips > 1 { trf!("帯{}/{} ", "strip {}/{} ", k + 1, nstrips) } else { String::new() };
+        let prog = |p: f32, m: &str| progress(p, &format!("{label}{m}"));
+        let (d, c) = if o.drizzle {
+            crate::drizzle::drizzle_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, y0)))?
+        } else {
+            stack_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, y0)))?
+        };
+        let sn = cw * sh;
+        for pl in 0..planes {
+            data[pl * npx + y0 * cw..pl * npx + y1 * cw].copy_from_slice(&d[pl * sn..(pl + 1) * sn]);
+        }
+        cov[y0 * cw..y1 * cw].copy_from_slice(&c);
+    }
+    #[cfg(feature = "gpu")]
+    crate::gpu::log(&format!("CPU stack done in {:.2}s (canvas {cw}x{ch}, {} frames, drizzle {})", t_cpu.elapsed().as_secs_f64(), frames.len(), o.drizzle));
+    let _ = t_cpu;
+    progress(1.0, tr("完了", "Done"));
+    Ok(StackResult { w: cw, h: ch, planes, data, coverage: cov, n_frames: frames.len(), canvas_to_ref: c2r })
+}
+
+/// Input for the global background-level solve.
+pub struct LevelInput<'a> {
+    pub info: &'a FrameInfo,
+    pub t: Affine, // frame full-res -> reference
+    pub gain: f32,
+}
+
+/// Solve one background plane per frame and channel so that all frames agree in their
+/// overlaps (least squares over tile medians of pairwise differences, robust reweighting).
+/// The frame `anchor` is held fixed. Returns level planes for StackFrame::level.
+/// Smooth per-frame background correction on a coarse grid in frame pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct BgCorr {
+    pub gw: usize,
+    pub gh: usize,
+    /// grid cell size in full-resolution frame pixels (cell centres at (i + 0.5) * cell)
+    pub cell: f32,
+    pub v: [Vec<f32>; 3],
+}
+
+impl BgCorr {
+    /// bilinear value at frame pixel index coordinates (x, y)
+    pub fn at(&self, c: usize, x: f32, y: f32) -> f32 {
+        let gx = ((x + 0.5) / self.cell - 0.5).clamp(0.0, (self.gw - 1) as f32);
+        let gy = ((y + 0.5) / self.cell - 0.5).clamp(0.0, (self.gh - 1) as f32);
+        let x0 = (gx as usize).min(self.gw.saturating_sub(2));
+        let y0 = (gy as usize).min(self.gh.saturating_sub(2));
+        let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
+        let x1 = (x0 + 1).min(self.gw - 1);
+        let y1 = (y0 + 1).min(self.gh - 1);
+        let g = &self.v[c];
+        let a = g[y0 * self.gw + x0] * (1.0 - tx) + g[y0 * self.gw + x1] * tx;
+        let b = g[y1 * self.gw + x0] * (1.0 - tx) + g[y1 * self.gw + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    }
+}
+
+/// Local normalisation: compare each frame's background (coarse tiles, after the level surfaces) with
+/// the consensus of all frames at the same sky position and return a smooth correction per frame.
+/// Removes background structure that only some frames have (thin cloud, haze bands of one night,
+/// sensor-aligned bands) wherever other frames overlap. Real sky structure is shared and kept.
+pub fn local_normalize(items: &[LevelInput], levels: &[[[f32; 7]; 3]], weights: &[f32], progress: &(dyn Fn(f32, &str) + Sync)) -> Vec<Option<BgCorr>> {
+    const TILE: usize = 6; // small pixels per tile
+    let n = items.len();
+    progress(0.0, tr("背景の局所合わせ…", "Local background matching…"));
+    // per frame tile medians (normalised like `prepare`, without ref_bg) and their reference positions
+    struct T {
+        gw: usize,
+        gh: usize,
+        cell: f64,
+        val: [Vec<f32>; 3],
+        pos: Vec<(f64, f64)>,
+    }
+    let tiles: Vec<Option<T>> = items
+        .par_iter()
+        .zip(levels.par_iter())
+        .map(|(it, lv)| {
+            let f = it.info;
+            let (sw, sh) = (f.sw, f.sh);
+            let ni = sw * sh;
+            if f.small_rgb.len() < 3 * ni || sw < 4 * TILE || sh < 4 * TILE {
+                return None;
+            }
+            let (gw, gh) = (sw / TILE, sh / TILE);
+            let cell = TILE as f64 * f.small_px;
+            let mut val: [Vec<f32>; 3] = [vec![0f32; gw * gh], vec![0f32; gw * gh], vec![0f32; gw * gh]];
+            let mut pos = vec![(0f64, 0f64); gw * gh];
+            let mut buf = Vec::with_capacity(TILE * TILE);
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    let (cx, cy) = ((gx as f64 + 0.5) * cell - 0.5, (gy as f64 + 0.5) * cell - 0.5);
+                    pos[gy * gw + gx] = it.t.apply(cx, cy);
+                    if let Some([x0, y0, x1, y1]) = f.valid {
+                        if cx < x0 as f64 || cy < y0 as f64 || cx >= x1 as f64 || cy >= y1 as f64 {
+                            for c in 0..3 {
+                                val[c][gy * gw + gx] = f32::NAN;
+                            }
+                            continue;
+                        }
+                    }
+                    let (u, v) = ((cx / f.w as f64 - 0.5) as f32, (cy / f.h as f64 - 0.5) as f32);
+                    for c in 0..3 {
+                        buf.clear();
+                        for y in gy * TILE..(gy + 1) * TILE {
+                            for x in gx * TILE..(gx + 1) * TILE {
+                                buf.push(f.small_rgb[c * ni + y * sw + x]);
+                            }
+                        }
+                        let m = cfa::median_of(&mut buf);
+                        let l = &lv[c];
+                        val[c][gy * gw + gx] = (m - f.chan_bg[c]) * it.gain * (1.0 + l[6]) - level_at(l, u, v);
+                    }
+                }
+            }
+            Some(T { gw, gh, cell, val, pos })
+        })
+        .collect();
+    // consensus grid in reference coordinates
+    let cell = tiles.iter().flatten().map(|t| t.cell).fold(f64::MAX, f64::min);
+    if !cell.is_finite() {
+        return vec![None; n];
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for t in tiles.iter().flatten() {
+        for &(x, y) in &t.pos {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    let cw = ((x1 - x0) / cell) as usize + 1;
+    let ch = ((y1 - y0) / cell) as usize + 1;
+    let cidx = |x: f64, y: f64| -> usize { (((y - y0) / cell) as usize).min(ch - 1) * cw + (((x - x0) / cell) as usize).min(cw - 1) };
+    let mut cons: [Vec<f32>; 3] = [vec![f32::NAN; cw * ch], vec![f32::NAN; cw * ch], vec![f32::NAN; cw * ch]];
+    {
+        let mut lists: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); cw * ch];
+        for (fi, t) in tiles.iter().enumerate() {
+            if let Some(t) = t {
+                for k in 0..t.gw * t.gh {
+                    if !t.val[0][k].is_finite() {
+                        continue;
+                    }
+                    let (x, y) = t.pos[k];
+                    lists[cidx(x, y)].push((fi, [t.val[0][k], t.val[1][k], t.val[2][k]]));
+                }
+            }
+        }
+        let res: Vec<[f32; 3]> = lists
+            .par_iter()
+            .map(|l| {
+                let mut nf: Vec<usize> = l.iter().map(|e| e.0).collect();
+                nf.sort_unstable();
+                nf.dedup();
+                if nf.len() < 3 {
+                    return [f32::NAN; 3];
+                }
+                // weighted median (frame weight = number of subs / SNR weight): a stacked file of a clean
+                // night outvotes a short session with a band
+                let mut out = [0f32; 3];
+                for (c, o) in out.iter_mut().enumerate() {
+                    let mut v: Vec<(f32, f32)> = l.iter().map(|e| (e.1[c], weights.get(e.0).copied().unwrap_or(1.0).max(1e-6))).collect();
+                    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let tot: f32 = v.iter().map(|e| e.1).sum();
+                    let mut acc = 0f32;
+                    *o = v[v.len() - 1].0;
+                    for e in &v {
+                        acc += e.1;
+                        if acc >= 0.5 * tot {
+                            *o = e.0;
+                            break;
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        for (k, r) in res.iter().enumerate() {
+            for c in 0..3 {
+                cons[c][k] = r[c];
+            }
+        }
+    }
+    progress(0.5, tr("背景の局所合わせ（補正量）…", "Local background matching (corrections)…"));
+    // per frame difference -> fill gaps -> median 5x5 -> blur
+    tiles
+        .par_iter()
+        .map(|t| {
+            let t = t.as_ref()?;
+            let (gw, gh) = (t.gw, t.gh);
+            let mut out: [Vec<f32>; 3] = [vec![0f32; gw * gh], vec![0f32; gw * gh], vec![0f32; gw * gh]];
+            let mut any = false;
+            for c in 0..3 {
+                let mut d = vec![f32::NAN; gw * gh];
+                for k in 0..gw * gh {
+                    let (x, y) = t.pos[k];
+                    let r = cons[c][cidx(x, y)];
+                    if r.is_finite() && t.val[c][k].is_finite() {
+                        d[k] = t.val[c][k] - r;
+                    }
+                }
+                let valid = d.iter().filter(|v| v.is_finite()).count();
+                if valid < gw * gh / 10 {
+                    continue;
+                }
+                any = true;
+                // median 5x5 (robust to stars / residual mismatches), ignoring gaps
+                let mut m = vec![f32::NAN; gw * gh];
+                let mut buf = Vec::with_capacity(25);
+                for y in 0..gh {
+                    for x in 0..gw {
+                        buf.clear();
+                        for yy in y.saturating_sub(2)..(y + 3).min(gh) {
+                            for xx in x.saturating_sub(2)..(x + 3).min(gw) {
+                                let v = d[yy * gw + xx];
+                                if v.is_finite() {
+                                    buf.push(v);
+                                }
+                            }
+                        }
+                        if buf.len() >= 5 {
+                            m[y * gw + x] = cfa::median_of(&mut buf);
+                        }
+                    }
+                }
+                // fill gaps by iterative neighbour averaging, then fade to 0 far from data
+                for _ in 0..(gw + gh) {
+                    let prev = m.clone();
+                    let mut changed = false;
+                    for y in 0..gh {
+                        for x in 0..gw {
+                            if prev[y * gw + x].is_finite() {
+                                continue;
+                            }
+                            let (mut s, mut nn) = (0f32, 0f32);
+                            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                                let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                                if xx >= 0 && yy >= 0 && (xx as usize) < gw && (yy as usize) < gh {
+                                    let v = prev[yy as usize * gw + xx as usize];
+                                    if v.is_finite() {
+                                        s += v;
+                                        nn += 1.0;
+                                    }
+                                }
+                            }
+                            if nn > 0.0 {
+                                m[y * gw + x] = s / nn;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                // separable blur (binomial 1-4-6-4-1, twice)
+                let mut a: Vec<f32> = m.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect();
+                let k = [1.0f32, 4.0, 6.0, 4.0, 1.0];
+                for _ in 0..2 {
+                    let mut b = vec![0f32; gw * gh];
+                    for y in 0..gh {
+                        for x in 0..gw {
+                            let (mut s, mut ws) = (0f32, 0f32);
+                            for (j, &kk) in k.iter().enumerate() {
+                                let xx = x as i64 + j as i64 - 2;
+                                if xx >= 0 && (xx as usize) < gw {
+                                    s += kk * a[y * gw + xx as usize];
+                                    ws += kk;
+                                }
+                            }
+                            b[y * gw + x] = s / ws;
+                        }
+                    }
+                    for y in 0..gh {
+                        for x in 0..gw {
+                            let (mut s, mut ws) = (0f32, 0f32);
+                            for (j, &kk) in k.iter().enumerate() {
+                                let yy = y as i64 + j as i64 - 2;
+                                if yy >= 0 && (yy as usize) < gh {
+                                    s += kk * b[yy as usize * gw + x];
+                                    ws += kk;
+                                }
+                            }
+                            a[y * gw + x] = s / ws;
+                        }
+                    }
+                }
+                out[c] = a;
+            }
+            if !any {
+                return None;
+            }
+            Some(BgCorr { gw, gh, cell: t.cell as f32, v: out })
+        })
+        .collect()
+}
+
+/// A FITS file by extension, excluding macOS resource forks ("._name", "__MACOSX" folders).
+pub fn is_fits_file(p: &Path) -> bool {
+    let ext_ok = p.extension().map(|x| matches!(x.to_string_lossy().to_ascii_lowercase().as_str(), "fit" | "fits" | "fts")).unwrap_or(false);
+    let name_ok = p.file_name().map(|n| !n.to_string_lossy().starts_with("._")).unwrap_or(false);
+    let mac = p.components().any(|c| c.as_os_str() == "__MACOSX");
+    ext_ok && name_ok && !mac
+}
+
+/// Mosaic edge feathering: frame weights ramp up over this fraction of the shorter frame side,
+/// so that panel/session boundaries blend instead of stepping.
+pub const FEATHER: f32 = 0.12;
+
+/// Weight factor for a sample at (x, y) in a w×h frame (smoothstep from the edge, small floor).
+#[inline]
+pub fn feather_w(x: f32, y: f32, w: f32, h: f32, frac: f32) -> f32 {
+    if frac <= 0.0 {
+        return 1.0;
+    }
+    let d = x.min(w - 1.0 - x).min(y).min(h - 1.0 - y).max(0.0);
+    let t = (d / (frac * w.min(h))).min(1.0);
+    (t * t * (3.0 - 2.0 * t)).max(1e-3)
+}
+
+/// Background level surface (1, u, v, u², uv, v²) with u, v = frame position / size - 0.5.
+#[inline]
+pub fn level_at(l: &[f32; 7], u: f32, v: f32) -> f32 {
+    l[0] + l[1] * u + l[2] * v + l[3] * u * u + l[4] * u * v + l[5] * v * v
+}
+
+pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32, &str) + Sync)) -> Vec<[[f32; 7]; 3]> {
+    let n = items.len();
+    let mut out = vec![[[0f32; 7]; 3]; n];
+    if n < 2 {
+        return out;
+    }
+    progress(0.0, tr("背景レベルを解いています（重なりの比較）…", "Solving background levels (comparing overlaps)…"));
+    const TILE: usize = 8;
+    // footprints in reference coordinates
+    let boxes: Vec<(f64, f64, f64, f64)> = items
+        .iter()
+        .map(|it| {
+            let f = it.info;
+            let pts: Vec<(f64, f64)> =
+                [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)].iter().map(|&(x, y)| it.t.apply(x, y)).collect();
+            (
+                pts.iter().map(|p| p.0).fold(f64::MAX, f64::min),
+                pts.iter().map(|p| p.1).fold(f64::MAX, f64::min),
+                pts.iter().map(|p| p.0).fold(f64::MIN, f64::max),
+                pts.iter().map(|p| p.1).fold(f64::MIN, f64::max),
+            )
+        })
+        .collect();
+    // per frame: smooth local background on the tile grid (tile medians, then 5x5 median) so that the
+    // gain estimate only sees small-scale signal (nebula structure), not background gradients
+    struct BgGrid {
+        gw: usize,
+        gh: usize,
+        v: [Vec<f32>; 3],
+    }
+    let grids: Vec<Option<BgGrid>> = items
+        .par_iter()
+        .map(|it| {
+            let f = it.info;
+            let (sw, sh) = (f.sw, f.sh);
+            let ni = sw * sh;
+            if f.small_rgb.len() < 3 * ni || sw < TILE || sh < TILE {
+                return None;
+            }
+            let (gw, gh) = (sw / TILE, sh / TILE);
+            let mut tm: [Vec<f32>; 3] = [vec![0f32; gw * gh], vec![0f32; gw * gh], vec![0f32; gw * gh]];
+            let mut buf = Vec::with_capacity(TILE * TILE);
+            for c in 0..3 {
+                for gy in 0..gh {
+                    for gx in 0..gw {
+                        buf.clear();
+                        for y in gy * TILE..(gy + 1) * TILE {
+                            for x in gx * TILE..(gx + 1) * TILE {
+                                buf.push(f.small_rgb[c * ni + y * sw + x]);
+                            }
+                        }
+                        tm[c][gy * gw + gx] = cfa::median_of(&mut buf);
+                    }
+                }
+            }
+            let mut v: [Vec<f32>; 3] = [vec![0f32; gw * gh], vec![0f32; gw * gh], vec![0f32; gw * gh]];
+            for c in 0..3 {
+                for gy in 0..gh {
+                    for gx in 0..gw {
+                        buf.clear();
+                        for yy in gy.saturating_sub(2)..(gy + 3).min(gh) {
+                            for xx in gx.saturating_sub(2)..(gx + 3).min(gw) {
+                                buf.push(tm[c][yy * gw + xx]);
+                            }
+                        }
+                        v[c][gy * gw + gx] = (cfa::median_of(&mut buf) - f.chan_bg[c]) * it.gain;
+                    }
+                }
+            }
+            Some(BgGrid { gw, gh, v })
+        })
+        .collect();
+    let bg_at = |k: usize, x: f64, y: f64, c: usize| -> f32 {
+        let g = grids[k].as_ref().unwrap();
+        let f = items[k].info;
+        let gx = ((x / f.small_px) / TILE as f64).floor().clamp(0.0, (g.gw - 1) as f64) as usize;
+        let gy = ((y / f.small_px) / TILE as f64).floor().clamp(0.0, (g.gh - 1) as f64) as usize;
+        g.v[c][gy * g.gw + gx]
+    };
+    let mut pairs = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (boxes[i], boxes[j]);
+            let ox = (a.2.min(b.2) - a.0.max(b.0)).max(0.0);
+            let oy = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
+            let area = ((a.2 - a.0) * (a.3 - a.1)).min((b.2 - b.0) * (b.3 - b.1));
+            if ox * oy > 0.03 * area && grids[i].is_some() && grids[j].is_some() {
+                pairs.push((i, j));
+            }
+        }
+    }
+    struct Obs {
+        i: usize,
+        ui: f32,
+        vi: f32,
+        j: usize,
+        uj: f32,
+        vj: f32,
+        d: [f32; 3],   // median(a - b)
+        a: [f32; 3],   // median(a)
+        b: [f32; 3],   // median(b)
+        ahp: [f32; 3], // a minus its local background
+        bhp: [f32; 3],
+    }
+    let obs: Vec<Obs> = pairs
+        .par_iter()
+        .flat_map_iter(|&(i, j)| {
+            let (fi, fj) = (items[i].info, items[j].info);
+            let m = items[j].t.inverse().compose(&items[i].t); // i full -> j full
+            let (gi, gj) = (items[i].gain, items[j].gain);
+            let (sw, sh) = (fi.sw, fi.sh);
+            let ni = sw * sh;
+            let nj = fj.sw * fj.sh;
+            let tile = TILE;
+            let mut res: Vec<Obs> = Vec::new();
+            let mut ty = 1;
+            while ty + tile < sh {
+                let mut tx = 1;
+                while tx + tile < sw {
+                    let mut d: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    let mut va: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    let mut vb: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    for y in ty..ty + tile {
+                        for x in tx..tx + tile {
+                            let xf = (x as f64 + 0.5) * fi.small_px - 0.5;
+                            let yf = (y as f64 + 0.5) * fi.small_px - 0.5;
+                            let (xj, yj) = m.apply(xf, yf);
+                            let inside = |f: &FrameInfo, x: f64, y: f64| match f.valid {
+                                Some([x0, y0, x1, y1]) => x >= x0 as f64 && y >= y0 as f64 && x < x1 as f64 && y < y1 as f64,
+                                None => true,
+                            };
+                            if !inside(fi, xf, yf) || !inside(fj, xj, yj) {
+                                continue;
+                            }
+                            let uj = ((xj + 0.5) / fj.small_px - 0.5).round();
+                            let vj = ((yj + 0.5) / fj.small_px - 0.5).round();
+                            if uj < 1.0 || vj < 1.0 || uj >= (fj.sw - 1) as f64 || vj >= (fj.sh - 1) as f64 {
+                                continue;
+                            }
+                            let k = vj as usize * fj.sw + uj as usize;
+                            for c in 0..3 {
+                                let a = (fi.small_rgb[c * ni + y * sw + x] - fi.chan_bg[c]) * gi;
+                                let b = (fj.small_rgb[c * nj + k] - fj.chan_bg[c]) * gj;
+                                d[c].push(a - b);
+                                va[c].push(a);
+                                vb[c].push(b);
+                            }
+                        }
+                    }
+                    if d[0].len() >= tile * tile * 3 / 4 {
+                        let cxs = (tx as f64 + tile as f64 / 2.0) * fi.small_px;
+                        let cys = (ty as f64 + tile as f64 / 2.0) * fi.small_px;
+                        let (xj, yj) = m.apply(cxs, cys);
+                        let mut o = Obs {
+                            i,
+                            ui: (cxs / fi.w as f64 - 0.5) as f32,
+                            vi: (cys / fi.h as f64 - 0.5) as f32,
+                            j,
+                            uj: (xj / fj.w as f64 - 0.5) as f32,
+                            vj: (yj / fj.h as f64 - 0.5) as f32,
+                            d: [0.0; 3],
+                            a: [0.0; 3],
+                            b: [0.0; 3],
+                            ahp: [0.0; 3],
+                            bhp: [0.0; 3],
+                        };
+                        for c in 0..3 {
+                            o.d[c] = cfa::median_of(&mut d[c]);
+                            o.a[c] = cfa::median_of(&mut va[c]);
+                            o.b[c] = cfa::median_of(&mut vb[c]);
+                            o.ahp[c] = o.a[c] - bg_at(i, cxs, cys, c);
+                            o.bhp[c] = o.b[c] - bg_at(j, xj, yj, c);
+                        }
+                        res.push(o);
+                    }
+                    tx += tile;
+                }
+                ty += tile;
+            }
+            res.into_iter()
+        })
+        .collect();
+    progress(0.4, &trf!("背景レベルを解いています（{}組・{}点）…", "Solving background levels ({} pairs, {} points)…", pairs.len(), obs.len()));
+    if obs.is_empty() {
+        return out;
+    }
+
+    // ---- step 1: per-channel gain corrections k from small-scale signal only:
+    //      ahp(1+ki) = bhp(1+kj)  =>  ahp - bhp ≈ (kj - ki)·s,  s = (ahp + bhp)/2 (noise-symmetric regressor)
+    // experimental (off): with nebula-poor channels it is poorly constrained and did not reduce session mismatch
+    let use_gain = std::env::var("FS_GAIN").is_ok();
+    let mut gains = vec![[0f64; 3]; n];
+    if use_gain {
+        for c in 0..3 {
+            let mut w = vec![1f64; obs.len()];
+            let ss: f64 = obs.iter().map(|o| (0.5 * (o.ahp[c] + o.bhp[c]) as f64).powi(2)).sum();
+            let reg = (0.02 * ss / n as f64).max(1e-12);
+            for _iter in 0..4 {
+                let mut a = vec![0f64; n * n];
+                let mut b = vec![0f64; n];
+                for (o, &wk) in obs.iter().zip(&w) {
+                    let sv = 0.5 * (o.ahp[c] + o.bhp[c]) as f64;
+                    let dk = (o.ahp[c] - o.bhp[c]) as f64;
+                    // dk = -ki s + kj s
+                    let (p, q) = (o.i, o.j);
+                    a[p * n + p] += wk * sv * sv;
+                    a[q * n + q] += wk * sv * sv;
+                    a[p * n + q] -= wk * sv * sv;
+                    a[q * n + p] -= wk * sv * sv;
+                    b[p] -= wk * sv * dk;
+                    b[q] += wk * sv * dk;
+                }
+                for i in 0..n {
+                    a[i * n + i] += reg;
+                }
+                a[anchor * n + anchor] += 1e9 * reg.max(1.0);
+                let Some(k) = cholesky_solve(&mut a, &b, n) else { break };
+                let res: Vec<f64> = obs
+                    .iter()
+                    .map(|o| {
+                        let sv = 0.5 * (o.ahp[c] + o.bhp[c]) as f64;
+                        (o.ahp[c] - o.bhp[c]) as f64 - (k[o.j] - k[o.i]) * sv
+                    })
+                    .collect();
+                let mut ar: Vec<f32> = res.iter().map(|r| r.abs() as f32).collect();
+                let sg = (cfa::median_of(&mut ar) as f64 * 1.4826).max(1e-12);
+                for (kk, r) in res.iter().enumerate() {
+                    let z = r.abs() / (1.5 * sg);
+                    w[kk] = if z <= 1.0 { 1.0 } else { 1.0 / z };
+                }
+                for i in 0..n {
+                    gains[i][c] = k[i].clamp(-0.5, 1.0);
+                }
+            }
+        }
+    }
+
+    // ---- step 2: background surfaces on the gain-corrected values
+    // quadratic surfaces per frame and channel (planes only for very large sets to bound the dense solve)
+    let nt = match std::env::var("FS_LEVEL_TERMS").ok().as_deref() {
+        Some("3") => 3,
+        _ if n <= 700 => 6,
+        _ => 3,
+    };
+    let dim = nt * n;
+    let basis = |u: f64, v: f64| -> [f64; 6] { [1.0, u, v, u * u, u * v, v * v] };
+    let mut resid = [0f64; 3];
+    for c in 0..3 {
+        let dc: Vec<f64> = obs.iter().map(|o| o.d[c] as f64 + gains[o.i][c] * o.a[c] as f64 - gains[o.j][c] * o.b[c] as f64).collect();
+        let mut w = vec![1f64; obs.len()];
+        let mut x = vec![0f64; dim];
+        for _iter in 0..4 {
+            // accumulate the normal equations in a few large chunks (one dense matrix per chunk);
+            // the number of chunks is limited so that the partial matrices stay within ~1 GB
+            // (700 frames: one matrix is ~140 MB)
+            let mat_bytes = (dim * dim * 8).max(1);
+            let nchunk = rayon::current_num_threads().clamp(1, 16).min(((1usize << 30) / mat_bytes).max(1));
+            let csz = obs.len().div_ceil(nchunk).max(1);
+            let parts: Vec<(Vec<f64>, Vec<f64>)> = obs
+                .par_chunks(csz)
+                .zip(w.par_chunks(csz))
+                .zip(dc.par_chunks(csz))
+                .map(|((oc, wc), dcc)| {
+                    let mut a = vec![0f64; dim * dim];
+                    let mut b = vec![0f64; dim];
+                    for ((o, &wk), &dk) in oc.iter().zip(wc).zip(dcc) {
+                        let bi = basis(o.ui as f64, o.vi as f64);
+                        let bj = basis(o.uj as f64, o.vj as f64);
+                        let mut idx = [0usize; 12];
+                        let mut val = [0f64; 12];
+                        for t in 0..nt {
+                            idx[t] = nt * o.i + t;
+                            val[t] = bi[t];
+                            idx[nt + t] = nt * o.j + t;
+                            val[nt + t] = -bj[t];
+                        }
+                        for p in 0..2 * nt {
+                            b[idx[p]] += wk * val[p] * dk;
+                            let row = idx[p] * dim;
+                            for q in 0..2 * nt {
+                                a[row + idx[q]] += wk * val[p] * val[q];
+                            }
+                        }
+                    }
+                    (a, b)
+                })
+                .collect();
+            let mut a = vec![0f64; 0];
+            let mut b = vec![0f64; dim];
+            for (pa, pb) in parts {
+                if a.is_empty() {
+                    a = pa;
+                } else {
+                    a.par_iter_mut().zip(pa.par_iter()).for_each(|(x, y)| *x += y);
+                }
+                b.iter_mut().zip(pb.iter()).for_each(|(x, y)| *x += y);
+            }
+            if a.is_empty() {
+                break;
+            }
+            // regularisation: tiny on offsets, mild on gradients and curvature, anchor fixed
+            for i in 0..n {
+                a[(nt * i) * dim + nt * i] += 1e-6;
+                for t in 1..nt {
+                    a[(nt * i + t) * dim + nt * i + t] += if t < 3 { 0.5 } else { 2.0 };
+                }
+            }
+            for q in 0..nt {
+                a[(nt * anchor + q) * dim + nt * anchor + q] += 1e9;
+            }
+            let Some(sol) = cholesky_solve(&mut a, &b, dim) else { break };
+            x = sol;
+            // robust reweighting (Huber)
+            let surf = |i: usize, u: f32, v: f32| -> f64 {
+                let bs = basis(u as f64, v as f64);
+                (0..nt).map(|t| x[nt * i + t] * bs[t]).sum()
+            };
+            let res: Vec<f64> = obs.iter().zip(&dc).map(|(o, &dk)| dk - (surf(o.i, o.ui, o.vi) - surf(o.j, o.uj, o.vj))).collect();
+            let mut ar: Vec<f32> = res.iter().map(|r| r.abs() as f32).collect();
+            let sg = (cfa::median_of(&mut ar) as f64 * 1.4826).max(1e-9);
+            resid[c] = sg;
+            for (k, r) in res.iter().enumerate() {
+                let z = r.abs() / (1.5 * sg);
+                w[k] = if z <= 1.0 { 1.0 } else { 1.0 / z };
+            }
+        }
+        for i in 0..n {
+            for t in 0..nt {
+                out[i][c][t] = x[nt * i + t] as f32;
+            }
+            out[i][c][6] = gains[i][c] as f32;
+        }
+    }
+    let kr: Vec<f64> = (0..3).map(|c| gains.iter().map(|g| g[c].abs()).fold(0.0, f64::max)).collect();
+    progress(
+        1.0,
+        &trf!(
+            "背景レベル解法 完了（{}項、重なりの残差 {:.2e} {:.2e} {:.2e}、色ゲイン補正 最大 {:.1}% {:.1}% {:.1}%）", "Background levels solved ({} terms, overlap residual {:.2e} {:.2e} {:.2e}, colour gain correction max {:.1}% {:.1}% {:.1}%)",
+            nt,
+            resid[0],
+            resid[1],
+            resid[2],
+            kr[0] * 100.0,
+            kr[1] * 100.0,
+            kr[2] * 100.0
+        ),
+    );
+    out
+}
+
+/// Solve A x = b for symmetric positive definite A (row-major, overwritten).
+fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    for j in 0..n {
+        let mut d = a[j * n + j];
+        for k in 0..j {
+            d -= a[j * n + k] * a[j * n + k];
+        }
+        if !(d > 0.0 && d.is_finite()) {
+            return None;
+        }
+        let d = d.sqrt();
+        a[j * n + j] = d;
+        let (head, tail) = a.split_at_mut((j + 1) * n);
+        let rowj = &head[j * n..j * n + j];
+        tail.par_chunks_mut(n).for_each(|row| {
+            let mut s = row[j];
+            for k in 0..j {
+                s -= row[k] * rowj[k];
+            }
+            row[j] = s / d;
+        });
+    }
+    let mut y = vec![0f64; n];
+    for i in 0..n {
+        let mut s = b[i];
+        for k in 0..i {
+            s -= a[i * n + k] * y[k];
+        }
+        y[i] = s / a[i * n + i];
+    }
+    let mut x = vec![0f64; n];
+    for i in (0..n).rev() {
+        let mut s = y[i];
+        for k in i + 1..n {
+            s -= a[k * n + i] * x[k];
+        }
+        x[i] = s / a[i * n + i];
+    }
+    Some(x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stack_region(
+    frames: &[&StackFrame],
+    o: &StackOpts,
+    planes: usize,
+    cw: usize,
+    ch: usize,
+    c2r: Affine,
+    progress: &(dyn Fn(f32, &str) + Sync),
+    p0: f32,
+    p1: f32,
+    cancel: &AtomicBool,
+    live: Option<(&crate::live::LiveCanvas, usize)>,
+) -> Result<(Vec<f32>, Vec<u16>), String> {
+    let npx = cw * ch;
+    let mut cnt = vec![0u16; npx];
+    let clip = frames.len() >= 2;
+    let kappa = if o.sigma_clip && frames.len() >= 3 { o.kappa } else { f32::INFINITY };
+    // with a finite kappa, pass 2 clips against the pass-1 statistics; without clipping the
+    // weighted mean is accumulated in a single pass (no second read / debayer / warp)
+    let two_pass = clip && kappa.is_finite();
+    let passes = if two_pass { 2 } else { 1 };
+    let total = (frames.len() * passes) as f32;
+    // statistics are accumulated relative to the reference sky level: f32 sums of squares of values
+    // sitting on a pedestal lose the (much smaller) variance to rounding
+    let mut sh = [0f32; 4];
+    for (c, v) in sh.iter_mut().enumerate().take(planes) {
+        *v = o.ref_bg[c.min(2)];
+    }
+
+    // live view: after a frame, the image so far when due (`val` reads the running result)
+    let snap = |pass: usize, k: usize, val: &(dyn Fn(usize, usize) -> Option<f32> + Sync)| {
+        if let Some((l, y0)) = live {
+            if l.due() {
+                l.image(y0, ch, k + 1, frames.len(), pass, passes, val);
+            }
+        }
+    };
+    let run_pass = |pass: usize, f: &mut dyn FnMut(&Prepared, usize)| -> Result<(), String> {
+        std::thread::scope(|sc| -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Prepared, String>>(1);
+            sc.spawn(move || {
+                for fr in frames {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if tx.send(prepare(fr, o, planes, &c2r)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for (k, p) in rx.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::i18n::cancelled());
+                }
+                let p = p?;
+                if let Some((l, _)) = live {
+                    l.frame(&frames[k].path);
+                }
+                f(&p, k);
+                let done = (pass * frames.len() + k + 1) as f32;
+                progress(p0 + (p1 - p0) * done / total, &trf!("パス{}/{} : {}/{}", "pass {}/{} : {}/{}", pass + 1, passes, k + 1, frames.len()));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::i18n::cancelled());
+            }
+            Ok(())
+        })
+    };
+
+    if !two_pass {
+        // single pass: weighted sum (frame weight x mosaic feather) and, where all weights are
+        // zero, the plain mean
+        let mut us = vec![0f32; npx * planes];
+        let mut ws = vec![0f32; npx * planes];
+        let mut wn = vec![0f32; npx * planes];
+        run_pass(0, &mut |p: &Prepared, k: usize| {
+            us.par_chunks_mut(cw * planes)
+                .zip(ws.par_chunks_mut(cw * planes))
+                .zip(wn.par_chunks_mut(cw * planes))
+                .zip(cnt.par_chunks_mut(cw))
+                .enumerate()
+                .for_each(|(v, (((ur, sr), nr), cr))| {
+                    let mut px = [0f32; 4];
+                    for u in 0..cw {
+                        let (x, y) = p.map(u as f64, v as f64);
+                        if sample(p, planes, x, y, &mut px) {
+                            cr[u] = cr[u].saturating_add(1);
+                            let wf = if clip { p.weight * feather_w(x as f32, y as f32, p.w as f32, p.h as f32, p.feather) } else { 0.0 };
+                            for c in 0..planes {
+                                let i = u * planes + c;
+                                let val = px[c] - sh[c];
+                                ur[i] += val;
+                                sr[i] += val * wf;
+                                nr[i] += wf;
+                            }
+                        }
+                    }
+                });
+            let (us, ws, wn, cnt) = (&us, &ws, &wn, &cnt);
+            snap(0, k, &|i, c| {
+                let n = cnt[i];
+                let j = i * planes + c;
+                if n == 0 {
+                    None
+                } else if wn[j] > 0.0 {
+                    Some(ws[j] / wn[j] + sh[c])
+                } else {
+                    Some(us[j] / n as f32 + sh[c])
+                }
+            });
+        })?;
+        let mut out = us;
+        out.par_chunks_mut(planes)
+            .zip(ws.par_chunks(planes))
+            .zip(wn.par_chunks(planes))
+            .zip(cnt.par_iter())
+            .for_each(|(((o_, s_), n_), &n)| {
+                for c in 0..o_.len() {
+                    o_[c] = if n == 0 {
+                        0.0
+                    } else if n_[c] > 0.0 {
+                        s_[c] / n_[c] + sh[c]
+                    } else {
+                        o_[c] / n as f32 + sh[c]
+                    };
+                }
+            });
+        let mut data = vec![0f32; npx * planes];
+        for c in 0..planes {
+            let dst = &mut data[c * npx..(c + 1) * npx];
+            dst.par_iter_mut().enumerate().for_each(|(i, d)| *d = out[i * planes + c]);
+        }
+        return Ok((data, cnt));
+    }
+
+    // Pass 1: sum, sum of squares, min, max  (robust centre = mean without the extremes)
+    let mut mean = vec![0f32; npx * planes];
+    let mut m2 = vec![0f32; npx * planes];
+    let mut mn = vec![f32::MAX; npx * planes];
+    let mut mx = vec![f32::MIN; npx * planes];
+    run_pass(0, &mut |p: &Prepared, k: usize| {
+        mean.par_chunks_mut(cw * planes)
+            .zip(m2.par_chunks_mut(cw * planes))
+            .zip(mn.par_chunks_mut(cw * planes))
+            .zip(mx.par_chunks_mut(cw * planes))
+            .zip(cnt.par_chunks_mut(cw))
+            .enumerate()
+            .for_each(|(v, ((((sr, qr), lo), hi), nr))| {
+                let mut px = [0f32; 4];
+                for u in 0..cw {
+                    let (x, y) = p.map(u as f64, v as f64);
+                    if sample(p, planes, x, y, &mut px) {
+                        nr[u] = nr[u].saturating_add(1);
+                        for c in 0..planes {
+                            let i = u * planes + c;
+                            let val = px[c] - sh[c];
+                            sr[i] += val;
+                            qr[i] += val * val;
+                            if val < lo[i] {
+                                lo[i] = val;
+                            }
+                            if val > hi[i] {
+                                hi[i] = val;
+                            }
+                        }
+                    }
+                }
+            });
+        let (mean, cnt) = (&mean, &cnt);
+        snap(0, k, &|i, c| (cnt[i] > 0).then(|| mean[i * planes + c] / cnt[i] as f32 + sh[c]));
+    })?;
+    // -> centre (in `mean`) and sigma (in `m2`)
+    mean.par_chunks_mut(planes)
+        .zip(m2.par_chunks_mut(planes))
+        .zip(mn.par_chunks(planes))
+        .zip(mx.par_chunks(planes))
+        .zip(cnt.par_iter())
+        .for_each(|((((sm, sq), lo), hi), &n)| {
+            for c in 0..sm.len() {
+                if n == 0 {
+                    sm[c] = 0.0;
+                    sq[c] = f32::INFINITY;
+                } else if n >= 4 {
+                    let k = (n - 2) as f32;
+                    let ctr = (sm[c] - lo[c] - hi[c]) / k;
+                    let var = ((sq[c] - lo[c] * lo[c] - hi[c] * hi[c]) / k - ctr * ctr).max(0.0);
+                    // removing the extremes shrinks the spread for small n
+                    let corr = 1.0 / (1.0 - 1.6 / n as f32).max(0.3);
+                    sm[c] = ctr + sh[c];
+                    sq[c] = var.sqrt() * corr;
+                } else if n == 3 {
+                    let med = sm[c] - lo[c] - hi[c];
+                    sm[c] = med + sh[c];
+                    sq[c] = (med - lo[c]).min(hi[c] - med).max(0.0) * 1.5;
+                } else {
+                    let nf = n as f32;
+                    let ctr = sm[c] / nf;
+                    sm[c] = ctr + sh[c];
+                    sq[c] = if n > 1 { ((sq[c] / nf - ctr * ctr).max(0.0) * nf / (nf - 1.0)).sqrt() } else { f32::INFINITY };
+                }
+            }
+        });
+    drop(mn);
+    drop(mx);
+
+    let mut out_inter = mean;
+    {
+        let sig = m2;
+        let mut sum = vec![0f32; npx * planes];
+        let mut cnt2 = vec![0f32; npx * planes];
+        let kk = kappa;
+        let mean_ref = &out_inter;
+        run_pass(1, &mut |p: &Prepared, k: usize| {
+            sum.par_chunks_mut(cw * planes)
+                .zip(cnt2.par_chunks_mut(cw * planes))
+                .enumerate()
+                .for_each(|(v, (sr, nr))| {
+                    let mut px = [0f32; 4];
+                    let base = v * cw * planes;
+                    for u in 0..cw {
+                        let (x, y) = p.map(u as f64, v as f64);
+                        if sample(p, planes, x, y, &mut px) {
+                            let wf = p.weight * feather_w(x as f32, y as f32, p.w as f32, p.h as f32, p.feather);
+                            for c in 0..planes {
+                                let i = u * planes + c;
+                                let m = mean_ref[base + i];
+                                let s = sig[base + i];
+                                if (px[c] - m).abs() <= kk * s.max(1e-6) {
+                                    sr[i] += px[c] * wf;
+                                    nr[i] += wf;
+                                }
+                            }
+                        }
+                    }
+                });
+            let (sum, cnt2, cnt) = (&sum, &cnt2, &cnt);
+            snap(1, k, &|i, c| {
+                let j = i * planes + c;
+                if cnt[i] == 0 {
+                    None
+                } else if cnt2[j] > 0.0 {
+                    Some(sum[j] / cnt2[j])
+                } else {
+                    Some(mean_ref[j])
+                }
+            });
+        })?;
+        out_inter.par_iter_mut().zip(sum.par_iter()).zip(cnt2.par_iter()).for_each(|((m, &s), &n)| {
+            if n > 0.0 {
+                *m = s / n;
+            }
+        });
+    }
+
+    // interleaved -> planar
+    let mut data = vec![0f32; npx * planes];
+    for c in 0..planes {
+        let dst = &mut data[c * npx..(c + 1) * npx];
+        dst.par_iter_mut().enumerate().for_each(|(i, d)| *d = out_inter[i * planes + c]);
+    }
+    Ok((data, cnt))
+}
+
+/// Shrink the rectangle until every edge row/column is covered by >= min_cov frames.
+pub fn crop_rect(cov: &[u16], w: usize, h: usize, min_cov: u16) -> (usize, usize, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (0usize, 0usize, w, h);
+    let bad_row = |y: usize, x0: usize, x1: usize| (x0..x1).filter(|&x| cov[y * w + x] < min_cov).count();
+    let bad_col = |x: usize, y0: usize, y1: usize| (y0..y1).filter(|&y| cov[y * w + x] < min_cov).count();
+    while x1 > x0 + 2 && y1 > y0 + 2 {
+        let c = [
+            bad_row(y0, x0, x1) as f64 / (x1 - x0) as f64,
+            bad_row(y1 - 1, x0, x1) as f64 / (x1 - x0) as f64,
+            bad_col(x0, y0, y1) as f64 / (y1 - y0) as f64,
+            bad_col(x1 - 1, y0, y1) as f64 / (y1 - y0) as f64,
+        ];
+        let (k, &mx) = c.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        if mx <= 0.0 {
+            break;
+        }
+        match k {
+            0 => y0 += 1,
+            1 => y1 -= 1,
+            2 => x0 += 1,
+            _ => x1 -= 1,
+        }
+    }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Largest axis-aligned rectangle of the canvas that every frame covers (geometric footprints,
+/// independent of rejection / masks). `geo` = (frame→reference transform, frame w, frame h).
+/// Geometry of one stacked frame, for the common-area crop.
+#[derive(Clone)]
+pub struct GeoFrame {
+    pub t: Affine,
+    pub w: usize,
+    pub h: usize,
+    /// valid rectangle of a stacked input (frame px), outside is not stacked
+    pub valid: Option<[usize; 4]>,
+    pub dist: Option<std::sync::Arc<crate::distortion::Distortion>>,
+}
+
+pub fn common_rect(geo: &[GeoFrame], c2r: &Affine, cw: usize, ch: usize) -> Option<(usize, usize, usize, usize)> {
+    if geo.is_empty() || cw < 8 || ch < 8 {
+        return None;
+    }
+    let step = ((cw.max(ch) / 1024).max(1)).min(8);
+    let (gw, gh) = (cw.div_ceil(step), ch.div_ceil(step));
+    let inv: Vec<(Affine, [f64; 4], &GeoFrame)> = geo
+        .iter()
+        .map(|g| {
+            let (w, h) = (g.w as f64, g.h as f64);
+            // same rule as the stacker: outside the valid rectangle is masked
+            let b = match g.valid {
+                Some([x0, y0, x1, y1]) => [x0 as f64 + 2.0, y0 as f64 + 2.0, (x1 as f64 - 3.0).min(w - 3.0), (y1 as f64 - 3.0).min(h - 3.0)],
+                None => [2.0, 2.0, w - 3.0, h - 3.0],
+            };
+            (g.t.inverse(), b, g)
+        })
+        .collect();
+    let n = geo.len() as u16;
+    let cov: Vec<u16> = (0..gw * gh)
+        .into_par_iter()
+        .map(|k| {
+            let (gx, gy) = (k % gw, k / gw);
+            let (x, y) = ((gx * step).min(cw - 1) as f64, (gy * step).min(ch - 1) as f64);
+            let (rx, ry) = c2r.apply(x, y);
+            inv.iter()
+                .filter(|(ti, b, g)| {
+                    let (qx, qy) = ti.apply(rx, ry);
+                    let (fx, fy) = match &g.dist {
+                        Some(d) => d.distort(qx, qy),
+                        None => (qx, qy),
+                    };
+                    fx >= b[0] && fy >= b[1] && fx <= b[2] && fy <= b[3]
+                })
+                .count() as u16
+        })
+        .collect();
+    if !cov.contains(&n) {
+        return None;
+    }
+    let (x, y, w, h) = crop_rect(&cov, gw, gh, n);
+    // shrink by one grid cell to stay strictly inside
+    let x0 = ((x + 1) * step).min(cw - 1);
+    let y0 = ((y + 1) * step).min(ch - 1);
+    let x1 = ((x + w).saturating_sub(1) * step).min(cw).max(x0 + 1);
+    let y1 = ((y + h).saturating_sub(1) * step).min(ch).max(y0 + 1);
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+pub fn crop(res: &StackResult, r: (usize, usize, usize, usize)) -> (Vec<f32>, usize, usize) {
+    let (x0, y0, cw, ch) = r;
+    let n = res.w * res.h;
+    let mut out = Vec::with_capacity(cw * ch * res.planes);
+    for c in 0..res.planes {
+        for y in y0..y0 + ch {
+            let s = c * n + y * res.w + x0;
+            out.extend_from_slice(&res.data[s..s + cw]);
+        }
+    }
+    (out, cw, ch)
+}
+
+// ---------------------------------------------------------------- comet
+
+/// Seconds since 1970 from an ISO date-time (YYYY-MM-DDTHH:MM:SS[.fff]).
+pub fn parse_time_s(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (date, time) = s.split_once('T').unwrap_or((s, "00:00:00"));
+    let dp: Vec<i64> = date.split('-').filter_map(|x| x.parse().ok()).collect();
+    if dp.len() < 3 {
+        return None;
+    }
+    let (y, m, d) = (dp[0], dp[1], dp[2]);
+    let tp: Vec<f64> = time.trim_end_matches('Z').split(':').filter_map(|x| x.parse().ok()).collect();
+    let secs = tp.first().unwrap_or(&0.0) * 3600.0 + tp.get(1).unwrap_or(&0.0) * 60.0 + tp.get(2).unwrap_or(&0.0);
+    // days from civil (Howard Hinnant)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days as f64 * 86400.0 + secs)
+}
+
+/// DWARFLAB telescopes (Draco, Dwarf): DATE-OBS is the END of the exposure, EXPTIME of a stack is the total.
+pub fn is_dwarf(origin: Option<&str>, scope: Option<&str>) -> bool {
+    let m = |s: Option<&str>| s.map(|x| {
+        let x = x.trim().to_ascii_lowercase();
+        x.contains("dwarf") || x.contains("draco")
+    });
+    m(origin) == Some(true) || m(scope) == Some(true)
+}
+
+/// Mid-exposure time of a frame (seconds since 1970).
+pub fn frame_time(f: &FrameInfo) -> Option<f64> {
+    // the flag from loading (ORIGIN/TELESCOP/INSTRUME); INSTRUME alone may only name the sensor
+    let dwarf = f.is_dwarf || is_dwarf(None, f.instrument.as_deref());
+    f.date_obs.as_deref().and_then(parse_time_s).map(|t| if dwarf { t - f.exptime / 2.0 } else { t + f.exptime / 2.0 })
+}
+
+/// Linear motion of the comet nucleus in reference coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct CometTrack {
+    pub t0: f64,
+    pub p0: (f64, f64),
+    pub v: (f64, f64), // px / s
+}
+
+impl CometTrack {
+    /// points: (time, x_ref, y_ref)
+    pub fn fit(points: &[(f64, f64, f64)]) -> Option<CometTrack> {
+        if points.is_empty() {
+            return None;
+        }
+        let n = points.len() as f64;
+        let t0 = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let mx = points.iter().map(|p| p.1).sum::<f64>() / n;
+        let my = points.iter().map(|p| p.2).sum::<f64>() / n;
+        let stt: f64 = points.iter().map(|p| (p.0 - t0).powi(2)).sum();
+        let v = if stt > 1e-6 {
+            (
+                points.iter().map(|p| (p.0 - t0) * (p.1 - mx)).sum::<f64>() / stt,
+                points.iter().map(|p| (p.0 - t0) * (p.2 - my)).sum::<f64>() / stt,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        Some(CometTrack { t0, p0: (mx, my), v })
+    }
+    pub fn at(&self, t: f64) -> (f64, f64) {
+        (self.p0.0 + self.v.0 * (t - self.t0), self.p0.1 + self.v.1 * (t - self.t0))
+    }
+}
+
+/// Snap a clicked position (full-res frame px) to the local brightness centroid (nucleus).
+pub fn refine_nucleus(path: &Path, choice: CfaChoice, x: f64, y: f64) -> Option<(f64, f64)> {
+    let (img, cfa) = load_raw(path, choice).ok()?;
+    let (w, h) = (img.w, img.h);
+    // luminance at half resolution (2x2 bin) to average the Bayer pattern
+    let (lum, lw, lh) = if cfa.is_some() || img.planes == 1 {
+        cfa::bin2(&img.data[..w * h], w, h)
+    } else {
+        let n = w * h;
+        let l: Vec<f32> = (0..n).map(|i| (img.data[i] + img.data[n + i] + img.data[2 * n + i]) / 3.0).collect();
+        cfa::bin2(&l, w, h)
+    };
+    let (bx, by) = ((x - 0.5) / 2.0, (y - 0.5) / 2.0);
+    let r = 12i64;
+    let mut cx = bx;
+    let mut cy = by;
+    for _ in 0..4 {
+        let ix = cx.round() as i64;
+        let iy = cy.round() as i64;
+        if ix - 2 * r < 0 || iy - 2 * r < 0 || ix + 2 * r >= lw as i64 || iy + 2 * r >= lh as i64 {
+            return None;
+        }
+        // local background from an annulus
+        let mut ring = Vec::new();
+        for dy in -2 * r..=2 * r {
+            for dx in -2 * r..=2 * r {
+                let d2 = dx * dx + dy * dy;
+                if d2 > r * r * 2 && d2 <= 4 * r * r {
+                    ring.push(lum[(iy + dy) as usize * lw + (ix + dx) as usize]);
+                }
+            }
+        }
+        let bg = cfa::median_of(&mut ring);
+        // brightest point nearby, then centroid of the top part around it
+        let mut peak = (0f32, ix, iy);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let v = lum[(iy + dy) as usize * lw + (ix + dx) as usize] - bg;
+                if v > peak.0 {
+                    peak = (v, ix + dx, iy + dy);
+                }
+            }
+        }
+        if peak.0 <= 0.0 {
+            return None;
+        }
+        let thr = 0.5 * peak.0;
+        let (mut s, mut sx, mut sy) = (0f64, 0f64, 0f64);
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let (px, py) = (peak.1 + dx, peak.2 + dy);
+                let v = lum[py as usize * lw + px as usize] - bg - thr;
+                if v > 0.0 {
+                    s += v as f64;
+                    sx += v as f64 * px as f64;
+                    sy += v as f64 * py as f64;
+                }
+            }
+        }
+        if s <= 0.0 {
+            return None;
+        }
+        let (nx, ny) = (sx / s, sy / s);
+        if (nx - cx).abs() < 0.05 && (ny - cy).abs() < 0.05 {
+            cx = nx;
+            cy = ny;
+            break;
+        }
+        cx = nx;
+        cy = ny;
+    }
+    let lim = 2.0 * r as f64;
+    if (cx - bx).hypot(cy - by) > lim {
+        return None;
+    }
+    let _ = lh;
+    Some((cx * 2.0 + 0.5, cy * 2.0 + 0.5))
+}
+
+/// Composite: the comet-aligned stack plus only the stars taken from the star-aligned stack
+/// (each detected star with its local background removed, soft-edged), so no comet light is
+/// counted twice and no seams appear.
+pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -> StackResult {
+    let (w, h, planes) = (star.w, star.h, star.planes);
+    let n = w * h;
+    // luminance of the star stack; holes (comet mask everywhere) taken from the comet stack
+    let lum: Vec<f32> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let src = if star.coverage[i] > 0 { &star.data } else { &comet.data };
+            (0..planes).map(|c| src[c * n + i]).sum::<f32>() / planes as f32
+        })
+        .collect();
+    let det = crate::stars::detect_stars(&lum, w, h, 4.0, 400_000);
+    let mut data = comet.data.clone();
+    let mut layer = vec![0f32; n * planes];
+    for st in &det.stars {
+        let r = (st.fwhm as f64 * 1.8).clamp(3.0, 30.0);
+        let (cx, cy) = (st.x, st.y);
+        let (r_in, r_out) = (r * 1.3, r * 2.0);
+        let (x0, x1) = ((cx - r_out).floor().max(0.0) as usize, ((cx + r_out).ceil() as usize).min(w.saturating_sub(1)));
+        let (y0, y1) = ((cy - r_out).floor().max(0.0) as usize, ((cy + r_out).ceil() as usize).min(h.saturating_sub(1)));
+        // local background per channel from the annulus
+        let mut bgc = [0f32; 3];
+        let mut ring_ok = true;
+        for c in 0..planes {
+            let mut ring = Vec::new();
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let d = (x as f64 - cx).hypot(y as f64 - cy);
+                    if d > r_in && d <= r_out && star.coverage[y * w + x] > 0 {
+                        ring.push(star.data[c * n + y * w + x]);
+                    }
+                }
+            }
+            if ring.len() < 6 {
+                ring_ok = false;
+                break;
+            }
+            bgc[c] = crate::cfa::median_of(&mut ring);
+        }
+        // no usable background around this star (canvas edge, coverage gap): without it the whole
+        // pedestal would be added as a bright disc, so the star is left out
+        if !ring_ok {
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x as f64 - cx).hypot(y as f64 - cy);
+                if d > r || star.coverage[y * w + x] == 0 {
+                    continue;
+                }
+                let taper = if d < 0.7 * r { 1.0 } else { ((r - d) / (0.3 * r)) as f32 };
+                for c in 0..planes {
+                    let v = (star.data[c * n + y * w + x] - bgc[c]).max(0.0) * taper;
+                    let k = c * n + y * w + x;
+                    if v > layer[k] {
+                        layer[k] = v;
+                    }
+                }
+            }
+        }
+    }
+    data.par_iter_mut().zip(layer.par_iter()).for_each(|(d, l)| *d += l);
+    StackResult { w, h, planes, data, coverage: comet.coverage.clone(), n_frames: star.n_frames, canvas_to_ref: star.canvas_to_ref }
+}
+
+/// Mixed-filter session (e.g. Seestar IRCUT + LP): each filter is stacked on its own onto the
+/// same canvas, then the other stacks are level-matched to the reference-filter stack over the
+/// whole image (per channel: robust linear fit of 16-px block medians, scale and offset) and
+/// combined as a weighted mean (weights: frame weight sums, coverage-aware). No local or star
+/// specific processing.
+pub fn merge_filter_stacks(mut prim: StackResult, wp: f32, others: Vec<(StackResult, f32)>) -> StackResult {
+    let (w, h, pl) = (prim.w, prim.h, prim.planes);
+    let n = w * h;
+    // frame count and weight of the running result (grow with every merged filter, so that a third
+    // filter is weighed against everything merged so far)
+    let mut np = prim.n_frames.max(1) as f32;
+    let mut wp = wp;
+    let b = 16usize;
+    let (bw, bh) = (w / b, h / b);
+    for (o, wo) in others {
+        if o.w != w || o.h != h || o.planes != pl {
+            continue;
+        }
+        let no = o.n_frames.max(1) as f32;
+        for c in 0..pl {
+            let pc = &prim.data[c * n..(c + 1) * n];
+            let oc = &o.data[c * n..(c + 1) * n];
+            // block medians where both stacks have data
+            let pairs: Vec<(f32, f32)> = (0..bw * bh)
+                .into_par_iter()
+                .filter_map(|k| {
+                    let (bx, by) = (k % bw, k / bw);
+                    let (mut a, mut q): (Vec<f32>, Vec<f32>) = (Vec::with_capacity(b * b), Vec::with_capacity(b * b));
+                    for y in by * b..(by + 1) * b {
+                        for x in bx * b..(bx + 1) * b {
+                            let i = y * w + x;
+                            let (u, v) = (pc[i], oc[i]);
+                            if u != 0.0 && v != 0.0 && u.is_finite() && v.is_finite() {
+                                a.push(u);
+                                q.push(v);
+                            }
+                        }
+                    }
+                    (a.len() >= b * b / 2).then(|| (cfa::median_of(&mut a), cfa::median_of(&mut q)))
+                })
+                .collect();
+            // robust fit p = s * o + t (Huber-like reweighting)
+            let (mut sc, mut of) = (1f64, 0f64);
+            if pairs.len() >= 20 {
+                let mut wt = vec![1f64; pairs.len()];
+                for _ in 0..6 {
+                    let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+                    for (k, &(p, q)) in pairs.iter().enumerate() {
+                        let (x, y, ww) = (q as f64, p as f64, wt[k]);
+                        sw += ww;
+                        sx += ww * x;
+                        sy += ww * y;
+                        sxx += ww * x * x;
+                        sxy += ww * x * y;
+                    }
+                    let det = sw * sxx - sx * sx;
+                    if det.abs() < 1e-30 {
+                        break;
+                    }
+                    sc = (sw * sxy - sx * sy) / det;
+                    of = (sy - sc * sx) / sw;
+                    let mut r: Vec<f32> = pairs.iter().map(|&(p, q)| (p as f64 - sc * q as f64 - of).abs() as f32).collect();
+                    let sig = cfa::median_of(&mut r) as f64 * 1.4826 + 1e-12;
+                    for (k, &(p, q)) in pairs.iter().enumerate() {
+                        let e = (p as f64 - sc * q as f64 - of).abs() / (2.0 * sig);
+                        wt[k] = if e <= 1.0 { 1.0 } else { 1.0 / e };
+                    }
+                }
+                if !(sc.is_finite() && sc > 0.05 && sc < 20.0) {
+                    sc = 1.0;
+                    of = 0.0;
+                }
+            }
+            fitstack_core_log(&format!("filter merge: channel {c} level match scale {sc:.3} offset {of:.3e}"));
+            let (sc, of) = (sc as f32, of as f32);
+            let out: Vec<f32> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let (p, q) = (pc[i], oc[i]);
+                    let pv = p != 0.0 && p.is_finite();
+                    let qv = q != 0.0 && q.is_finite();
+                    let q2 = sc * q + of;
+                    match (pv, qv) {
+                        (true, true) => {
+                            let a = prim.coverage[i] as f32 / np * wp;
+                            let bb = o.coverage[i] as f32 / no * wo;
+                            if a + bb > 0.0 { (a * p + bb * q2) / (a + bb) } else { p }
+                        }
+                        (true, false) => p,
+                        (false, true) => q2,
+                        _ => 0.0,
+                    }
+                })
+                .collect();
+            prim.data[c * n..(c + 1) * n].copy_from_slice(&out);
+        }
+        for i in 0..n {
+            prim.coverage[i] = prim.coverage[i].saturating_add(o.coverage[i]);
+        }
+        prim.n_frames += o.n_frames;
+        np += no;
+        wp += wo;
+    }
+    prim
+}
+
+/// CREATOR written by this app (current name, or FitStack up to 0.6.26).
+pub fn is_own_creator(c: &str) -> bool {
+    c.contains("Smart FITS Stacker") || c.contains("FitStack")
+}
+
+fn fitstack_core_log(m: &str) {
+    #[cfg(feature = "gpu")]
+    crate::gpu::log(m);
+    if std::env::var("FS_VERBOSE").is_ok() {
+        eprintln!("{m}");
+    }
+}
+
+/// Background neutralization of a colour stack: shifts R and B so that the sky level (20th
+/// percentile of 32-px block medians, i.e. away from the nebula) equals G's. Offsets only - the
+/// object colours are untouched; removes the colour cast of the light-polluted sky, which
+/// otherwise shows the whole frame red/orange in programs that stretch the channels linked.
+/// Returns the sky levels before the shift.
+pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
+    let (w, h, pl) = (r.w, r.h, r.planes);
+    if pl != 3 {
+        return Vec::new();
+    }
+    let n = w * h;
+    let b = 32usize;
+    let (bw, bh) = (w / b, h / b);
+    let sky: Vec<f32> = (0..3)
+        .map(|c| {
+            let d = &r.data[c * n..(c + 1) * n];
+            let mut meds: Vec<f32> = (0..bw * bh)
+                .into_par_iter()
+                .filter_map(|k| {
+                    let (bx, by) = (k % bw, k / bw);
+                    let mut t: Vec<f32> = Vec::with_capacity(b * b);
+                    for y in by * b..(by + 1) * b {
+                        for x in bx * b..(bx + 1) * b {
+                            let q = d[y * w + x];
+                            if q != 0.0 && q.is_finite() {
+                                t.push(q);
+                            }
+                        }
+                    }
+                    (t.len() > b * b / 2).then(|| cfa::median_of(&mut t))
+                })
+                .collect();
+            if meds.is_empty() {
+                return f32::NAN;
+            }
+            meds.sort_by(|a, b| a.total_cmp(b));
+            meds[meds.len() / 5]
+        })
+        .collect();
+    if sky.iter().any(|v| !v.is_finite()) {
+        return sky;
+    }
+    for c in [0usize, 2] {
+        let off = sky[c] - sky[1];
+        r.data[c * n..(c + 1) * n].par_iter_mut().for_each(|v| {
+            if *v != 0.0 && v.is_finite() {
+                *v -= off;
+                if *v == 0.0 {
+                    *v = f32::MIN_POSITIVE;
+                }
+            }
+        });
+    }
+    sky
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_parsing() {
+        let a = parse_time_s("2026-11-26T19:02:47.282838").unwrap();
+        let b = parse_time_s("2026-11-26T19:03:47.282838").unwrap();
+        assert!((b - a - 60.0).abs() < 1e-6);
+        assert!(parse_time_s("garbage").is_none());
+    }
+
+    #[test]
+    fn cholesky_rejects_nan_and_solves() {
+        let mut a = vec![4.0, 2.0, 2.0, 3.0];
+        let x = cholesky_solve(&mut a, &[2.0, 1.0], 2).unwrap();
+        assert!((4.0 * x[0] + 2.0 * x[1] - 2.0).abs() < 1e-12 && (2.0 * x[0] + 3.0 * x[1] - 1.0).abs() < 1e-12);
+        let mut bad = vec![f64::NAN, 0.0, 0.0, 1.0];
+        assert!(cholesky_solve(&mut bad, &[1.0, 1.0], 2).is_none());
+    }
+
+    #[test]
+    fn crop_rect_trims_uncovered_edges() {
+        let (w, h) = (20, 10);
+        let mut cov = vec![3u16; w * h];
+        for y in 0..h {
+            cov[y * w] = 0; // left column uncovered
+        }
+        for x in 0..w {
+            cov[(h - 1) * w + x] = 1; // bottom row thin
+        }
+        let (x0, y0, cw, ch) = crop_rect(&cov, w, h, 2);
+        assert_eq!((x0, y0, cw, ch), (1, 0, w - 1, h - 1));
+    }
+
+    #[test]
+    fn flatten_raw_removes_cfa_gradient() {
+        let (w, h) = (256, 192);
+        // per-site pedestal (colour) + common gradient
+        let mut d: Vec<f32> = (0..w * h).map(|k| {
+            let (x, y) = (k % w, k / w);
+            let site = [0.10f32, 0.20, 0.20, 0.15][(y % 2) * 2 + x % 2];
+            site + 0.05 * x as f32 / w as f32 + 0.02 * y as f32 / h as f32
+        }).collect();
+        flatten_raw(&mut d, w, h, 1, Some(Cfa::RGGB));
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let left = d[(h / 2 + dy) * w + dx];
+            let right = d[(h / 2 + dy) * w + w - 2 + dx];
+            let top = d[dy * w + w / 2 + dx];
+            let bottom = d[(h - 2 + dy) * w + w / 2 + dx];
+            assert!((left - right).abs() < 1e-3 && (top - bottom).abs() < 1e-3, "site {dx},{dy}");
+        }
+        // colour (per-site level) is kept
+        assert!((d[0] - d[1]).abs() > 0.05);
+    }
+
+    #[test]
+    fn merge_three_filters_matches_levels() {
+        // >= 20 blocks of 16 px are needed for the level fit
+        let (w, h) = (128, 128);
+        let n = w * h;
+        let base: Vec<f32> = (0..n).map(|k| 0.1 + 0.3 * ((k % w) as f32 / w as f32) + 0.2 * ((k / w) as f32 / h as f32)).collect();
+        let mk = |s: f32, o: f32, nf: usize| StackResult {
+            w,
+            h,
+            planes: 1,
+            data: base.iter().map(|&v| s * v + o).collect(),
+            coverage: vec![nf as u16; n],
+            n_frames: nf,
+            canvas_to_ref: crate::align::Affine::translate(0.0, 0.0),
+        };
+        let r = merge_filter_stacks(mk(1.0, 0.0, 10), 10.0, vec![(mk(0.5, 0.02, 4), 4.0), (mk(2.0, -0.05, 6), 6.0)]);
+        let err = r.data.iter().zip(&base).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(err < 1e-4, "max err {err}");
+        assert_eq!(r.n_frames, 20);
+    }
+}

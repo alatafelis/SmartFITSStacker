@@ -1,0 +1,20 @@
+[package]
+name = "fitstack"
+version = "0.7.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/alatafelis/SmartFITSStacker"
+
+[[bin]]
+name = "SmartFITSStacker"
+path = "src/main.rs"
+
+[dependencies]
+fitstack_core = { path = "../core" }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.18"

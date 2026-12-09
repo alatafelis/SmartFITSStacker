@@ -1,0 +1,96 @@
+//! Display stretch (STF-like auto stretch) and resampling helpers.
+
+use crate::cfa::robust_stats;
+use rayon::prelude::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stf {
+    pub c0: [f32; 3],
+    pub m: [f32; 3],
+}
+
+#[inline]
+fn mtf(m: f32, x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    ((m - 1.0) * x) / ((2.0 * m - 1.0) * x - m)
+}
+
+/// Compute auto-stretch parameters. `linked`: same params for all channels.
+pub fn auto_stf(data: &[f32], n: usize, planes: usize, linked: bool, target: f32) -> Stf {
+    let step = (n / 200_000).max(1);
+    let mut st = [(0f32, 0f32); 3];
+    for c in 0..planes.min(3) {
+        st[c] = robust_stats(data[c * n..(c + 1) * n].iter().step_by(step).copied());
+    }
+    if planes == 1 {
+        st[1] = st[0];
+        st[2] = st[0];
+    }
+    if linked {
+        let m = (st[0].0 + st[1].0 + st[2].0) / 3.0;
+        let s = (st[0].1 + st[1].1 + st[2].1) / 3.0;
+        st = [(m, s); 3];
+    }
+    let mut c0 = [0f32; 3];
+    let mut mm = [0.5f32; 3];
+    for c in 0..3 {
+        let (med, sig) = st[c];
+        let lo = (med - 2.8 * sig).max(0.0);
+        let range = (1.0 - lo).max(1e-6);
+        let mn = ((med - lo) / range).clamp(1e-6, 1.0);
+        c0[c] = lo;
+        mm[c] = mtf(target, mn);
+    }
+    Stf { c0, m: mm }
+}
+
+/// Planar f32 -> RGBA8 with stretch.
+pub fn to_rgba8(data: &[f32], w: usize, h: usize, planes: usize, stf: &Stf) -> Vec<u8> {
+    let n = w * h;
+    let mut out = vec![255u8; n * 4];
+    out.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let i = y * w + x;
+            for c in 0..3 {
+                let p = if planes >= 3 { c } else { 0 };
+                let v = data[p * n + i];
+                let x01 = ((v - stf.c0[c]) / (1.0 - stf.c0[c]).max(1e-6)).clamp(0.0, 1.0);
+                row[x * 4 + c] = (mtf(stf.m[c], x01) * 255.0 + 0.5) as u8;
+            }
+        }
+    });
+    out
+}
+
+/// Area-average downsample of planar image so that max(w,h) <= max_dim.
+pub fn downsample(data: &[f32], w: usize, h: usize, planes: usize, max_dim: usize) -> (Vec<f32>, usize, usize) {
+    let f = (w.max(h) as f64 / max_dim as f64).ceil().max(1.0) as usize;
+    if f <= 1 {
+        return (data[..w * h * planes].to_vec(), w, h);
+    }
+    let ow = (w / f).max(1);
+    let oh = (h / f).max(1);
+    let n = w * h;
+    let on = ow * oh;
+    let mut out = vec![0f32; on * planes];
+    out.par_chunks_mut(ow).enumerate().for_each(|(row_i, row)| {
+        let c = row_i / oh;
+        let oy = row_i % oh;
+        let src = &data[c * n..(c + 1) * n];
+        for ox in 0..ow {
+            let mut s = 0f32;
+            for yy in oy * f..(oy * f + f).min(h) {
+                for xx in ox * f..(ox * f + f).min(w) {
+                    s += src[yy * w + xx];
+                }
+            }
+            row[ox] = s / (f * f) as f32;
+        }
+    });
+    (out, ow, oh)
+}
