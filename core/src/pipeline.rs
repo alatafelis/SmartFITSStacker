@@ -677,17 +677,51 @@ pub struct Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
+        Thresholds::preset(1)
+    }
+}
+
+/// Strictness presets for the rejection thresholds: 0 Low, 1 Mid (= default), 2 High, 3 Very high.
+pub const PRESET_COUNT: usize = 4;
+
+impl Thresholds {
+    pub fn preset(level: usize) -> Thresholds {
+        let v: [[f32; 9]; PRESET_COUNT] = [
+            // stars, fwhm, transp, bg rise, ell, cloud, local tr, haze, noise
+            [0.35, 1.8, 0.60, 45.0, 1.8, 0.8, 0.55, 1.2, 1.8],
+            [0.50, 1.5, 0.75, 30.0, 1.6, 0.5, 0.70, 0.8, 1.5],
+            [0.60, 1.35, 0.82, 20.0, 1.45, 0.4, 0.78, 0.6, 1.35],
+            [0.70, 1.2, 0.88, 12.0, 1.3, 0.3, 0.85, 0.45, 1.2],
+        ];
+        let v = v[level.min(PRESET_COUNT - 1)];
         Thresholds {
-            min_star_ratio: 0.5,
-            max_fwhm_ratio: 1.5,
-            min_transparency: 0.75,
-            max_bg_rise: 30.0,
-            max_ell: 1.6,
-            max_cloud: 0.5,
-            min_local_tr: 0.7,
-            max_haze: 0.8,
-            max_noise: 1.5,
+            min_star_ratio: v[0],
+            max_fwhm_ratio: v[1],
+            min_transparency: v[2],
+            max_bg_rise: v[3],
+            max_ell: v[4],
+            max_cloud: v[5],
+            min_local_tr: v[6],
+            max_haze: v[7],
+            max_noise: v[8],
         }
+    }
+
+    /// The preset these thresholds equal, if any (None: edited by hand).
+    pub fn which_preset(&self) -> Option<usize> {
+        let a = |x: f32, y: f32| (x - y).abs() <= 1e-3 * y.abs().max(1.0);
+        (0..PRESET_COUNT).find(|&l| {
+            let p = Thresholds::preset(l);
+            a(self.min_star_ratio, p.min_star_ratio)
+                && a(self.max_fwhm_ratio, p.max_fwhm_ratio)
+                && a(self.min_transparency, p.min_transparency)
+                && a(self.max_bg_rise, p.max_bg_rise)
+                && a(self.max_ell, p.max_ell)
+                && a(self.max_cloud, p.max_cloud)
+                && a(self.min_local_tr, p.min_local_tr)
+                && a(self.max_haze, p.max_haze)
+                && a(self.max_noise, p.max_noise)
+        })
     }
 }
 
@@ -913,7 +947,10 @@ pub fn evaluate(
         .iter()
         .map(|(g, nt, fl)| {
             let key = (*g, *nt, fl.clone());
-            let m: Vec<usize> = (0..n).filter(|&i| group[i] == *g && usable(i, *nt, fl) && xcloud[i] <= th.max_cloud).collect();
+            // a yardstick must be clear by the standard limit even when the user loosens the cloud
+            // threshold, or a looser setting would make clear frames fail against a cloudy one
+            let ref_cloud = th.max_cloud.min(Thresholds::default().max_cloud);
+            let m: Vec<usize> = (0..n).filter(|&i| group[i] == *g && usable(i, *nt, fl) && xcloud[i] <= ref_cloud).collect();
             (key, typical(m, if mosaic { Some(&xcloud) } else { None }).unwrap_or(usize::MAX))
         })
         .collect();

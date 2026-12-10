@@ -3337,6 +3337,21 @@ impl App {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // strictness presets: always visible, the details are in the collapsible section below
+        ui.horizontal(|ui| {
+            ui.label(tr("判定の厳しさ", "Strictness"));
+            let cur = self.th.which_preset();
+            let names = [("ゆるい", "Low"), ("標準", "Mid"), ("厳しい", "High"), ("とても厳しい", "Very high")];
+            for (l, (ja, en)) in names.iter().enumerate() {
+                if ui.selectable_label(cur == Some(l), tr(ja, en)).clicked() && cur != Some(l) {
+                    self.th = Thresholds::preset(l);
+                    self.reevaluate();
+                }
+            }
+            if cur.is_none() {
+                ui.label(egui::RichText::new(tr("カスタム", "Custom")).color(pal::AMBER));
+            }
+        });
         egui::CollapsingHeader::new(tr("判定しきい値（リファレンス比）", "Rejection thresholds (vs reference)")).default_open(false).show(ui, |ui| {
             let mut changed = false;
             changed |= th_slider(ui, &mut self.th.min_star_ratio, 0.1..=1.0, 0.05, false, tr("星数 下限", "Stars min"), None);
@@ -3364,7 +3379,7 @@ impl App {
             changed |= th_slider(ui, &mut self.th.min_local_tr, 0.1..=1.0, 0.05, false, tr("局所透明度 下限", "Local transparency min"), None);
             changed |= th_slider(ui, &mut self.th.max_bg_rise, 1.0..=200.0, 1.0, true, tr("背景上昇 上限(σ)", "Background rise max (σ)"), None);
             changed |= th_slider(ui, &mut self.th.max_ell, 1.1..=3.0, 0.05, false, tr("楕円率 上限", "Elongation max"), None);
-            if ui.button(tr("既定値に戻す", "Reset to defaults")).clicked() {
+            if ui.button(tr("既定値（標準）に戻す", "Reset to defaults (Mid)")).clicked() {
                 self.th = Thresholds::default();
                 changed = true;
             }

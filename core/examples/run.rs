@@ -59,7 +59,7 @@ fn main() {
             per_dist = rf.per_frame;
         }
     }
-    let v = evaluate(&frames, &al, r, &Thresholds::default(), mosaic);
+    let v = evaluate(&frames, &al, r, &std::env::var("PRESET").ok().and_then(|p| p.parse().ok()).map(Thresholds::preset).unwrap_or_default(), mosaic);
     // CHECKPOS: frame centres on the reference with the pointing from the header (independent check)
     if std::env::var("CHECKPOS").is_ok() {
         for (i, f) in frames.iter().enumerate() {
