@@ -2247,6 +2247,11 @@ pub fn level_at(l: &[f32; 7], u: f32, v: f32) -> f32 {
     l[0] + l[1] * u + l[2] * v + l[3] * u * u + l[4] * u * v + l[5] * v * v
 }
 
+/// Overlap partners kept per frame in the background level solve (0: all pairs). Tried 24 / 12
+/// (env LEVELCAP) on Meissa (221 frames): 4x faster but the levels moved by rms 0.0007 (max 0.003)
+/// against a spread of 0.004 between frames, so all pairs are kept until that is shown harmless.
+pub const LEVEL_PARTNERS: usize = 0;
+
 pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32, &str) + Sync)) -> Vec<[[f32; 7]; 3]> {
     let n = items.len();
     let mut out = vec![[[0f32; 7]; 3]; n];
@@ -2326,7 +2331,12 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
         let gy = ((y / f.small_px) / TILE as f64).floor().clamp(0.0, (g.gh - 1) as f64) as usize;
         g.v[c][gy * g.gw + gx]
     };
-    let mut pairs = Vec::new();
+    let t_pairs = std::time::Instant::now();
+    // overlapping pairs; per frame only a sample of its partners spread over the whole range of
+    // overlap (so the links between panels stay), as all pairs grow as n^2: 880 frames of one
+    // field are 390k pairs, with the same solution from a few dozen links per frame
+    let cap: usize = std::env::var("LEVELCAP").ok().and_then(|v| v.parse().ok()).unwrap_or(LEVEL_PARTNERS);
+    let mut partners: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n];
     for i in 0..n {
         for j in i + 1..n {
             let (a, b) = (boxes[i], boxes[j]);
@@ -2334,10 +2344,28 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             let oy = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
             let area = ((a.2 - a.0) * (a.3 - a.1)).min((b.2 - b.0) * (b.3 - b.1));
             if ox * oy > 0.03 * area && grids[i].is_some() && grids[j].is_some() {
-                pairs.push((i, j));
+                let f = ox * oy / area;
+                partners[i].push((f, j));
+                partners[j].push((f, i));
             }
         }
     }
+    let mut keep = std::collections::HashSet::new();
+    for (i, p) in partners.iter_mut().enumerate() {
+        if cap == 0 || p.len() <= cap {
+            keep.extend(p.iter().map(|&(_, j)| (i.min(j), i.max(j))));
+            continue;
+        }
+        // sorted by overlap, then by index (deterministic); evenly spaced picks
+        p.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        for k in 0..cap {
+            let j = p[k * (p.len() - 1) / (cap - 1)].1;
+            keep.insert((i.min(j), i.max(j)));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = keep.into_iter().collect();
+    pairs.sort_unstable();
+    let t_pairs = t_pairs.elapsed().as_secs_f64();
     struct Obs {
         i: usize,
         ui: f32,
@@ -2429,6 +2457,7 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             res.into_iter()
         })
         .collect();
+    crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points", pairs.len(), obs.len()));
     progress(0.4, &trf!("背景レベルを解いています（{}組・{}点）…", "Solving background levels ({} pairs, {} points)…", pairs.len(), obs.len()));
     if obs.is_empty() {
         return out;

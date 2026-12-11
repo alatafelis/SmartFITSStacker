@@ -193,7 +193,13 @@ fn main() {
                 let t0 = Instant::now();
                 let lv = solve_levels(&its, anchor, &|_, m| eprintln!("{m}"));
                 eprintln!("levels {:.2}s", t0.elapsed().as_secs_f64());
-                for (&k, l) in set.iter().zip(lv) {
+                if std::env::var("DUMPLEVELS").is_ok() {
+                    for (&k, l) in set.iter().zip(&lv) {
+                        println!("LV {} {:.6e} {:.6e} {:.6e} {:.6e}", idx[k], l[0][0], l[1][0], l[2][0], l[1][1]);
+                    }
+                    std::process::exit(0);
+                }
+                for (&k, l) in set.iter().zip(lv.iter().copied()) {
                     sf[k].level = l;
                 }
             }
