@@ -185,11 +185,20 @@ struct Raw {
     cfa: Option<Cfa>,
 }
 
-/// Decoded frames kept for the second pass (and further strips), with the bytes held.
-type Cache = Mutex<(HashMap<PathBuf, Arc<Raw>>, usize)>;
+/// Decoded frames kept for the second pass (and further strips): frames, bytes held, byte limit.
+type Cache = Mutex<(HashMap<PathBuf, Arc<Raw>>, usize, usize)>;
 
-/// Upper limit of the RAM cache; frames beyond it are simply read again.
-const CACHE_LIMIT: usize = 4 << 30;
+/// Upper limit of the RAM cache: a third of the free RAM, 2-16 GB; frames beyond it are read again.
+fn cache_limit() -> usize {
+    let free = crate::sysmem::available().map(|a| a.0 as usize).unwrap_or(0);
+    (free / 3).clamp(2 << 30, 16 << 30)
+}
+
+/// GPU memory for the accumulators of one strip (all buffers together). Kept small: when the
+/// video memory is full (an LLM running beside, say) Windows moves the buffers bound to every
+/// dispatch in and out of system RAM, and the cost grows with their size. Several strips cost
+/// little extra: the frames come from the RAM cache and the work per canvas pixel is the same.
+const GPU_WORK_BUDGET: u64 = 1 << 30;
 
 fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw>, String> {
     if let Some(c) = cache {
@@ -209,7 +218,7 @@ fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw
     if let Some(c) = cache {
         let mut g = c.lock().unwrap();
         let bytes = r.data.len() * 4;
-        if g.1 + bytes <= CACHE_LIMIT && !g.0.contains_key(&sf.path) {
+        if g.1 + bytes <= g.2 && !g.0.contains_key(&sf.path) {
             g.1 += bytes;
             g.0.insert(sf.path.clone(), r.clone());
         }
@@ -376,7 +385,8 @@ pub fn stack_canvas(
     let nbuf = if drizzle { 7 } else { 4 };
     // strip height from the per-buffer limit (and a soft total budget)
     let per_row = (cw * planes * 4) as u64;
-    let cap = g.max_binding.min(if o.low_memory { 512 << 20 } else { 2u64 << 30 });
+    let total = if o.low_memory { GPU_WORK_BUDGET / 4 } else { GPU_WORK_BUDGET };
+    let cap = g.max_binding.min(total / nbuf as u64);
     let rows = ((cap / per_row.max(1)) as usize).clamp(16, ch.max(16)).min(ch);
     let nstrips = ch.div_ceil(rows);
     log(&format!(
@@ -408,7 +418,7 @@ pub fn stack_canvas(
     };
     let one_pass = if clip { 0.0 } else { 1.0 };
     // decoded frames are kept in RAM only when they will be read again (second pass, more strips)
-    let cache: Option<Cache> = if o.low_memory || (pass_list.len() < 2 && nstrips < 2) { None } else { Some(Mutex::new((HashMap::new(), 0))) };
+    let cache: Option<Cache> = if o.low_memory || (pass_list.len() < 2 && nstrips < 2) { None } else { Some(Mutex::new((HashMap::new(), 0, cache_limit()))) };
     let npass = pass_list.len();
     let total_work: usize = (0..nstrips)
         .map(|k| {
