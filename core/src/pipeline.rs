@@ -2247,6 +2247,13 @@ pub fn level_at(l: &[f32; 7], u: f32, v: f32) -> f32 {
     l[0] + l[1] * u + l[2] * v + l[3] * u * u + l[4] * u * v + l[5] * v * v
 }
 
+/// Observations (tile pairs, as estimated) aimed at in the background level solve, at least and per
+/// frame; beyond, tiles are sampled. About half the estimate remains (partial overlaps, borders).
+/// Meissa (221 frames): ~4500 real points per frame move the levels by 1e-5 rms against all
+/// tiles, ~1300 per frame by 2e-4.
+pub const LEVEL_POINTS: usize = 3_000_000;
+pub const LEVEL_POINTS_PER_FRAME: usize = 12_000;
+
 /// Overlap partners kept per frame in the background level solve (0: all pairs). Tried 24 / 12
 /// (env LEVELCAP) on Meissa (221 frames): 4x faster but the levels moved by rms 0.0007 (max 0.003)
 /// against a spread of 0.004 between frames, so all pairs are kept until that is shown harmless.
@@ -2379,6 +2386,23 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
         ahp: [f32; 3], // a minus its local background
         bhp: [f32; 3],
     }
+    let tile_par: Option<usize> = std::env::var("LEVELTILEPAR").ok().and_then(|v| v.parse().ok());
+    // Every overlapping pair contributes, but with many frames of one field (880 frames: 390k
+    // pairs, ~170 tiles each) the tiles are sampled so that about LEVEL_POINTS observations remain:
+    // memory and time stay bounded, and with the regularisation scaled by the observations the
+    // solution does not move beyond its noise (Meissa: every 2nd tile changes it by 3e-5 rms)
+    let budget: usize = std::env::var("LEVELOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(LEVEL_POINTS.max(LEVEL_POINTS_PER_FRAME * n));
+    let est: usize = pairs
+        .iter()
+        .map(|&(i, _)| {
+            let f = items[i].info;
+            (f.sw / TILE) * (f.sh / TILE)
+        })
+        .sum::<usize>()
+        * 6
+        / 10;
+    let stride = est.div_ceil(budget.max(1)).max(1);
+    let sample_stride = if tile_par.is_some() { 2 } else { stride };
     let obs: Vec<Obs> = pairs
         .par_iter()
         .flat_map_iter(|&(i, j)| {
@@ -2394,6 +2418,16 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             while ty + tile < sh {
                 let mut tx = 1;
                 while tx + tile < sw {
+                    // tile sampling (see `stride`), scattered differently for every pair
+                    let (gx, gy) = (tx / tile, ty / tile);
+                    let skip = match tile_par {
+                        Some(pp) => (gx + gy) % 2 != pp,
+                        None => stride > 1 && (gx * 7 + gy * 13 + i * 31 + j * 17) % stride != 0,
+                    };
+                    if skip {
+                        tx += tile;
+                        continue;
+                    }
                     let mut d: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                     let mut va: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                     let mut vb: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -2457,7 +2491,7 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             res.into_iter()
         })
         .collect();
-    crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points", pairs.len(), obs.len()));
+    crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points (every {stride}. tile)", pairs.len(), obs.len()));
     progress(0.4, &trf!("背景レベルを解いています（{}組・{}点）…", "Solving background levels ({} pairs, {} points)…", pairs.len(), obs.len()));
     if obs.is_empty() {
         return out;
@@ -2576,11 +2610,14 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             if a.is_empty() {
                 break;
             }
-            // regularisation: tiny on offsets, mild on gradients and curvature, anchor fixed
+            // regularisation: tiny on offsets, mild on gradients and curvature, anchor fixed. When the
+            // tiles are sampled the data weigh 1/stride as much, so the regularisation is scaled the
+            // same way: the balance (and the solution) stays that of all tiles
+            let rs = 1.0 / sample_stride as f64;
             for i in 0..n {
                 a[(nt * i) * dim + nt * i] += 1e-6;
                 for t in 1..nt {
-                    a[(nt * i + t) * dim + nt * i + t] += if t < 3 { 0.5 } else { 2.0 };
+                    a[(nt * i + t) * dim + nt * i + t] += rs * if t < 3 { 0.5 } else { 2.0 };
                 }
             }
             for q in 0..nt {
