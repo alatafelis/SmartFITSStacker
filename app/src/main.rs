@@ -3656,12 +3656,17 @@ impl App {
                         nt.tip,
                         if off {
                             tr(
-                                "☐：この夜は除外（クリックで使う）",
+                                "☐：この夜は除外（左の四角をクリックで使う）",
                                 "☐: night excluded (click the box to use it)",
+                            )
+                        } else if mixed {
+                            tr(
+                                "−：一部のフレームを手動で採用・除外（左の四角をクリックで夜ごと除外）",
+                                "−: some frames set by hand (click the box to exclude the night)",
                             )
                         } else {
                             tr(
-                                "☑：この夜を使う（クリックで夜ごと除外）",
+                                "☑：この夜を使う（左の四角をクリックで夜ごと除外）",
                                 "☑: night used (click the box to exclude it)",
                             )
                         }
@@ -3691,13 +3696,12 @@ impl App {
                 && own
                     .iter()
                     .all(|&i| self.frames[i].manual == Manual::Exclude);
+            // used (✓, or − with some frames marked by hand) -> the whole night excluded;
+            // excluded -> back to automatic. (Deciding per frame flipped a partly marked night
+            // between two partly marked states, so the click seemed to do nothing.)
+            let to = if off { Manual::Auto } else { Manual::Exclude };
             for i in own {
-                // on -> whole night excluded; off or partly manual -> back to automatic
-                self.frames[i].manual = if off || self.frames[i].manual != Manual::Auto {
-                    Manual::Auto
-                } else {
-                    Manual::Exclude
-                };
+                self.frames[i].manual = to;
             }
         }
         if let Some(k) = jump {
