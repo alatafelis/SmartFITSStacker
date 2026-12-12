@@ -123,17 +123,34 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     if naxis < 2 {
         return Err("2次元画像ではありません".into());
     }
-    let w = header.get_i64("NAXIS1").unwrap_or(0) as usize;
-    let h = header.get_i64("NAXIS2").unwrap_or(0) as usize;
-    let planes = if naxis >= 3 { header.get_i64("NAXIS3").unwrap_or(1).max(1) as usize } else { 1 };
-    if w == 0 || h == 0 {
+    if naxis > 3 && (4..=naxis).any(|k| header.get_i64(&format!("NAXIS{k}")).unwrap_or(1) > 1) {
+        return Err(format!("未対応の次元数です (NAXIS={naxis})"));
+    }
+    let axis = |k: &str| header.get_i64(k).unwrap_or(0);
+    let (w, h) = (axis("NAXIS1"), axis("NAXIS2"));
+    let planes = if naxis >= 3 { header.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
+    if w <= 0 || h <= 0 || planes <= 0 {
         return Err("画像サイズが0です".into());
     }
+    // a broken header must not ask for an absurd amount of memory: the data has to be in the file
+    const MAX_SIDE: i64 = 100_000;
+    if w > MAX_SIDE || h > MAX_SIDE || planes > 4 {
+        return Err(format!("画像サイズが大きすぎます ({w}×{h}×{planes})"));
+    }
+    let (w, h, planes) = (w as usize, h as usize, planes as usize);
+    let bpp = match bitpix {
+        8 | 16 | 32 | -32 | -64 => (bitpix.unsigned_abs() / 8) as usize,
+        _ => return Err(format!("未対応のBITPIX: {bitpix}")),
+    };
     let n = w * h * planes;
+    let bytes = n.checked_mul(bpp).ok_or("画像サイズが大きすぎます")?;
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    if (bytes as u64) > file_len {
+        return Err(format!("ファイルが短すぎます（画像データ {} MB、ファイル {} MB）", bytes >> 20, file_len >> 20));
+    }
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
-    let bpp = (bitpix.unsigned_abs() / 8) as usize;
-    let mut raw = vec![0u8; n * bpp];
+    let mut raw = vec![0u8; bytes];
     f.read_exact(&mut raw).map_err(|e| format!("画像データ読込失敗: {e}"))?;
 
     // Normalization to ~[0,1]
@@ -382,6 +399,28 @@ mod tests {
         assert_eq!(get("SITELAT"), Some(("+35 40 00".into(), true)));
         assert_eq!(get("BAYERPAT"), None);
         assert_eq!(get("EXPTIME"), None);
+    }
+
+    #[test]
+    fn broken_files_are_refused() {
+        let dir = std::env::temp_dir();
+        let p = dir.join("sfs_trunc_test.fits");
+        let data = vec![0.25f32; 64 * 64 * 3];
+        write_fits_f32(&p, 64, 64, 3, &data, &[]).unwrap();
+        assert!(read_fits(&p).is_ok());
+        // cut the data short
+        let b = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &b[..b.len() - 40000]).unwrap();
+        assert!(read_fits(&p).is_err());
+        // absurd size in the header
+        let mut b2 = b.clone();
+        let hdr = String::from_utf8_lossy(&b2[..2880]).to_string();
+        let i = hdr.find("NAXIS1").unwrap();
+        let card = format!("{:<8}= {:>20}", "NAXIS1", 2_000_000_000i64);
+        b2[i..i + card.len()].copy_from_slice(card.as_bytes());
+        std::fs::write(&p, &b2).unwrap();
+        assert!(read_fits(&p).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

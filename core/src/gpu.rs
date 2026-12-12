@@ -523,12 +523,16 @@ pub fn stack_canvas(
                             Err(_) => break,
                         }
                     }
-                    if batch.is_empty() {
-                        break;
-                    }
+                    // cancel first: the loaders stop on cancel, so an empty batch can also mean
+                    // "cancelled", not "all frames done" (a partial result must not come back as Ok)
                     if cancel.load(Ordering::Relaxed) {
                         return Err(crate::i18n::cancelled());
                     }
+                    if batch.is_empty() {
+                        break;
+                    }
+                    // accumulate in file order within the batch (the loaders finish in any order)
+                    batch.sort_by_key(|b| b.0);
                     let tg = Instant::now();
                     let mut enc = g.device.create_command_encoder(&Default::default());
                     for (slot, (i, raw)) in batch.iter().enumerate() {
@@ -669,6 +673,9 @@ pub fn stack_canvas(
         t_gpu,
         nsubmit
     ));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(crate::i18n::cancelled());
+    }
     Ok((data, cov))
 }
 

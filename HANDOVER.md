@@ -14,6 +14,17 @@
 
 **保存 FITS のヘッダー（0.7.6）**：利用者報告「OBJECT・FOCALLEN・XPIXSZ・YPIXSZ・FILTER・GAIN 等が引き継がれず、AstroWizard の色合わせがうまくいかない」。保存時は NCOMBINE/EXPTIME/TOTALEXP/LIVETIME/CREATOR/STACKMTH/DATE-OBS/RA/DEC/INSTRUME しか書いていなかった。対策：`fits::carry_cards` がリファレンスフレームのヘッダーから対象・光学系・カメラ・フィルター・観測地のカードを写す（OBJECT TELESCOP OBSERVER FILTER IMAGETYP OBJCTRA OBJCTDEC SITENAME / FOCALLEN FOCRATIO APTDIA APTAREA APERTURE GAIN OFFSET EGAIN ISOSPEED CCD-TEMP SET-TEMP XBINNING YBINNING SITELAT SITELONG SITEELEV EQUINOX FOCUSPOS EXPOSURE）。XPIXSZ/YPIXSZ/PIXSIZE* は出力画素に合わせて `canvas_to_ref` の倍率を掛ける（ドリズル2倍で 1/2、スーパーピクセルで 2倍）ので、焦点距離と画素サイズから出る画角が正しい。BAYERPAT・BIAS など RGB 化・処理で意味を失うものは写さない。Seestar S30 Pro のサブで確認（ドリズル時 XPIXSZ 2.9→1.45）。
 
+**外部レビュー（ChatGPT、0.7.7 対象）で直したもの（0.7.7 の後）**：
+- GPU の中止：ローダーは中止で止まるので、空のバッチ＝「全部終わった」とは限らない。空判定より前と、結果を返す直前に中止を確認（以前は途中までの結果が Ok で返り得た。0.7.4 より前の for ループ版も同じ）。
+- GPU のバッチ内をファイル順に並べてから加算（ローダーの完了順による揺れを減らす。V398 モザイクドリズルで前と最大 1.4e-3 差＝クリップ判定の境目）。
+- フィルター混在で保存すると FILTER が基準フレームのものだけだった → `stack_filters`（スタック開始時に記録、基準が先頭）を `+` でつなぐ（例 LP+IRCUT）。
+- 保存時に基準フレームのヘッダーが読めなければログに残す。
+- `fill_gaps`：NaN だけでなく Inf も空きとして扱う。
+- FITS 読み込み：NAXIS1/2/3 の正値・上限（辺 10 万、面 4）、NAXIS>3 の余分な軸は 1 のみ、BITPIX を先に確認、掛け算のあふれ、データがファイルより長ければ拒否（壊れたヘッダーで巨大な確保→強制終了を防ぐ）。テスト `broken_files_are_refused`。
+- 解析の並列数：最初のファイルではなく全ファイルのヘッダーの最大（NAXIS3 込み）で決める。
+- 夜一覧：スタック済みファイル（重複）だけの夜は ☐ 表示・説明つき（以前は ✓ でクリックしても無反応）。
+見送り：入力 FITS の NaN を 0 にする件（Seestar/DWARF のサブは整数で NaN なし、スタック済み RGB の縁は `valid_rect` で切る。内側の NaN まで扱うには CPU・GPU にマスクが要る）、DATE-OBS は基準フレームの時刻のまま（位置合わせ・彗星の基準と一致）、DATE-OBS のないフレームは夜一覧に出ない（仕様）、帯の最小 16 行＋重ねの上限超え（キャンバス幅が数百万画素でないと起きない）、`fill_holes` の毎回コピー（性能のみ）。
+
 **判定の厳しさプリセット（0.7.2）**：`Thresholds::preset(0..4)`（Low / Mid=既定 / High / Very high）と `which_preset()`。UI は「判定しきい値」の上に常時表示のボタン列、どれとも一致しなければ「カスタム」（状態は保存せず、しきい値の値から判定）。採用数：NGC 2238 25/15/12/8 (55)、Meissa 122/111/94/66 (221)、V398 18/18/15/11 (31)、IC 1805 部分 25/21/17/12 (28)。モザイクのパネル背景基準の候補は、ユーザーの雲しきい値ではなく min(雲しきい値, 標準 0.5) で選ぶ（ゆるくすると曇ったフレームが基準になり、晴れたフレームが逆に落ちたため）。`examples/run` は env `PRESET=0..3`。
 
 **公開（2026-12-10）**：GitHub `alatafelis/SmartFITSStacker` で GPL-3.0-or-later として公開。公開時に履歴を1コミットにまとめた（旧履歴にビルド中間ファイル約790MBが入っていたため。旧履歴は手元のタグ `pre-public` に残す）。以後は main に普通にコミットして push。配布物の LICENSE.txt も GPL に変更。

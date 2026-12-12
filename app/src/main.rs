@@ -569,6 +569,8 @@ struct App {
     stack_subs: u64,
     /// combination method of the current result (FITS STACKMTH)
     stack_method: String,
+    /// filters of the frames that went into the stack (reference filter first), recorded at its start
+    stack_filters: Vec<String>,
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
@@ -982,6 +984,7 @@ impl App {
             stack_exp: 0.0,
             stack_subs: 0,
             stack_method: String::new(),
+            stack_filters: Vec::new(),
             individual_stretch: false,
             accept_all: false,
             neutral_bg: true,
@@ -1492,11 +1495,16 @@ impl App {
         let sigma = self.detect_sigma;
         std::thread::spawn(move || {
             // limit parallelism by frame size (memory)
-            let px = fits::read_header(&paths[0].1)
-                .ok()
+            // the largest file decides (subs mixed with stacked RGB or drizzle results); the
+            // headers are small, reading them all is quick
+            let px = paths
+                .iter()
+                .filter_map(|p| fits::read_header(&p.1).ok())
                 .map(|(h, _)| {
-                    (h.get_i64("NAXIS1").unwrap_or(1) * h.get_i64("NAXIS2").unwrap_or(1)) as usize
+                    let planes = if h.get_i64("NAXIS").unwrap_or(2) >= 3 { h.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
+                    (h.get_i64("NAXIS1").unwrap_or(1).max(1) * h.get_i64("NAXIS2").unwrap_or(1).max(1) * planes.clamp(1, 4)) as usize
                 })
+                .max()
                 .unwrap_or(4_000_000);
             let per = px * 4 * 4; // bytes per frame in flight (approx)
             let cores = std::thread::available_parallelism()
@@ -1872,6 +1880,7 @@ impl App {
         let (subs, exp) = self.included_exposure();
         self.stack_exp = exp;
         self.stack_subs = subs;
+        self.stack_filters = filters.iter().flatten().cloned().collect();
         // what the core actually does: kappa-sigma needs sigma clipping on and >= 3 frames
         let mth = if self.sigma_clip && frames.len() >= 3 {
             format!("KAPPA-SIGMA {:.1}", self.kappa)
@@ -2154,6 +2163,7 @@ impl App {
         let Some(r) = self.ref_idx else { return };
         let rf = self.frames[r].info.clone().unwrap();
         let ref_path = self.frames[r].path.clone();
+        let stack_filters = self.stack_filters.clone();
         // totals of the frames that went into this result (recorded when the stack was started;
         // the selection may have changed since)
         let total_exp = self.stack_exp;
@@ -2225,15 +2235,25 @@ impl App {
                     if let Some(ins) = &rf.instrument {
                         extra.push(("INSTRUME".into(), ins.clone(), true));
                     }
+                    // several filters combined: all of them (reference first), not just the
+                    // reference frame's
+                    if stack_filters.len() > 1 {
+                        extra.push(("FILTER".into(), stack_filters.join("+"), true));
+                    }
                     // target, optics, camera, filter, site from the reference frame (pixel size
                     // scaled to the output pixels: drizzle x2 halves it)
-                    if let Ok((hdr, _)) = fits::read_header(&ref_path) {
-                        let scale = res.canvas_to_ref.m[0].hypot(res.canvas_to_ref.m[3]);
-                        for c in fits::carry_cards(&hdr, scale) {
-                            if !extra.iter().any(|e| e.0 == c.0) {
-                                extra.push(c);
+                    match fits::read_header(&ref_path) {
+                        Ok((hdr, _)) => {
+                            let scale = res.canvas_to_ref.m[0].hypot(res.canvas_to_ref.m[3]);
+                            for c in fits::carry_cards(&hdr, scale) {
+                                if !extra.iter().any(|e| e.0 == c.0) {
+                                    extra.push(c);
+                                }
                             }
                         }
+                        Err(e) => fitstack_core::gpu::log(&format!(
+                            "save: header of the reference frame not readable ({e}), OBJECT/FOCALLEN/... not written"
+                        )),
                     }
                     fits::write_fits_f32(&tmp, w, h, res.planes, &data, &extra)
                 };
@@ -3587,7 +3607,9 @@ impl App {
                         .map(|&i| &self.frames[i])
                         .filter(|f| !f.dup)
                         .collect();
-                    let off = !own.is_empty() && own.iter().all(|f| f.manual == Manual::Exclude);
+                    // a night of duplicates only (stacked files) is excluded and cannot be switched
+                    let dups_only = own.is_empty();
+                    let off = dups_only || own.iter().all(|f| f.manual == Manual::Exclude);
                     let mixed = !off && own.iter().any(|f| f.manual != Manual::Auto);
                     let (rect, resp) = ui
                         .allocate_exact_size(egui::vec2(ui.available_width(), ROW), Sense::click());
@@ -3654,7 +3676,12 @@ impl App {
                     let resp = resp.on_hover_text(format!(
                         "{}\n{}",
                         nt.tip,
-                        if off {
+                        if dups_only {
+                            tr(
+                                "☐：スタック済みファイルだけの夜（重複のため除外、右クリックで個別に変更可）",
+                                "☐: stacked files only (excluded as duplicates; right-click a frame to change)",
+                            )
+                        } else if off {
                             tr(
                                 "☐：この夜は除外（左の四角をクリックで使う）",
                                 "☐: night excluded (click the box to use it)",

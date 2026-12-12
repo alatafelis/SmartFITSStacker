@@ -541,9 +541,15 @@ pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) {
 /// never changed; a gap of any size is filled smoothly.
 pub fn fill_gaps(data: &mut [f32], cw: usize, ch: usize, planes: usize, quads: &[[(f64, f64); 4]]) {
     let npx = cw * ch;
-    if !data.par_iter().any(|v| v.is_nan()) {
+    if data.par_iter().all(|v| v.is_finite()) {
         return;
     }
+    // anything not finite counts as empty
+    data.par_iter_mut().for_each(|v| {
+        if v.is_infinite() {
+            *v = f32::NAN;
+        }
+    });
     let mut inside = vec![false; npx];
     inside.par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
         let yc = y as f64 + 0.5;
