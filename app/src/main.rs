@@ -651,6 +651,16 @@ fn config_base() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Stacked files excluded as duplicates of the subs are not analysed (no star data): they cannot be
+/// included by hand. Said instead of silently ignoring the click.
+fn dup_note() -> String {
+    tr(
+        "このファイルはサブフレームと重複するスタック済みファイルのため、解析しておらず採用できません。使う場合は、元のサブフレームを含まないフォルダで開いてください",
+        "This stacked file duplicates the subs and was not analysed, so it cannot be included. To use it, open a folder without its subs",
+    )
+    .into()
+}
+
 fn settings_path() -> PathBuf {
     config_base().join(APP_DIR).join("settings.json")
 }
@@ -1106,8 +1116,20 @@ impl App {
         let Ok(txt) = std::fs::read_to_string(settings_path()) else {
             return;
         };
-        let Ok(st) = serde_json::from_str::<Settings>(&txt) else {
-            return;
+        let st = match serde_json::from_str::<Settings>(&txt) {
+            Ok(st) => st,
+            Err(e) => {
+                // keep the broken file for the user, then continue with the defaults
+                let bad = settings_path().with_extension("json.bad");
+                let _ = std::fs::copy(settings_path(), &bad);
+                fitstack_core::gpu::log(&format!("settings.json unreadable ({e}), kept as {}", bad.display()));
+                self.status = trf!(
+                    "設定ファイルが読めないため既定値で起動しました（元のファイルは {} に保存）",
+                    "Settings could not be read, using defaults (the file was kept as {})",
+                    bad.display()
+                );
+                return;
+            }
         };
         let d = Thresholds::default();
         self.th = Thresholds {
@@ -1207,7 +1229,10 @@ impl App {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            if std::fs::write(&p, &txt).is_ok() {
+            // write a temporary file and replace in one step: an interrupted write never leaves a
+            // half file that would reset every setting on the next start
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &txt).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
                 self.last_settings = txt;
             }
         }
@@ -2968,7 +2993,10 @@ impl App {
             return;
         }
         if space {
-            if let Some(i) = self.selected {
+            if let Some(i) = self.selected.filter(|&i| self.frames[i].dup && self.frames[i].info.is_none()) {
+                let _ = i;
+                self.status = dup_note();
+            } else if let Some(i) = self.selected {
                 let f = &mut self.frames[i];
                 f.manual = if f.included() {
                     Manual::Exclude
@@ -4014,6 +4042,7 @@ impl App {
                     self.start_preview(i, &ctx);
                 }
                 1 => self.set_reference(i, &ctx),
+                2 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(),
                 2 => {
                     self.frames[i].manual = Manual::Include;
                     self.frames[i].note = None;
@@ -4023,6 +4052,7 @@ impl App {
                     self.frames[i].manual = Manual::Auto;
                     self.frames[i].note = None;
                 }
+                5 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(),
                 5 => {
                     let f = &mut self.frames[i];
                     f.manual = if f.included() {

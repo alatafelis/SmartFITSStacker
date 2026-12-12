@@ -848,6 +848,16 @@ pub fn evaluate(
             }
             id[ts[k].1] = cur;
         }
+        // frames without a time are a group of their own (not silently part of the first night)
+        let mut timed = vec![false; n];
+        for &(_, i) in &ts {
+            timed[i] = true;
+        }
+        for i in 0..n {
+            if !timed[i] {
+                id[i] = cur + 1;
+            }
+        }
         id
     };
     // ... and per filter: the sky through IRCUT and LP differs in level and structure, so a frame is

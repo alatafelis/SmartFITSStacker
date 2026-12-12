@@ -80,7 +80,9 @@ fn read_header_from<R: Read>(f: &mut R) -> Result<(Header, usize), String> {
         nbytes += 2880;
         let mut end = false;
         for i in 0..36 {
-            let card = String::from_utf8_lossy(&block[i * 80..(i + 1) * 80]).to_string();
+            // a card is ASCII; any other byte (a renamed JPEG, a broken file) becomes '?' so that
+            // the fixed column slicing below always falls on character boundaries
+            let card: String = block[i * 80..(i + 1) * 80].iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '?' }).collect();
             if card.starts_with("END") && card[3..].trim().is_empty() {
                 end = true;
                 break;
@@ -399,6 +401,17 @@ mod tests {
         assert_eq!(get("SITELAT"), Some(("+35 40 00".into(), true)));
         assert_eq!(get("BAYERPAT"), None);
         assert_eq!(get("EXPTIME"), None);
+    }
+
+    #[test]
+    fn non_ascii_header_is_refused_not_a_panic() {
+        let p = std::env::temp_dir().join("sfs_jpeg_test.fits");
+        let mut b = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        b.extend((0..4000).map(|i| (i * 37 % 251) as u8 | 0x80));
+        std::fs::write(&p, &b).unwrap();
+        assert!(read_fits(&p).is_err());
+        assert!(read_header(&p).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

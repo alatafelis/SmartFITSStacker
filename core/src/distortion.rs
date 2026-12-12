@@ -111,7 +111,9 @@ impl Distortion {
         }
         (px, py)
     }
-    fn fit_inverse(&mut self) {
+    /// Fit the inverse polynomial; false if the system is singular (the inverse is then unusable:
+    /// all zero coefficients would send every pixel to (0, 0)).
+    fn fit_inverse(&mut self) -> bool {
         let n = 10;
         let mut ata = vec![0.0; n * n];
         let mut bx = vec![0.0; n];
@@ -135,6 +137,9 @@ impl Distortion {
         if let (Some(cx), Some(cy)) = (solve(ata.clone(), bx, n), solve(ata, by, n)) {
             self.inv_x.copy_from_slice(&cx);
             self.inv_y.copy_from_slice(&cy);
+            true
+        } else {
+            false
         }
     }
     /// (cx, cy, s, inverse x coeffs, inverse y coeffs) for GPU evaluation of `distort`.
@@ -400,7 +405,10 @@ pub fn refine(
         rms_hist.push(rms_now);
         last_pairs = pairs;
     }
-    dist.fit_inverse();
+    if !dist.fit_inverse() {
+        progress(1.0, "歪み補正: 逆変換を求められないため使いません");
+        return None;
+    }
     // final rms (inliers within 2px) with the final model
     let fin: Vec<f64> = last_pairs
         .iter()
@@ -453,6 +461,11 @@ pub fn refine(
         }
     }
     let rms_final = if fin.is_empty() { 0.0 } else { (fin.iter().map(|r| r * r).sum::<f64>() / fin.len() as f64).sqrt() };
+    // use the model only if it measurably helped (same inlier definition as rms_before: < 2 px)
+    if fin.is_empty() || dist.rms_before <= 0.0 || rms_final >= dist.rms_before {
+        progress(1.0, "歪み補正: 改善しないため使いません");
+        return None;
+    }
     // final residuals per frame
     let mut out: Vec<Option<AlignResult>> = aligns.to_vec();
     // re-anchor: express everything relative to the reference frame's refined mapping
@@ -491,8 +504,8 @@ pub fn refine(
             d.a[j] += delta[k].0[j];
             d.b[j] += delta[k].1[j];
         }
-        d.fit_inverse();
-        pf[fi] = Some(std::sync::Arc::new(d));
+        // a frame whose own inverse cannot be fitted gets the shared model
+        pf[fi] = Some(std::sync::Arc::new(if d.fit_inverse() { d } else { dist.clone() }));
     }
     progress(1.0, "歪み補正 完了");
     Some(Refined { shared: dist, per_frame: pf, aligns: out })

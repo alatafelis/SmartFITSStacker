@@ -254,7 +254,7 @@ pub fn shape_stats(stars: &[Star]) -> (f32, f32) {
         return (0.0, 0.0);
     }
     let mut peaks: Vec<f32> = stars.iter().map(|s| s.peak).collect();
-    peaks.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    peaks.sort_by(|a, b| b.total_cmp(a));
     let pmax = peaks[0];
     let sel: Vec<&Star> = stars.iter().filter(|s| s.snr >= 20.0 && s.peak < 0.7 * pmax).take(300).collect();
     let sel: Vec<&Star> = if sel.len() >= 5 { sel } else { stars.iter().take(300).collect() };
