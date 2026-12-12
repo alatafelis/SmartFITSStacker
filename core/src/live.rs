@@ -32,13 +32,16 @@ pub struct LiveCanvas<'a> {
     lw: usize,
     lh: usize,
     st: Mutex<(Option<Instant>, Vec<f32>)>,
+    /// canvas rows the current strip owns: its extra rows (computed only for the drizzle hole
+    /// filling) belong to the neighbouring strips and are not drawn
+    keep: Mutex<(usize, usize)>,
 }
 
 impl<'a> LiveCanvas<'a> {
     pub fn new(live: &'a Live, cw: usize, ch: usize, planes: usize) -> Self {
         let f = cw.max(ch).div_ceil(LIVE_MAX).max(1);
         let (lw, lh) = (cw.div_ceil(f), ch.div_ceil(f));
-        LiveCanvas { live, cw, ch, planes, f, lw, lh, st: Mutex::new((None, vec![0.0; lw * lh * planes])) }
+        LiveCanvas { live, cw, ch, planes, f, lw, lh, st: Mutex::new((None, vec![0.0; lw * lh * planes])), keep: Mutex::new((0, usize::MAX)) }
     }
 
     pub fn frame(&self, p: &Path) {
@@ -64,18 +67,28 @@ impl<'a> LiveCanvas<'a> {
         self.send(done, total, pass, passes);
     }
 
+    /// Rows `y0..y1` of the canvas belong to the strip being stacked (see `keep`).
+    pub fn keep_rows(&self, y0: usize, y1: usize) {
+        *self.keep.lock().unwrap() = (y0, y1);
+    }
+
     /// Update canvas rows `y0..y0+sh` of the preview (see `image`) without sending it.
     pub fn update(&self, y0: usize, sh: usize, val: &(dyn Fn(usize, usize) -> Option<f32> + Sync)) {
         let (cw, f, lw, planes) = (self.cw, self.f, self.lw, self.planes);
-        let ly0 = y0 / f;
-        let ly1 = (y0 + sh).div_ceil(f).min(self.lh);
+        let (k0, k1) = *self.keep.lock().unwrap();
+        let (a, b) = (y0.max(k0), (y0 + sh).min(k1));
+        if a >= b {
+            return;
+        }
+        let ly0 = a / f;
+        let ly1 = b.div_ceil(f).min(self.lh);
         let ln = lw * self.lh;
         // block means over the strip's rows, per reduced row
         let rows: Vec<(usize, Vec<f32>)> = (ly0..ly1)
             .into_par_iter()
             .map(|ly| {
                 let mut row = vec![0f32; lw * planes];
-                let (r0, r1) = ((ly * f).max(y0), ((ly + 1) * f).min(y0 + sh).min(self.ch));
+                let (r0, r1) = ((ly * f).max(a), ((ly + 1) * f).min(b).min(self.ch));
                 for lx in 0..lw {
                     let (c0, c1) = (lx * f, ((lx + 1) * f).min(cw));
                     for c in 0..planes {

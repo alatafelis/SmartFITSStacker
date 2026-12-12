@@ -2186,7 +2186,9 @@ impl App {
             return;
         };
         let Some(r) = self.ref_idx else { return };
-        let rf = self.frames[r].info.clone().unwrap();
+        let Some(rf) = self.frames[r].info.clone() else {
+            return;
+        };
         let ref_path = self.frames[r].path.clone();
         let stack_filters = self.stack_filters.clone();
         // totals of the frames that went into this result (recorded when the stack was started;
@@ -3711,8 +3713,8 @@ impl App {
                             )
                         } else if off {
                             tr(
-                                "☐：この夜は除外（左の四角をクリックで使う）",
-                                "☐: night excluded (click the box to use it)",
+                                "☐：この夜は除外（左の四角をクリックで自動判定に戻す）",
+                                "☐: night excluded (click the box to go back to automatic)",
                             )
                         } else if mixed {
                             tr(

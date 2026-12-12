@@ -416,26 +416,30 @@ pub fn stack_canvas(
             (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max))
         })
         .collect();
-    let clip = o.sigma_clip && frames.len() >= 3;
-    let kappa = if clip { o.kappa } else { 3.0e38 };
-    // without clipping one pass gives the weighted mean directly: the weighted pass (acc2) for the
-    // normal stack, the statistics pass (dacc1, plain weighted mean) for drizzle
-    let pass_list: Vec<usize> = match (clip, drizzle) {
-        (true, _) => vec![0, 1],
-        (false, true) => vec![0],
-        (false, false) => vec![1],
+    // clipping needs >= 3 frames: decided per strip from the frames that reach it, as the CPU path
+    // does (a mosaic edge strip covered by one or two frames gets the plain weighted mean there too)
+    let passes = |n: usize| -> (bool, f32, Vec<usize>, f32) {
+        let clip = o.sigma_clip && n >= 3;
+        let kappa = if clip { o.kappa } else { 3.0e38 };
+        // without clipping one pass gives the weighted mean directly: the weighted pass (acc2) for
+        // the normal stack, the statistics pass (dacc1, plain weighted mean) for drizzle
+        let list = match (clip, drizzle) {
+            (true, _) => vec![0, 1],
+            (false, true) => vec![0],
+            (false, false) => vec![1],
+        };
+        (clip, kappa, list, if clip { 0.0 } else { 1.0 })
     };
-    let one_pass = if clip { 0.0 } else { 1.0 };
-    // decoded frames are kept in RAM only when they will be read again (second pass, more strips)
-    let cache: Option<Cache> = if o.low_memory || (pass_list.len() < 2 && nstrips < 2) { None } else { Some(Mutex::new((HashMap::new(), 0, cache_limit()))) };
-    let npass = pass_list.len();
-    let total_work: usize = (0..nstrips)
+    let strip_frames: Vec<usize> = (0..nstrips)
         .map(|k| {
             let (ya, yb) = span(k);
-            extents.iter().filter(|e| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).count() * npass
+            extents.iter().filter(|e| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).count()
         })
-        .sum::<usize>()
-        .max(1);
+        .collect();
+    let two_pass = strip_frames.iter().any(|&n| passes(n).2.len() > 1);
+    // decoded frames are kept in RAM only when they will be read again (second pass, more strips)
+    let cache: Option<Cache> = if o.low_memory || (!two_pass && nstrips < 2) { None } else { Some(Mutex::new((HashMap::new(), 0, cache_limit()))) };
+    let total_work: usize = strip_frames.iter().map(|&n| n * passes(n).2.len()).sum::<usize>().max(1);
     let mut done = 0usize;
     let (mut t_read, mut t_gpu) = (0f64, 0f64);
     let mut nsubmit = 0usize;
@@ -449,6 +453,11 @@ pub fn stack_canvas(
         if sel.is_empty() {
             continue;
         }
+        if let Some(l) = live {
+            l.keep_rows(y0, y1);
+        }
+        let (clip, kappa, pass_list, one_pass) = passes(sel.len());
+        let npass = pass_list.len();
         let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
         let np = cw * sh * planes;
         let bufs = Bufs {

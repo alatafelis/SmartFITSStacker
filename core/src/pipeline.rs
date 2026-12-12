@@ -1941,6 +1941,9 @@ pub fn stack(
         }
         let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
         let sh = yb - ya;
+        if let Some(l) = live {
+            l.keep_rows(y0, y1);
+        }
         let label = if nstrips > 1 { trf!("帯{}/{} ", "strip {}/{} ", k + 1, nstrips) } else { String::new() };
         let prog = |p: f32, m: &str| progress(p, &format!("{label}{m}"));
         let (d, c) = if o.drizzle {
