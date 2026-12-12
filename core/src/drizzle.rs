@@ -463,11 +463,12 @@ fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize
             break;
         }
     }
-    // pixels outside every frame stay 0 (coverage 0)
+    // what is still empty is NaN: filled later over the whole canvas (`fill_gaps`), or 0 outside the frames
     for (pi, &c) in cnt.iter().enumerate() {
-        if c == 0 {
-            for p in 0..planes {
-                out[pi * planes + p] = 0.0;
+        for p in 0..planes {
+            let k = pi * planes + p;
+            if c == 0 || !have[k] {
+                out[k] = f32::NAN;
             }
         }
     }
@@ -529,5 +530,138 @@ pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) {
         if !any.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+    }
+}
+
+/// Fill the gaps a drizzle stack leaves where only a few frames overlap (NaN: no drop of that channel,
+/// even after `FILL_ROUNDS`), from their surroundings, inside the footprint of the frames (`quads`:
+/// the frame outlines on the canvas, convex). NaN outside every frame becomes 0.
+/// Push-pull: halve the image (mean of the valid pixels of each 2x2 block) until no gap is left, then
+/// back up level by level, filling only the gaps from the coarser level (bilinear). Measured pixels are
+/// never changed; a gap of any size is filled smoothly.
+pub fn fill_gaps(data: &mut [f32], cw: usize, ch: usize, planes: usize, quads: &[[(f64, f64); 4]]) {
+    let npx = cw * ch;
+    if !data.par_iter().any(|v| v.is_nan()) {
+        return;
+    }
+    let mut inside = vec![false; npx];
+    inside.par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
+        let yc = y as f64 + 0.5;
+        for q in quads {
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            for e in 0..4 {
+                let (a, b) = (q[e], q[(e + 1) % 4]);
+                if (a.1 <= yc && b.1 > yc) || (b.1 <= yc && a.1 > yc) {
+                    let x = a.0 + (yc - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            if lo < hi {
+                let x0 = (lo - 0.5).ceil().max(0.0) as usize;
+                let x1 = ((hi - 0.5).floor() + 1.0).clamp(0.0, cw as f64) as usize;
+                for v in row.iter_mut().take(x1).skip(x0) {
+                    *v = true;
+                }
+            }
+        }
+    });
+    for c in 0..planes {
+        let p = &mut data[c * npx..(c + 1) * npx];
+        // empty outside every frame stays empty (0), whatever push-pull put there
+        let outside: Vec<bool> = p.par_iter().zip(inside.par_iter()).map(|(v, &i)| !i && v.is_nan()).collect();
+        if p.par_iter().zip(inside.par_iter()).any(|(v, &i)| i && v.is_nan()) {
+            push_pull(p, cw, ch);
+        }
+        p.par_iter_mut().zip(outside.par_iter()).for_each(|(v, &o)| {
+            if o || !v.is_finite() {
+                *v = 0.0;
+            }
+        });
+    }
+    // coverage stays the number of frames that really dropped there: the automatic crop keeps
+    // avoiding the thin edges
+}
+
+/// Fill the NaN pixels of one plane from coarser versions of itself (see `fill_gaps`).
+fn push_pull(p: &mut [f32], w: usize, h: usize) {
+    fn down(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+        let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+        let mut d = vec![f32::NAN; nw * nh];
+        d.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let (mut s, mut n) = (0f32, 0f32);
+                for yy in 2 * y..(2 * y + 2).min(h) {
+                    for xx in 2 * x..(2 * x + 2).min(w) {
+                        let v = src[yy * w + xx];
+                        if !v.is_nan() {
+                            s += v;
+                            n += 1.0;
+                        }
+                    }
+                }
+                if n > 0.0 {
+                    *o = s / n;
+                }
+            }
+        });
+        (d, nw, nh)
+    }
+    // fill the NaN of `fine` (fw x fh) from `coarse` (cw x ch), bilinear over the valid coarse pixels
+    fn up(fine: &mut [f32], fw: usize, coarse: &[f32], cw: usize, ch: usize) {
+        fine.par_chunks_mut(fw).enumerate().for_each(|(y, row)| {
+            let v = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (ch - 1) as f32);
+            let y0 = v as usize;
+            let y1 = (y0 + 1).min(ch - 1);
+            let ty = v - y0 as f32;
+            for (x, o) in row.iter_mut().enumerate() {
+                if !o.is_nan() {
+                    continue;
+                }
+                let u = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (cw - 1) as f32);
+                let x0 = u as usize;
+                let x1 = (x0 + 1).min(cw - 1);
+                let tx = u - x0 as f32;
+                let (mut s, mut n) = (0f32, 0f32);
+                for (yy, wy) in [(y0, 1.0 - ty), (y1, ty)] {
+                    for (xx, wx) in [(x0, 1.0 - tx), (x1, tx)] {
+                        let c = coarse[yy * cw + xx];
+                        let wgt = wy * wx;
+                        if !c.is_nan() && wgt > 0.0 {
+                            s += c * wgt;
+                            n += wgt;
+                        }
+                    }
+                }
+                if n > 0.0 {
+                    *o = s / n;
+                }
+            }
+        });
+    }
+    let mut lv: Vec<(Vec<f32>, usize, usize)> = Vec::new();
+    loop {
+        let (src, sw, sh) = match lv.last() {
+            Some((d, a, b)) => (d.as_slice(), *a, *b),
+            None => (&*p, w, h),
+        };
+        if sw <= 1 && sh <= 1 {
+            break;
+        }
+        let next = down(src, sw, sh);
+        let done = !next.0.par_iter().any(|v| v.is_nan());
+        lv.push(next);
+        if done {
+            break;
+        }
+    }
+    for k in (1..lv.len()).rev() {
+        let (a, b) = lv.split_at_mut(k);
+        let (fine, fw, _) = &mut a[k - 1];
+        let (coarse, cw, ch) = &b[0];
+        up(fine, *fw, coarse, *cw, *ch);
+    }
+    if let Some((coarse, cw, ch)) = lv.first() {
+        up(p, w, coarse, *cw, *ch);
     }
 }

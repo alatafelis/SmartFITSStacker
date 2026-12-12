@@ -1873,7 +1873,8 @@ pub fn stack(
     #[cfg(feature = "gpu")]
     if o.gpu && crate::gpu::get().is_some() {
         match crate::gpu::stack_canvas(frames, o, planes, cw, ch, c2r, progress, cancel, live) {
-            Ok((data, cov)) => {
+            Ok((mut data, cov)) => {
+                drizzle_gaps(frames, o, c2r, cw, ch, planes, &mut data);
                 progress(1.0, tr("完了", "Done"));
                 return Ok(StackResult { w: cw, h: ch, planes, data, coverage: cov, n_frames: frames.len(), canvas_to_ref: c2r });
             }
@@ -1947,8 +1948,32 @@ pub fn stack(
     #[cfg(feature = "gpu")]
     crate::gpu::log(&format!("CPU stack done in {:.2}s (canvas {cw}x{ch}, {} frames, drizzle {})", t_cpu.elapsed().as_secs_f64(), frames.len(), o.drizzle));
     let _ = t_cpu;
+    drizzle_gaps(frames, o, c2r, cw, ch, planes, &mut data);
     progress(1.0, tr("完了", "Done"));
     Ok(StackResult { w: cw, h: ch, planes, data, coverage: cov, n_frames: frames.len(), canvas_to_ref: c2r })
+}
+
+/// Drizzle: fill the gaps left where few frames overlap, inside the outlines of the frames.
+#[allow(clippy::too_many_arguments)]
+fn drizzle_gaps(frames: &[StackFrame], o: &StackOpts, c2r: Affine, cw: usize, ch: usize, planes: usize, data: &mut [f32]) {
+    if !o.drizzle {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let r2c = c2r.inverse();
+    let quads: Vec<[(f64, f64); 4]> = frames
+        .iter()
+        .map(|f| {
+            let m = r2c.compose(&f.t);
+            let [x0, y0, x1, y1] = f.valid.map(|v| v.map(|a| a as f64)).unwrap_or([0.0, 0.0, f.w as f64, f.h as f64]);
+            [m.apply(x0, y0), m.apply(x1, y0), m.apply(x1, y1), m.apply(x0, y1)]
+        })
+        .collect();
+    let holes = data.iter().filter(|v| v.is_nan()).count();
+    crate::drizzle::fill_gaps(data, cw, ch, planes, &quads);
+    #[cfg(feature = "gpu")]
+    crate::gpu::log(&format!("drizzle gaps: {holes} empty samples, filled inside the frames in {:.2}s", t.elapsed().as_secs_f64()));
+    let _ = (t, holes);
 }
 
 /// Input for the global background-level solve.

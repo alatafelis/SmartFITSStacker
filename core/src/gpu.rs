@@ -626,6 +626,8 @@ pub fn stack_canvas(
         // drizzle fills holes over the whole strip, so it collects the strip first
         let mut inter = if drizzle { crate::sysmem::try_vec(np, 0f32)? } else { Vec::new() };
         let mut cnts_all = if drizzle { crate::sysmem::try_vec(cw * sh, 0u32)? } else { Vec::new() };
+        // drizzle: empty is NaN, filled over the whole canvas afterwards (`drizzle::fill_gaps`)
+        let hole = if drizzle { f32::NAN } else { 0.0 };
         let put = |data: &mut [f32], cov: &mut [u16], r0: usize, vals: &[f32], cnts: &[u32]| {
             for (k, &c) in cnts.iter().enumerate() {
                 let pi = r0 * cw + k;
@@ -637,7 +639,7 @@ pub fn stack_canvas(
                 cov[ya * cw + pi] = c.min(65535) as u16;
                 for pl in 0..planes {
                     let v = vals[k * planes + pl];
-                    data[pl * npx + ya * cw + pi] = if c == 0 || !v.is_finite() || v < -1.0e29 { 0.0 } else { v };
+                    data[pl * npx + ya * cw + pi] = if c == 0 || !v.is_finite() || v < -1.0e29 { hole } else { v };
                 }
             }
         };
