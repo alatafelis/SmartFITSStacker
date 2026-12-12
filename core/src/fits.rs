@@ -227,6 +227,48 @@ fn card_str(key: &str, value: &str, comment: &str) -> String {
 }
 
 /// Write float32 FITS (planar data, values in [0,1]).
+/// Header cards of the reference frame that still describe a stacked result, to copy into it:
+/// target, optics, camera, filter, site. `pixel_scale` = output pixels per reference pixel side
+/// (0.5 for drizzle x2, 2 for super-pixel): the pixel size cards are multiplied by it, so that
+/// focal length and pixel size still give the right image scale (plate solving, colour calibration).
+/// Not copied: BAYERPAT and the like (the result is already RGB), per-exposure values handled by the
+/// caller (EXPTIME, DATE-OBS, ...), and data layout.
+pub fn carry_cards(h: &Header, pixel_scale: f64) -> Vec<(String, String, bool)> {
+    const TEXT: &[&str] = &["OBJECT", "TELESCOP", "OBSERVER", "FILTER", "IMAGETYP", "OBJCTRA", "OBJCTDEC", "SITENAME"];
+    const NUM: &[&str] = &[
+        "FOCALLEN", "FOCRATIO", "APTDIA", "APTAREA", "GAIN", "OFFSET", "EGAIN", "ISOSPEED", "CCD-TEMP", "SET-TEMP",
+        "XBINNING", "YBINNING", "SITELAT", "SITELONG", "SITEELEV", "EQUINOX", "APERTURE", "FOCUSPOS", "EXPOSURE",
+    ];
+    const PIX: &[&str] = &["XPIXSZ", "YPIXSZ", "PIXSIZE1", "PIXSIZE2", "PIXSIZE"];
+    let mut out = Vec::new();
+    for (k, v) in &h.cards {
+        let k = k.to_ascii_uppercase();
+        if out.iter().any(|(o, _, _): &(String, String, bool)| *o == k) {
+            continue;
+        }
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let num = v.replace('D', "E").parse::<f64>().ok();
+        if TEXT.contains(&k.as_str()) {
+            out.push((k, v.to_string(), true));
+        } else if PIX.contains(&k.as_str()) {
+            if let Some(x) = num {
+                let y = x * pixel_scale;
+                out.push((k, format!("{}", (y * 1e6).round() / 1e6), false));
+            }
+        } else if NUM.contains(&k.as_str()) {
+            // a number stays a number; some programs write e.g. SITELAT as text
+            match num {
+                Some(_) => out.push((k, v.to_string(), false)),
+                None => out.push((k, v.to_string(), true)),
+            }
+        }
+    }
+    out
+}
+
 pub fn write_fits_f32(
     path: &Path,
     w: usize,
@@ -321,6 +363,25 @@ mod tests {
         // a string card keeps its closing quote
         let c = card_str("PATH", &"x".repeat(200), "");
         assert_eq!(c.trim_end().chars().last(), Some('\''));
+    }
+
+    #[test]
+    fn carry_cards_scales_pixel_size() {
+        let mut h = Header::default();
+        for (k, v) in [("OBJECT", "NGC 2244"), ("FOCALLEN", "160"), ("XPIXSZ", "2.9"), ("YPIXSZ", "2.9"), ("FILTER", "LP"), ("GAIN", "80"), ("BAYERPAT", "GRBG"), ("SITELAT", "+35 40 00"), ("EXPTIME", "60")] {
+            h.cards.push((k.to_string(), v.to_string()));
+        }
+        let c = carry_cards(&h, 0.5);
+        let get = |k: &str| c.iter().find(|x| x.0 == k).map(|x| (x.1.clone(), x.2));
+        assert_eq!(get("OBJECT"), Some(("NGC 2244".into(), true)));
+        assert_eq!(get("FOCALLEN"), Some(("160".into(), false)));
+        assert_eq!(get("XPIXSZ"), Some(("1.45".into(), false)));
+        assert_eq!(get("YPIXSZ"), Some(("1.45".into(), false)));
+        assert_eq!(get("FILTER"), Some(("LP".into(), true)));
+        assert_eq!(get("GAIN"), Some(("80".into(), false)));
+        assert_eq!(get("SITELAT"), Some(("+35 40 00".into(), true)));
+        assert_eq!(get("BAYERPAT"), None);
+        assert_eq!(get("EXPTIME"), None);
     }
 
     #[test]

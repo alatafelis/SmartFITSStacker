@@ -2153,6 +2153,7 @@ impl App {
         };
         let Some(r) = self.ref_idx else { return };
         let rf = self.frames[r].info.clone().unwrap();
+        let ref_path = self.frames[r].path.clone();
         // totals of the frames that went into this result (recorded when the stack was started;
         // the selection may have changed since)
         let total_exp = self.stack_exp;
@@ -2223,6 +2224,16 @@ impl App {
                     }
                     if let Some(ins) = &rf.instrument {
                         extra.push(("INSTRUME".into(), ins.clone(), true));
+                    }
+                    // target, optics, camera, filter, site from the reference frame (pixel size
+                    // scaled to the output pixels: drizzle x2 halves it)
+                    if let Ok((hdr, _)) = fits::read_header(&ref_path) {
+                        let scale = res.canvas_to_ref.m[0].hypot(res.canvas_to_ref.m[3]);
+                        for c in fits::carry_cards(&hdr, scale) {
+                            if !extra.iter().any(|e| e.0 == c.0) {
+                                extra.push(c);
+                            }
+                        }
                     }
                     fits::write_fits_f32(&tmp, w, h, res.planes, &data, &extra)
                 };
