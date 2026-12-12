@@ -12,7 +12,7 @@
 
 **ドリズルの隙間埋め（0.7.5）**：重なりが1〜2枚の所（モザイクの端）では、粒（PIXFRAC 0.7、R/B は 4画素に1つ）の間の隙間が `FILL_ROUNDS` の近傍埋めで届かず、回転したフレームでは水玉・花びら状の黒い模様になっていた（V398 モザイク 18枚、0.7.3・0.7.4・CPU すべて同じ、まとめ送りとは無関係）。対策：ドリズルでは空き（NaN）のまま返し、`stack()` の最後で `drizzle::fill_gaps` が全キャンバスを push-pull（2×2 平均で縮小を穴がなくなるまで→戻りながら穴にだけ粗い段の双線形値）で埋める。埋めるのはフレームの輪郭（`valid` 矩形をキャンバスへ写した四角形）の内側だけ、外は 0。被覆数（coverage）は実際の粒の数のまま（自動クロップは変わらない）。確認：V398 CPU で測った値の画素は 2.26 億中 0 個変化、新たに埋まった 3600 万サンプル、NaN 0、所要 1.9 秒（2コア）。ログ「drizzle gaps: N empty samples …」。
 
-**保存 FITS のヘッダー（0.7.5 の後）**：利用者報告「OBJECT・FOCALLEN・XPIXSZ・YPIXSZ・FILTER・GAIN 等が引き継がれず、AstroWizard の色合わせがうまくいかない」。保存時は NCOMBINE/EXPTIME/TOTALEXP/LIVETIME/CREATOR/STACKMTH/DATE-OBS/RA/DEC/INSTRUME しか書いていなかった。対策：`fits::carry_cards` がリファレンスフレームのヘッダーから対象・光学系・カメラ・フィルター・観測地のカードを写す（OBJECT TELESCOP OBSERVER FILTER IMAGETYP OBJCTRA OBJCTDEC SITENAME / FOCALLEN FOCRATIO APTDIA APTAREA APERTURE GAIN OFFSET EGAIN ISOSPEED CCD-TEMP SET-TEMP XBINNING YBINNING SITELAT SITELONG SITEELEV EQUINOX FOCUSPOS EXPOSURE）。XPIXSZ/YPIXSZ/PIXSIZE* は出力画素に合わせて `canvas_to_ref` の倍率を掛ける（ドリズル2倍で 1/2、スーパーピクセルで 2倍）ので、焦点距離と画素サイズから出る画角が正しい。BAYERPAT・BIAS など RGB 化・処理で意味を失うものは写さない。Seestar S30 Pro のサブで確認（ドリズル時 XPIXSZ 2.9→1.45）。
+**保存 FITS のヘッダー（0.7.6）**：利用者報告「OBJECT・FOCALLEN・XPIXSZ・YPIXSZ・FILTER・GAIN 等が引き継がれず、AstroWizard の色合わせがうまくいかない」。保存時は NCOMBINE/EXPTIME/TOTALEXP/LIVETIME/CREATOR/STACKMTH/DATE-OBS/RA/DEC/INSTRUME しか書いていなかった。対策：`fits::carry_cards` がリファレンスフレームのヘッダーから対象・光学系・カメラ・フィルター・観測地のカードを写す（OBJECT TELESCOP OBSERVER FILTER IMAGETYP OBJCTRA OBJCTDEC SITENAME / FOCALLEN FOCRATIO APTDIA APTAREA APERTURE GAIN OFFSET EGAIN ISOSPEED CCD-TEMP SET-TEMP XBINNING YBINNING SITELAT SITELONG SITEELEV EQUINOX FOCUSPOS EXPOSURE）。XPIXSZ/YPIXSZ/PIXSIZE* は出力画素に合わせて `canvas_to_ref` の倍率を掛ける（ドリズル2倍で 1/2、スーパーピクセルで 2倍）ので、焦点距離と画素サイズから出る画角が正しい。BAYERPAT・BIAS など RGB 化・処理で意味を失うものは写さない。Seestar S30 Pro のサブで確認（ドリズル時 XPIXSZ 2.9→1.45）。
 
 **判定の厳しさプリセット（0.7.2）**：`Thresholds::preset(0..4)`（Low / Mid=既定 / High / Very high）と `which_preset()`。UI は「判定しきい値」の上に常時表示のボタン列、どれとも一致しなければ「カスタム」（状態は保存せず、しきい値の値から判定）。採用数：NGC 2238 25/15/12/8 (55)、Meissa 122/111/94/66 (221)、V398 18/18/15/11 (31)、IC 1805 部分 25/21/17/12 (28)。モザイクのパネル背景基準の候補は、ユーザーの雲しきい値ではなく min(雲しきい値, 標準 0.5) で選ぶ（ゆるくすると曇ったフレームが基準になり、晴れたフレームが逆に落ちたため）。`examples/run` は env `PRESET=0..3`。
 
@@ -274,6 +274,7 @@ GPU 経路の検証：Linux でも `apt-get install mesa-vulkan-drivers` で lav
 | 0.7.3 | VRAM が埋まっていても GPU が遅くならないよう作業メモリを 1 GB に。モザイクの背景レベル解法とモザイク補正を間引いて、多数フレーム時の CPU 待ちを短縮 |
 | 0.7.4 | GPU へフレームを最大16枚まとめて送る（VRAM が埋まっているときの遅さ対策）。0.7.3 の帯分け（途中経過が帯ごとにしか出ず遅い）を元に戻す。ドリズルを帯に分けたときの境目をなくす |
 | 0.7.5 | 重なりの少ない端（モザイク）でドリズルの隙間が網目・黒い模様になるのを、フレームの内側だけ周りから埋めて解消 |
+| 0.7.6 | 保存 FITS にリファレンスの OBJECT・FOCALLEN・XPIXSZ/YPIXSZ（出力画素に換算）・FILTER・GAIN・観測地などを書く（色合わせ・プレートソルブ用） |
 | 0.7.1 | モザイクの雲判定をパネル間でも行う（雲の中だけで撮れたパネルの素通り・晴れたフレームの誤除外を修正）。並べて表示でスタック結果が全体表示に戻るとき選択フレームも追従。保存の既定名 SFStacker_…。README に略称 |
 | 0.7.0 | 名称を FitStack から Smart FITS Stacker に変更（exe 名・設定フォルダ・CREATOR。旧設定は自動で引き継ぎ） |
 | 0.6.26 | 偶然レベルの一致しかない位置合わせを不合格に（Meissa モザイクの −38° 誤配置） |
