@@ -1860,6 +1860,10 @@ pub fn stack(
             rows = fit.min(ch);
         }
     }
+    // test: env STRIPROWS forces the strip height
+    if let Some(r) = std::env::var("STRIPROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        rows = r.clamp(1, ch);
+    }
     let nstrips = ch.div_ceil(rows);
     let out_gb = (npx * planes * 4 + npx * 2) as f64 / 1e9;
     progress(0.0, &trf!("キャンバス {cw}×{ch}（{nstrips}分割、出力 {out_gb:.1} GB）", "Canvas {cw}×{ch} ({nstrips} strips, output {out_gb:.1} GB)"));
@@ -1896,10 +1900,14 @@ pub fn stack(
             (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max))
         })
         .collect();
+    // drizzle: each strip is computed with a few extra rows above and below (hole filling sees across
+    // the edge), only its own rows are kept
+    let margin = if o.drizzle && nstrips > 1 { crate::drizzle::STRIP_MARGIN } else { 0 };
+    let span = |k: usize| ((k * rows).saturating_sub(margin), (((k + 1) * rows).min(ch) + margin).min(ch));
     let work: Vec<usize> = (0..nstrips)
         .map(|k| {
-            let (y0, y1) = ((k * rows) as f64, ((k + 1) * rows).min(ch) as f64);
-            extents.iter().filter(|e| e.1 >= y0 - 2.0 && e.0 <= y1 + 2.0).count()
+            let (ya, yb) = span(k);
+            extents.iter().filter(|e| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).count()
         })
         .collect();
     let total: f32 = work.iter().sum::<usize>().max(1) as f32;
@@ -1907,10 +1915,11 @@ pub fn stack(
     for k in 0..nstrips {
         let y0 = k * rows;
         let y1 = ((k + 1) * rows).min(ch);
+        let (ya, yb) = span(k);
         let sel: Vec<&StackFrame> = frames
             .iter()
             .zip(&extents)
-            .filter(|(_, e)| e.1 >= y0 as f64 - 2.0 && e.0 <= y1 as f64 + 2.0)
+            .filter(|(_, e)| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0)
             .map(|(f, _)| f)
             .collect();
         let p0 = done as f32 / total;
@@ -1919,20 +1928,21 @@ pub fn stack(
         if sel.is_empty() {
             continue;
         }
-        let sub = c2r.compose(&Affine::translate(0.0, y0 as f64));
-        let sh = y1 - y0;
+        let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
+        let sh = yb - ya;
         let label = if nstrips > 1 { trf!("帯{}/{} ", "strip {}/{} ", k + 1, nstrips) } else { String::new() };
         let prog = |p: f32, m: &str| progress(p, &format!("{label}{m}"));
         let (d, c) = if o.drizzle {
-            crate::drizzle::drizzle_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, y0)))?
+            crate::drizzle::drizzle_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, ya)))?
         } else {
-            stack_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, y0)))?
+            stack_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, ya)))?
         };
         let sn = cw * sh;
+        let (i0, i1) = ((y0 - ya) * cw, (y1 - ya) * cw);
         for pl in 0..planes {
-            data[pl * npx + y0 * cw..pl * npx + y1 * cw].copy_from_slice(&d[pl * sn..(pl + 1) * sn]);
+            data[pl * npx + y0 * cw..pl * npx + y1 * cw].copy_from_slice(&d[pl * sn + i0..pl * sn + i1]);
         }
-        cov[y0 * cw..y1 * cw].copy_from_slice(&c);
+        cov[y0 * cw..y1 * cw].copy_from_slice(&c[i0..i1]);
     }
     #[cfg(feature = "gpu")]
     crate::gpu::log(&format!("CPU stack done in {:.2}s (canvas {cw}x{ch}, {} frames, drizzle {})", t_cpu.elapsed().as_secs_f64(), frames.len(), o.drizzle));

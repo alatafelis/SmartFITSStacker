@@ -387,8 +387,17 @@ pub fn stack_canvas(
     // strip height from the per-buffer limit
     let per_row = (cw * planes * 4) as u64;
     let cap = g.max_binding.min(if o.low_memory { 512 << 20 } else { 2u64 << 30 });
-    let rows = ((cap / per_row.max(1)) as usize).clamp(16, ch.max(16)).min(ch);
+    let mut rows = ((cap / per_row.max(1)) as usize).clamp(16, ch.max(16)).min(ch);
+    // test: env STRIPROWS forces the strip height
+    if let Some(r) = std::env::var("STRIPROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        rows = (r + 2 * crate::drizzle::STRIP_MARGIN).min(ch);
+    }
+    // drizzle: each strip is computed with a few extra rows above and below so that the hole filling
+    // near its edges sees the same neighbours as in one piece (no seam); only its own rows are kept
+    let margin = if drizzle && rows < ch { crate::drizzle::STRIP_MARGIN } else { 0 };
+    rows = rows.saturating_sub(2 * margin).max(16);
     let nstrips = ch.div_ceil(rows);
+    let span = |k: usize| ((k * rows).saturating_sub(margin), (((k + 1) * rows).min(ch) + margin).min(ch));
     log(&format!(
         "GPU stack: canvas {cw}x{ch} planes {planes} drizzle {drizzle} frames {} strips {nstrips} (rows {rows}) buffers {}x{} MB",
         frames.len(),
@@ -422,8 +431,8 @@ pub fn stack_canvas(
     let npass = pass_list.len();
     let total_work: usize = (0..nstrips)
         .map(|k| {
-            let (y0, y1) = ((k * rows) as f64, ((k + 1) * rows).min(ch) as f64);
-            extents.iter().filter(|e| e.1 >= y0 - 2.0 && e.0 <= y1 + 2.0).count() * npass
+            let (ya, yb) = span(k);
+            extents.iter().filter(|e| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).count() * npass
         })
         .sum::<usize>()
         .max(1);
@@ -433,13 +442,14 @@ pub fn stack_canvas(
     for k in 0..nstrips {
         let y0 = k * rows;
         let y1 = ((k + 1) * rows).min(ch);
-        let sh = y1 - y0;
+        let (ya, yb) = span(k);
+        let sh = yb - ya;
         let sel: Vec<&StackFrame> =
-            frames.iter().zip(&extents).filter(|(_, e)| e.1 >= y0 as f64 - 2.0 && e.0 <= y1 as f64 + 2.0).map(|(f, _)| f).collect();
+            frames.iter().zip(&extents).filter(|(_, e)| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).map(|(f, _)| f).collect();
         if sel.is_empty() {
             continue;
         }
-        let sub = c2r.compose(&Affine::translate(0.0, y0 as f64));
+        let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
         let np = cw * sh * planes;
         let bufs = Bufs {
             acc: (0..7).map(|i| storage(&g.device, "acc", if i < nbuf { (np * 4) as u64 } else { 16 })).collect(),
@@ -571,7 +581,7 @@ pub fn stack_canvas(
                     nsubmit += 1;
                     if let Some(l) = live {
                         if l.due() {
-                            live_image(g, l, &bufs, (drizzle, pass, clip), o, (cw, sh, y0, planes), (nrecv, sel.len()), pass_list.iter().position(|&q| q == pass).unwrap_or(0), npass)?;
+                            live_image(g, l, &bufs, (drizzle, pass, clip), o, (cw, sh, ya, planes), (nrecv, sel.len()), pass_list.iter().position(|&q| q == pass).unwrap_or(0), npass)?;
                         }
                     }
                     progress(
@@ -619,10 +629,15 @@ pub fn stack_canvas(
         let put = |data: &mut [f32], cov: &mut [u16], r0: usize, vals: &[f32], cnts: &[u32]| {
             for (k, &c) in cnts.iter().enumerate() {
                 let pi = r0 * cw + k;
-                cov[y0 * cw + pi] = c.min(65535) as u16;
+                // the margin rows belong to the neighbouring strips
+                let y = ya + pi / cw;
+                if y < y0 || y >= y1 {
+                    continue;
+                }
+                cov[ya * cw + pi] = c.min(65535) as u16;
                 for pl in 0..planes {
                     let v = vals[k * planes + pl];
-                    data[pl * npx + y0 * cw + pi] = if c == 0 || !v.is_finite() || v < -1.0e29 { 0.0 } else { v };
+                    data[pl * npx + ya * cw + pi] = if c == 0 || !v.is_finite() || v < -1.0e29 { 0.0 } else { v };
                 }
             }
         };

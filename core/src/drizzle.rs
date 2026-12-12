@@ -422,7 +422,7 @@ fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize
     let row_len = cw * planes;
     // fill holes (channels that received no drop, e.g. sparse R/B with few frames) from neighbours
     let mut have = had;
-    for _ in 0..4 {
+    for _ in 0..FILL_ROUNDS {
         let prev = out.clone();
         let prev_have = have.clone();
         let any = std::sync::atomic::AtomicBool::new(false);
@@ -481,10 +481,17 @@ fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize
 }
 
 /// Fill holes (values < -1e29 or non-finite) from valid neighbours, a few iterations.
+/// Rounds of hole filling (3x3 neighbours each): a hole is filled from at most this many rows away.
+pub const FILL_ROUNDS: usize = 4;
+
+/// Extra rows computed above and below each strip of a drizzle stack, so that the hole filling near a
+/// strip edge sees the same neighbours as in one piece (no seam); only the inner rows are kept.
+pub const STRIP_MARGIN: usize = FILL_ROUNDS;
+
 pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) {
     let row_len = cw * planes;
     let bad = |v: f32| !v.is_finite() || v < -1.0e29;
-    for _ in 0..4 {
+    for _ in 0..FILL_ROUNDS {
         let prev = out.to_vec();
         let any = std::sync::atomic::AtomicBool::new(false);
         out.par_chunks_mut(row_len).enumerate().for_each(|(j, orow)| {
