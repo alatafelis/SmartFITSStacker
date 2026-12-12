@@ -143,6 +143,10 @@ fn fit_affine(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<Affine> {
 }
 
 /// Adjust all mosaic affines together (reference fixed). Frames are logged when they move.
+/// Overlap partners kept per frame (0: all pairs). Meissa (216 frames, 42 partners each): rms over
+/// all 9061 pairs 0.782 px with all, 0.784 with 32, 0.789 with 16 partners.
+pub const PARTNERS: usize = 24;
+
 pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<AlignResult>]) {
     let t0 = std::time::Instant::now();
     let idx: Vec<usize> = (0..frames.len()).filter(|&i| res[i].is_some() && frames[i].as_ref().is_some_and(|f| f.stars.len() >= 20)).collect();
@@ -172,10 +176,39 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
             let oh = (p.3.min(q.3) - p.1.max(q.1)).max(0.0);
             let area = ((p.2 - p.0) * (p.3 - p.1)).min((q.2 - q.0) * (q.3 - q.1));
             if ow * oh > 0.03 * area {
-                cand.push((a, b));
+                cand.push((a, b, ow * oh / area));
             }
         }
     }
+    // With many frames of one field nearly every frame overlaps every other (879 frames: 386k
+    // pairs). Each frame keeps a sample of its partners spread over the whole range of overlap,
+    // so the links between panels (small overlaps) stay; a frame's affine is then still fixed by
+    // hundreds of stars.
+    let all_cand: Vec<(usize, usize)> = if std::env::var("MOSAICEVAL").is_ok() { cand.iter().map(|&(a, b, _)| (a, b)).collect() } else { Vec::new() };
+    let t_init = t.clone();
+    let cap: usize = std::env::var("MOSAICCAP").ok().and_then(|v| v.parse().ok()).unwrap_or(PARTNERS);
+    let cand: Vec<(usize, usize)> = if cap == 0 {
+        cand.into_iter().map(|(a, b, _)| (a, b)).collect()
+    } else {
+        let mut per: Vec<Vec<(f64, usize)>> = vec![Vec::new(); idx.len()];
+        for &(a, b, f) in &cand {
+            per[a].push((f, b));
+            per[b].push((f, a));
+        }
+        let mut keep = std::collections::BTreeSet::new();
+        for (a, p) in per.iter_mut().enumerate() {
+            if p.len() <= cap {
+                keep.extend(p.iter().map(|&(_, b)| (a.min(b), a.max(b))));
+                continue;
+            }
+            p.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+            for k in 0..cap {
+                let b = p[k * (p.len() - 1) / (cap - 1)].1;
+                keep.insert((a.min(b), a.max(b)));
+            }
+        }
+        keep.into_iter().collect()
+    };
     let pairs: Vec<Pair> = cand
         .par_iter()
         .filter_map(|&(a, b)| {
@@ -216,6 +249,25 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
         }
     }
     let after = pair_rms(&pairs, &t);
+    if !all_cand.is_empty() {
+        // evaluation: rms over every overlapping pair (matched with the starting transforms)
+        let all: Vec<Pair> = all_cand
+            .par_iter()
+            .filter_map(|&(a, b)| {
+                let pts = match_pair(&stars[a], &t_init[a], &stars[b], &t_init[b]);
+                (!pts.is_empty()).then_some(Pair { i: a, j: b, pts })
+            })
+            .collect();
+        let mut per: Vec<f64> = all.iter().map(|p| pair_rms(std::slice::from_ref(p), &t)).collect();
+        per.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        crate::gpu::log(&format!(
+            "mosaic eval: all {} pairs rms {:.3} px, worst pair {:.3}, p99 {:.3}",
+            all.len(),
+            pair_rms(&all, &t),
+            per.last().copied().unwrap_or(0.0),
+            per[(per.len() * 99 / 100).min(per.len().saturating_sub(1))]
+        ));
+    }
     crate::gpu::log(&format!("mosaic adjust: {} frames, {} pairs, star rms {:.2} -> {:.2} px, {:.2}s", idx.len(), pairs.len(), before, after, t0.elapsed().as_secs_f64()));
     // keep the result only if it is better
     if after < before {
