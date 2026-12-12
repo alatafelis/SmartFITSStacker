@@ -194,11 +194,12 @@ fn cache_limit() -> usize {
     (free / 3).clamp(2 << 30, 16 << 30)
 }
 
-/// GPU memory for the accumulators of one strip (all buffers together). Kept small: when the
-/// video memory is full (an LLM running beside, say) Windows moves the buffers bound to every
-/// dispatch in and out of system RAM, and the cost grows with their size. Several strips cost
-/// little extra: the frames come from the RAM cache and the work per canvas pixel is the same.
-const GPU_WORK_BUDGET: u64 = 1 << 30;
+/// Frames sent to the GPU together in one submit: at most this many, and up to about this many
+/// bytes of raw data. Every submit has a fixed cost when the video memory is full (an LLM loaded
+/// beside, say): Windows makes all the buffers resident again, about 0.3-0.6 s on an RTX 5090
+/// with 32 GB taken, against 0.04 s of work per frame. Batching spreads that cost.
+const BATCH_FRAMES: usize = 16;
+const BATCH_BYTES: u64 = 512 << 20;
 
 fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw>, String> {
     if let Some(c) = cache {
@@ -383,10 +384,9 @@ pub fn stack_canvas(
     let t_all = Instant::now();
     let drizzle = o.drizzle;
     let nbuf = if drizzle { 7 } else { 4 };
-    // strip height from the per-buffer limit (and a soft total budget)
+    // strip height from the per-buffer limit
     let per_row = (cw * planes * 4) as u64;
-    let total = if o.low_memory { GPU_WORK_BUDGET / 4 } else { GPU_WORK_BUDGET };
-    let cap = g.max_binding.min(total / nbuf as u64);
+    let cap = g.max_binding.min(if o.low_memory { 512 << 20 } else { 2u64 << 30 });
     let rows = ((cap / per_row.max(1)) as usize).clamp(16, ch.max(16)).min(ch);
     let nstrips = ch.div_ceil(rows);
     log(&format!(
@@ -429,6 +429,7 @@ pub fn stack_canvas(
         .max(1);
     let mut done = 0usize;
     let (mut t_read, mut t_gpu) = (0f64, 0f64);
+    let mut nsubmit = 0usize;
     for k in 0..nstrips {
         let y0 = k * rows;
         let y1 = ((k + 1) * rows).min(ch);
@@ -446,6 +447,9 @@ pub fn stack_canvas(
         };
         let pmax = NP + sel.iter().map(|f| f.bgcorr.as_ref().map(|g| 3 * g.gw * g.gh).unwrap_or(0)).max().unwrap_or(0);
         let pbuf = storage(&g.device, "params", (pmax * 4) as u64);
+        let batch_bytes = if o.low_memory { BATCH_BYTES / 4 } else { BATCH_BYTES };
+        // per batch slot: parameters and raw frame (one buffer each, so no offset alignment)
+        let slot_p: Vec<wgpu::Buffer> = (0..BATCH_FRAMES).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
         // clear
         {
             let p0 = vec![0f32; NP];
@@ -492,59 +496,79 @@ pub fn stack_canvas(
                 }
                 drop(tx);
                 let mut nrecv = 0usize;
-                let mut raw_buf: Option<(wgpu::Buffer, u64)> = None;
+                let mut raw_bufs: Vec<Option<(wgpu::Buffer, u64)>> = (0..BATCH_FRAMES).map(|_| None).collect();
                 let mut deb_buf: Option<(wgpu::Buffer, u64)> = None;
-                for (i, r, tr) in rx {
+                loop {
+                    // collect a batch: wait for the next frame, then take more up to the limits
+                    let mut batch = Vec::new();
+                    let mut bytes = 0u64;
+                    while batch.len() < BATCH_FRAMES && bytes < batch_bytes {
+                        match rx.recv() {
+                            Ok((i, r, tr)) => {
+                                t_read += tr;
+                                let raw = r?;
+                                bytes += (raw.data.len() * 4) as u64;
+                                batch.push((i, raw));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if batch.is_empty() {
+                        break;
+                    }
                     if cancel.load(Ordering::Relaxed) {
                         return Err(crate::i18n::cancelled());
                     }
-                    t_read += tr;
-                    nrecv += 1;
-                    let raw = r?;
-                    let fr = sel[i];
-                    if let Some(l) = live {
-                        l.frame(&fr.path);
-                    }
                     let tg = Instant::now();
-                    let (p, iw, ih) = params(fr, o, &raw, cw, sh, planes, &sub, kappa, drizzle);
-                    let p = {
-                        let mut p = p;
-                        if !drizzle && pass == 0 {
-                            p[8] = 1.0;
-                        }
-                        p[9] = one_pass;
-                        p
-                    };
-                    let raw_bytes = (raw.data.len() * 4) as u64;
-                    if raw_bytes > g.max_binding {
-                        return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", raw_bytes >> 20));
-                    }
-                    if raw_buf.as_ref().map(|b| b.1 < raw_bytes).unwrap_or(true) {
-                        raw_buf = Some((storage(&g.device, "raw", raw_bytes), raw_bytes));
-                    }
-                    let deb_bytes = if drizzle { 16 } else { (iw * ih * 3 * 4) as u64 };
-                    if deb_bytes > g.max_binding {
-                        return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", deb_bytes >> 20));
-                    }
-                    if deb_buf.as_ref().map(|b| b.1 < deb_bytes).unwrap_or(true) {
-                        deb_buf = Some((storage(&g.device, "deb", deb_bytes), deb_bytes));
-                    }
-                    let (rb, _) = raw_buf.as_ref().unwrap();
-                    let (db, _) = deb_buf.as_ref().unwrap();
-                    g.queue.write_buffer(&pbuf, 0, bytemuck::cast_slice(&p));
-                    g.queue.write_buffer(rb, 0, bytemuck::cast_slice(&raw.data));
-                    let bg = bind(g, &pbuf, rb, db, &bufs);
                     let mut enc = g.device.create_command_encoder(&Default::default());
-                    if !drizzle {
-                        dispatch(g, &mut enc, "prepare", &bg, ((iw as u32).div_ceil(16), (ih as u32).div_ceil(16)));
+                    for (slot, (i, raw)) in batch.iter().enumerate() {
+                        nrecv += 1;
+                        let fr = sel[*i];
+                        if let Some(l) = live {
+                            l.frame(&fr.path);
+                        }
+                        let (p, iw, ih) = params(fr, o, raw, cw, sh, planes, &sub, kappa, drizzle);
+                        let p = {
+                            let mut p = p;
+                            if !drizzle && pass == 0 {
+                                p[8] = 1.0;
+                            }
+                            p[9] = one_pass;
+                            p
+                        };
+                        let raw_bytes = (raw.data.len() * 4) as u64;
+                        if raw_bytes > g.max_binding {
+                            return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", raw_bytes >> 20));
+                        }
+                        if raw_bufs[slot].as_ref().map(|b| b.1 < raw_bytes).unwrap_or(true) {
+                            raw_bufs[slot] = Some((storage(&g.device, "raw", raw_bytes), raw_bytes));
+                        }
+                        let deb_bytes = if drizzle { 16 } else { (iw * ih * 3 * 4) as u64 };
+                        if deb_bytes > g.max_binding {
+                            return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", deb_bytes >> 20));
+                        }
+                        if deb_buf.as_ref().map(|b| b.1 < deb_bytes).unwrap_or(true) {
+                            deb_buf = Some((storage(&g.device, "deb", deb_bytes), deb_bytes));
+                        }
+                        let (rb, _) = raw_bufs[slot].as_ref().unwrap();
+                        let (db, _) = deb_buf.as_ref().unwrap();
+                        g.queue.write_buffer(&slot_p[slot], 0, bytemuck::cast_slice(&p));
+                        g.queue.write_buffer(rb, 0, bytemuck::cast_slice(&raw.data));
+                        let bg = bind(g, &slot_p[slot], rb, db, &bufs);
+                        // the frames of a batch are accumulated one after another in this order
+                        // (wgpu puts barriers between the passes), as when sent one by one
+                        if !drizzle {
+                            dispatch(g, &mut enc, "prepare", &bg, ((iw as u32).div_ceil(16), (ih as u32).div_ceil(16)));
+                        }
+                        dispatch(g, &mut enc, acc, &bg, ((cw as u32).div_ceil(16), (sh as u32).div_ceil(16)));
                     }
-                    dispatch(g, &mut enc, acc, &bg, ((cw as u32).div_ceil(16), (sh as u32).div_ceil(16)));
                     g.queue.submit([enc.finish()]);
-                    // wait so that the uploads of the next frame do not overwrite in-flight data
+                    // wait so that the uploads of the next batch do not overwrite in-flight data
                     g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
                     take_err()?;
                     t_gpu += tg.elapsed().as_secs_f64();
-                    done += 1;
+                    done += batch.len();
+                    nsubmit += 1;
                     if let Some(l) = live {
                         if l.due() {
                             live_image(g, l, &bufs, (drizzle, pass, clip), o, (cw, sh, y0, planes), (nrecv, sel.len()), pass_list.iter().position(|&q| q == pass).unwrap_or(0), npass)?;
@@ -622,10 +646,11 @@ pub fn stack_canvas(
         }
     }
     log(&format!(
-        "GPU stack done in {:.2}s (file read/decode {:.2}s [sum over loader threads, overlapped], GPU upload+compute+wait {:.2}s)",
+        "GPU stack done in {:.2}s (file read/decode {:.2}s [sum over loader threads, overlapped], GPU upload+compute+wait {:.2}s in {} submits)",
         t_all.elapsed().as_secs_f64(),
         t_read,
-        t_gpu
+        t_gpu,
+        nsubmit
     ));
     Ok((data, cov))
 }
