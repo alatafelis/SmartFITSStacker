@@ -574,6 +574,8 @@ struct App {
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
+    /// add "<subs>_<total exposure>" to the default file name (e.g. SFStacker_M 101_20261213_60_1h00min)
+    name_counts: bool,
     /// shift R/B so the sky is neutral grey in the result (offsets only)
     neutral_bg: bool,
     thumb_cols: usize,
@@ -628,6 +630,7 @@ struct Settings {
     thumb_size: Option<f32>,
     snr_weight: Option<bool>,
     accept_all: Option<bool>,
+    name_counts: Option<bool>,
     neutral_bg: Option<bool>,
     drizzle: Option<bool>,
     last_folder: Option<String>,
@@ -997,6 +1000,7 @@ impl App {
             stack_filters: Vec::new(),
             individual_stretch: false,
             accept_all: false,
+            name_counts: false,
             neutral_bg: true,
             thumb_cols: 1,
             snr_weight: true,
@@ -1082,6 +1086,7 @@ impl App {
             thumb_size: Some(self.thumb_size),
             snr_weight: Some(self.snr_weight),
             accept_all: Some(self.accept_all),
+            name_counts: Some(self.name_counts),
             neutral_bg: Some(self.neutral_bg),
             drizzle: Some(self.drizzle),
             last_folder: (!self.folder_text.is_empty()).then(|| self.folder_text.clone()),
@@ -1204,6 +1209,9 @@ impl App {
         }
         if let Some(v) = st.accept_all {
             self.accept_all = v;
+        }
+        if let Some(v) = st.name_counts {
+            self.name_counts = v;
         }
         if let Some(v) = st.neutral_bg {
             self.neutral_bg = v;
@@ -2939,7 +2947,13 @@ impl App {
             .chars()
             .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
             .collect();
-        format!("SFStacker_{clean}_{date}.fits")
+        // optionally the stack's sub count and total exposure, as "680_11h20min"
+        let counts = if self.name_counts && self.stack.is_some() && self.stack_subs > 0 {
+            format!("_{}_{}", self.stack_subs, exposure_tag(self.stack_exp))
+        } else {
+            String::new()
+        };
+        format!("SFStacker_{clean}_{date}{counts}.fits")
     }
 
     /// (number of subs, total exposure seconds) of the included files
@@ -3373,6 +3387,10 @@ impl App {
                         self.start_save(p, &ctx);
                     }
                 }
+                ui.checkbox(&mut self.name_counts, tr("枚数・露出", "Subs & exposure")).on_hover_text(tr(
+                    "保存するファイル名の末尾に「スタック枚数_総露出時間」を付ける（例：SFStacker_IC 1805_20261213_680_11h20min.fits）",
+                    "Add \"<subs>_<total exposure>\" to the file name (e.g. SFStacker_IC 1805_20261213_680_11h20min.fits)",
+                ));
             });
             if self.busy() && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
                 self.cancel.store(true, Ordering::Relaxed);
@@ -4331,6 +4349,16 @@ struct Night {
     inc: usize,
 }
 
+/// Total exposure for a file name: "11h20min", "45min" (rounded to the minute).
+fn exposure_tag(secs: f64) -> String {
+    let m = (secs / 60.0).round().max(0.0) as u64;
+    if m >= 60 {
+        format!("{}h{:02}min", m / 60, m % 60)
+    } else {
+        format!("{m}min")
+    }
+}
+
 fn ymd_from_days(z: i64) -> String {
     let z = z + 719468;
     let era = z.div_euclid(146097);
@@ -4719,4 +4747,16 @@ fn th_slider(
         changed |= r.changed() || d.changed();
     });
     changed
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn exposure_tag_matches_the_users_names() {
+        assert_eq!(super::exposure_tag(680.0 * 60.0), "11h20min");
+        assert_eq!(super::exposure_tag(228.0 * 60.0), "3h48min");
+        assert_eq!(super::exposure_tag(797.0 * 60.0), "13h17min");
+        assert_eq!(super::exposure_tag(60.0 * 60.0), "1h00min");
+        assert_eq!(super::exposure_tag(45.0 * 60.0 + 20.0), "45min");
+    }
 }
