@@ -1142,7 +1142,8 @@ impl App {
             max_haze: st.max_haze.unwrap_or(d.max_haze),
             max_noise: st.max_noise.unwrap_or(d.max_noise),
             min_local_tr: st.min_local_tr.unwrap_or(d.min_local_tr),
-        };
+        }
+        .migrate_haze();
         if let Some(v) = st.superpixel {
             self.debayer = if v {
                 DebayerMode::SuperPixel

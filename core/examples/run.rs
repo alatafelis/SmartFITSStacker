@@ -149,8 +149,14 @@ fn main() {
     eprintln!("hot pixels: {}", hot.len());
     let rf = frames[r].as_ref().unwrap();
     let _ = REF_EXP.set(rf.exptime);
+    // PICK=1,5,9: stack exactly these frames (indices as in the log); FORCEALL: every aligned frame
+    let picked: Option<Vec<usize>> = std::env::var("PICK").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let pick = |i: usize| match &picked {
+        Some(p) => p.contains(&i) && al[i].is_some(),
+        None => v[i].ok || (std::env::var("FORCEALL").is_ok() && al[i].is_some()),
+    };
     let mut sf: Vec<StackFrame> = (0..frames.len())
-        .filter(|&i| v[i].ok || (std::env::var("FORCEALL").is_ok() && al[i].is_some()))
+        .filter(|&i| pick(i))
         .map(|i| {
             let f = frames[i].as_ref().unwrap();
             StackFrame {
@@ -172,7 +178,7 @@ fn main() {
         })
         .collect();
     {
-        let idx: Vec<usize> = (0..frames.len()).filter(|&i| v[i].ok || (std::env::var("FORCEALL").is_ok() && al[i].is_some())).collect();
+        let idx: Vec<usize> = (0..frames.len()).filter(|&i| pick(i)).collect();
         let items: Vec<LevelInput> = idx
             .iter()
             .map(|&i| LevelInput { info: frames[i].as_ref().unwrap(), t: al[i].unwrap().t, gain: gain_of(frames[i].as_ref().unwrap(), &v[i]) })

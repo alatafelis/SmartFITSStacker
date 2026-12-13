@@ -89,8 +89,9 @@ fn load(sf: &StackFrame, o: &StackOpts, c2r: &Affine) -> Result<Loaded, String> 
 
 const BAND: usize = 32;
 
-/// Visit every drop of frame `l` that lands in output rows [r0, r1): f(row, col, channel, value, area).
-fn for_drops<F: FnMut(usize, usize, usize, f32, f32)>(l: &Loaded, cw: usize, r0: usize, r1: usize, out_planes: usize, mut f: F) {
+/// Visit every drop of frame `l` that lands in output rows [r0, r1): f(row, col, channel, value,
+/// area, feather). The weight is area x feather; coverage counts on the area alone (as the GPU).
+fn for_drops<F: FnMut(usize, usize, usize, f32, f32, f32)>(l: &Loaded, cw: usize, r0: usize, r1: usize, out_planes: usize, mut f: F) {
     // raw-pixel bounding box of this band
     let mut bx0 = f64::MAX;
     let mut by0 = f64::MAX;
@@ -170,7 +171,7 @@ fn for_drops<F: FnMut(usize, usize, usize, f32, f32)>(l: &Loaded, cw: usize, r0:
                     for i in i0..=i1 {
                         let ox = ((i as f64 + 0.5).min(uhi) - (i as f64 - 0.5).max(ulo)).max(0.0);
                         if ox > 0.0 {
-                            f(j as usize, i as usize, ochan, val, (ox * oy) as f32 * fe);
+                            f(j as usize, i as usize, ochan, val, (ox * oy) as f32, fe);
                         }
                     }
                 }
@@ -264,8 +265,8 @@ pub fn drizzle_region(
                 .for_each(|(b, ((a_sw, a_swv), a_cnt))| {
                     let r0 = b * BAND;
                     let r1 = (r0 + BAND).min(ch);
-                    for_drops(l, cw, r0, r1, planes, |j, i, c, v, area| {
-                        let w = area * wt;
+                    for_drops(l, cw, r0, r1, planes, |j, i, c, v, area, fe| {
+                        let w = area * fe * wt;
                         let k = (j - r0) * row_len + i * planes + c;
                         a_sw[k] += w;
                         a_swv[k] += w * (v - sh[c]);
@@ -308,9 +309,9 @@ pub fn drizzle_region(
             .for_each(|(b, (((((((a_sw, a_swv), a_swv2), a_vmin), a_wmin), a_vmax), a_wmax), a_cnt))| {
                 let r0 = b * BAND;
                 let r1 = (r0 + BAND).min(ch);
-                for_drops(l, cw, r0, r1, planes, |j, i, c, v, area| {
+                for_drops(l, cw, r0, r1, planes, |j, i, c, v, area, fe| {
                     let v = v - sh[c];
-                    let w = area * wt;
+                    let w = area * fe * wt;
                     let k = (j - r0) * row_len + i * planes + c;
                     a_sw[k] += w;
                     a_swv[k] += w * v;
@@ -378,13 +379,13 @@ pub fn drizzle_region(
             sw.par_chunks_mut(row_len * BAND).zip(swv.par_chunks_mut(row_len * BAND)).enumerate().for_each(|(b, (a_sw, a_swv))| {
                 let r0 = b * BAND;
                 let r1 = (r0 + BAND).min(ch);
-                for_drops(l, cw, r0, r1, planes, |j, i, c, v, area| {
+                for_drops(l, cw, r0, r1, planes, |j, i, c, v, area, fe| {
                     let v = v - sh[c];
                     let gk = j * row_len + i * planes + c;
                     if (v - mean_r[gk]).abs() <= kap * sig_r[gk].max(1e-6) {
                         let lk = (j - r0) * row_len + i * planes + c;
-                        a_sw[lk] += area * wt;
-                        a_swv[lk] += area * wt * v;
+                        a_sw[lk] += area * fe * wt;
+                        a_swv[lk] += area * fe * wt * v;
                     }
                 });
             });

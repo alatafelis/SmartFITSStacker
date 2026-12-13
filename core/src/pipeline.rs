@@ -688,10 +688,15 @@ impl Thresholds {
     pub fn preset(level: usize) -> Thresholds {
         let v: [[f32; 9]; PRESET_COUNT] = [
             // stars, fwhm, transp, bg rise, ell, cloud, local tr, haze, noise
-            [0.35, 1.8, 0.60, 45.0, 1.8, 0.8, 0.55, 1.2, 1.8],
-            [0.50, 1.5, 0.75, 30.0, 1.6, 0.5, 0.70, 0.8, 1.5],
-            [0.60, 1.35, 0.82, 20.0, 1.45, 0.4, 0.78, 0.6, 1.35],
-            [0.70, 1.2, 0.88, 12.0, 1.3, 0.3, 0.85, 0.45, 1.2],
+            // haze (0.7.8): frames rejected for haze alone, added back to the stack, lowered the noise as
+            // much as clear frames and did not make the background less even (NGC 2238 +13 frames:
+            // noise -21 %, unevenness -18 %; M 101 +9: -19 %, -13 %; M 42 +3: -5 %, 0 %; IC 1805 mosaic
+            // +3: -5 %, +6 %); their haze values were 0.8-1.9. The local background matching removes
+            // what the haze metric sees. Before: 1.2 / 0.8 / 0.6 / 0.45 (see OLD_HAZE).
+            [0.35, 1.8, 0.60, 45.0, 1.8, 0.8, 0.55, 3.0, 1.8],
+            [0.50, 1.5, 0.75, 30.0, 1.6, 0.5, 0.70, 2.0, 1.5],
+            [0.60, 1.35, 0.82, 20.0, 1.45, 0.4, 0.78, 1.2, 1.35],
+            [0.70, 1.2, 0.88, 12.0, 1.3, 0.3, 0.85, 0.8, 1.2],
         ];
         let v = v[level.min(PRESET_COUNT - 1)];
         Thresholds {
@@ -705,6 +710,19 @@ impl Thresholds {
             max_haze: v[7],
             max_noise: v[8],
         }
+    }
+
+    /// Settings saved before 0.7.8 that equal a preset with its old haze limit: that preset as it is
+    /// now (the user picked a strictness, not a haze value). Anything else is kept as it is.
+    pub fn migrate_haze(self) -> Thresholds {
+        const OLD_HAZE: [f32; PRESET_COUNT] = [1.2, 0.8, 0.6, 0.45];
+        for (l, &h) in OLD_HAZE.iter().enumerate() {
+            let p = Thresholds::preset(l);
+            if (self.max_haze - h).abs() < 1e-3 && (Thresholds { max_haze: p.max_haze, ..self.clone() }).which_preset() == Some(l) {
+                return p;
+            }
+        }
+        self
     }
 
     /// The preset these thresholds equal, if any (None: edited by hand).
@@ -3515,6 +3533,19 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_presets_follow_the_new_haze_limit() {
+        for (l, h) in [(0, 1.2f32), (1, 0.8), (2, 0.6), (3, 0.45)] {
+            let old = Thresholds { max_haze: h, ..Thresholds::preset(l) };
+            assert_eq!(old.migrate_haze().which_preset(), Some(l));
+        }
+        // a hand-set haze limit, or any other edited value, is kept
+        let own = Thresholds { max_haze: 1.0, ..Thresholds::preset(1) };
+        assert!((own.migrate_haze().max_haze - 1.0).abs() < 1e-6);
+        let edited = Thresholds { max_haze: 0.8, max_cloud: 0.7, ..Thresholds::preset(1) };
+        assert!((edited.migrate_haze().max_haze - 0.8).abs() < 1e-6);
+    }
+
     use super::*;
 
     #[test]
