@@ -231,6 +231,24 @@ fn card_line(key: &str, value: &str, comment: &str) -> String {
     s
 }
 
+/// HISTORY / COMMENT text: free text from column 9, split over as many cards as needed (72
+/// characters each, at spaces where possible).
+fn text_cards(key: &str, text: &str) -> Vec<String> {
+    let t = fits_ascii(text);
+    let mut out = Vec::new();
+    let mut rest = t.trim();
+    while !rest.is_empty() {
+        let cut = if rest.len() <= 72 { rest.len() } else { rest[..72].rfind(' ').filter(|&i| i > 30).unwrap_or(72) };
+        let mut s = format!("{:<8}{}", key, rest[..cut].trim_end());
+        while s.len() < 80 {
+            s.push(' ');
+        }
+        out.push(s);
+        rest = rest[cut..].trim_start();
+    }
+    out
+}
+
 /// String-valued card; the value is shortened so that the closing quote stays inside the card.
 fn card_str(key: &str, value: &str, comment: &str) -> String {
     let mut v = fits_ascii(value).replace('\'', "''");
@@ -311,7 +329,11 @@ pub fn write_fits_f32(
     cards.push(card_line("BZERO", "0.0", ""));
     cards.push(card_line("BSCALE", "1.0", ""));
     for (k, v, is_str) in extra {
-        cards.push(if *is_str { card_str(k, v, "") } else { card_line(k, v, "") });
+        if k == "HISTORY" || k == "COMMENT" {
+            cards.extend(text_cards(k, v));
+        } else {
+            cards.push(if *is_str { card_str(k, v, "") } else { card_line(k, v, "") });
+        }
     }
     if !extra.iter().any(|(k, _, _)| k.eq_ignore_ascii_case("CREATOR")) {
         cards.push(card_str("CREATOR", "Smart FITS Stacker", ""));
@@ -401,6 +423,24 @@ mod tests {
         assert_eq!(get("SITELAT"), Some(("+35 40 00".into(), true)));
         assert_eq!(get("BAYERPAT"), None);
         assert_eq!(get("EXPTIME"), None);
+    }
+
+    #[test]
+    fn history_text_is_written_and_read_back() {
+        let p = std::env::temp_dir().join("sfs_history_test.fits");
+        let long = "Smart FITS Stacker 0.7.8: strictness standard, 680 of 812 files used, DRIZZLE KAPPA-SIGMA 2.5, a long note to wrap";
+        let extra = vec![("SFSSTRCT".to_string(), "STANDARD".to_string(), true), ("HISTORY".to_string(), long.to_string(), true)];
+        write_fits_f32(&p, 4, 4, 1, &vec![0.1f32; 16], &extra).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        let hdr = String::from_utf8_lossy(&b[..2880]).to_string();
+        let cards: Vec<&str> = (0..36).map(|i| &hdr[i * 80..(i + 1) * 80]).collect();
+        let hist: Vec<&&str> = cards.iter().filter(|c| c.starts_with("HISTORY ")).collect();
+        assert_eq!(hist.len(), 2);
+        let joined: String = hist.iter().map(|c| c[8..].trim_end()).collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, long);
+        let (h, _) = read_header(&p).unwrap();
+        assert_eq!(h.get("SFSSTRCT").as_deref(), Some("STANDARD"));
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

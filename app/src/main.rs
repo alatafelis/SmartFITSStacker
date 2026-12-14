@@ -573,6 +573,9 @@ struct App {
     stack_filters: Vec<String>,
     /// the stack was a drizzle (recorded at its start: the checkbox may change afterwards)
     stack_drizzle: bool,
+    /// strictness of the stack (FITS SFSSTRCT) and a one-line note of how it was made (HISTORY)
+    stack_strict: &'static str,
+    stack_note: String,
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
@@ -1001,6 +1004,8 @@ impl App {
             stack_method: String::new(),
             stack_filters: Vec::new(),
             stack_drizzle: false,
+            stack_strict: "",
+            stack_note: String::new(),
             individual_stretch: false,
             accept_all: false,
             name_counts: false,
@@ -1930,6 +1935,33 @@ impl App {
         } else {
             mth
         };
+        // how the frames were chosen, for the header: the strictness preset (or custom / no rejection)
+        self.stack_strict = if self.accept_all {
+            "ALL"
+        } else {
+            match self.th.which_preset() {
+                Some(0) => "LOW",
+                Some(1) => "STANDARD",
+                Some(2) => "STRICT",
+                Some(3) => "VSTRICT",
+                _ => "CUSTOM",
+            }
+        };
+        let used = self.frames.iter().filter(|f| f.included()).count();
+        let files = self.frames.iter().filter(|f| f.info.is_some()).count();
+        let strict_text = match self.stack_strict {
+            "ALL" => "no automatic rejection",
+            "LOW" => "strictness low",
+            "STANDARD" => "strictness standard",
+            "STRICT" => "strictness strict",
+            "VSTRICT" => "strictness very strict",
+            _ => "custom thresholds",
+        };
+        self.stack_note = format!(
+            "{APP_NAME} {}: {strict_text}, {used} of {files} files used, {}",
+            env!("CARGO_PKG_VERSION"),
+            self.stack_method
+        );
         self.stack_geo = frames
             .iter()
             .map(|f| fitstack_core::pipeline::GeoFrame {
@@ -2204,6 +2236,7 @@ impl App {
         };
         let ref_path = self.frames[r].path.clone();
         let stack_filters = self.stack_filters.clone();
+        let (stack_strict, stack_note) = (self.stack_strict, self.stack_note.clone());
         // totals of the frames that went into this result (recorded when the stack was started;
         // the selection may have changed since)
         let total_exp = self.stack_exp;
@@ -2265,6 +2298,10 @@ impl App {
                         ),
                         ("STACKMTH".into(), stack_method, true),
                     ];
+                    if !stack_strict.is_empty() {
+                        extra.push(("SFSSTRCT".into(), stack_strict.into(), true));
+                        extra.push(("HISTORY".into(), stack_note, true));
+                    }
                     if let Some(d) = &rf.date_obs {
                         extra.push(("DATE-OBS".into(), d.clone(), true));
                     }
