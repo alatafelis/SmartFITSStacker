@@ -571,6 +571,8 @@ struct App {
     stack_method: String,
     /// filters of the frames that went into the stack (reference filter first), recorded at its start
     stack_filters: Vec<String>,
+    /// the stack was a drizzle (recorded at its start: the checkbox may change afterwards)
+    stack_drizzle: bool,
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
@@ -998,6 +1000,7 @@ impl App {
             stack_subs: 0,
             stack_method: String::new(),
             stack_filters: Vec::new(),
+            stack_drizzle: false,
             individual_stretch: false,
             accept_all: false,
             name_counts: false,
@@ -1915,6 +1918,7 @@ impl App {
         self.stack_exp = exp;
         self.stack_subs = subs;
         self.stack_filters = filters.iter().flatten().cloned().collect();
+        self.stack_drizzle = self.drizzle;
         // what the core actually does: kappa-sigma needs sigma clipping on and >= 3 frames
         let mth = if self.sigma_clip && frames.len() >= 3 {
             format!("KAPPA-SIGMA {:.1}", self.kappa)
@@ -2953,7 +2957,9 @@ impl App {
         } else {
             String::new()
         };
-        format!("SFStacker_{clean}_{date}{counts}.fits")
+        // a drizzle result says so (its pixels are half the size)
+        let dz = if self.stack.is_some() && self.stack_drizzle { "_drizzle" } else { "" };
+        format!("SFStacker_{clean}_{date}{dz}{counts}.fits")
     }
 
     /// (number of subs, total exposure seconds) of the included files
@@ -3388,8 +3394,8 @@ impl App {
                     }
                 }
                 ui.checkbox(&mut self.name_counts, tr("枚数・露出", "Subs & exposure")).on_hover_text(tr(
-                    "保存するファイル名の末尾に「スタック枚数_総露出時間」を付ける（例：SFStacker_IC 1805_20261213_680_11h20min.fits）",
-                    "Add \"<subs>_<total exposure>\" to the file name (e.g. SFStacker_IC 1805_20261213_680_11h20min.fits)",
+                    "保存するファイル名の末尾に「スタック枚数_総露出時間」を付ける（例：SFStacker_IC 1805_20261213_680_11h20min.fits）。ドリズルの結果には、このチェックに関係なく _drizzle が付く",
+                    "Add \"<subs>_<total exposure>\" to the file name (e.g. SFStacker_IC 1805_20261213_680_11h20min.fits). A drizzle result always gets _drizzle",
                 ));
             });
             if self.busy() && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
