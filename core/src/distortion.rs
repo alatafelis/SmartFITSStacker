@@ -510,6 +510,8 @@ pub fn refine(
         } else {
             #[cfg(feature = "gpu")]
             crate::gpu::log(&format!("distortion: frame {fi} own inverse not solvable, shared model used"));
+            #[cfg(not(feature = "gpu"))]
+            eprintln!("distortion: frame {fi} own inverse not solvable, shared model used");
             dist.clone()
         }));
     }

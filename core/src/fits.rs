@@ -76,7 +76,7 @@ fn read_header_from<R: Read>(f: &mut R) -> Result<(Header, usize), String> {
     let mut block = [0u8; 2880];
     let mut nbytes = 0usize;
     loop {
-        f.read_exact(&mut block).map_err(|e| format!("FITSヘッダー読込失敗: {e}"))?;
+        f.read_exact(&mut block).map_err(|e| crate::trf!("FITSヘッダー読込失敗: {}", "Could not read the FITS header: {}", e))?;
         nbytes += 2880;
         let mut end = false;
         for i in 0..36 {
@@ -95,11 +95,11 @@ fn read_header_from<R: Read>(f: &mut R) -> Result<(Header, usize), String> {
             break;
         }
         if nbytes > 2880 * 1000 {
-            return Err("FITSヘッダーが不正です".into());
+            return Err(crate::i18n::tr("FITSヘッダーが不正です", "Invalid FITS header").into());
         }
     }
     if header.get("SIMPLE").map(|s| s.trim()) != Some("T") {
-        return Err("FITSファイルではありません (SIMPLE != T)".into());
+        return Err(crate::i18n::tr("FITSファイルではありません (SIMPLE != T)", "Not a FITS file (SIMPLE != T)").into());
     }
     Ok((header, nbytes))
 }
@@ -120,10 +120,10 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
         File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
     );
     let (header, _) = read_header_from(&mut f)?;
-    let bitpix = header.get_i64("BITPIX").ok_or("BITPIXがありません")?;
+    let bitpix = header.get_i64("BITPIX").ok_or(crate::i18n::tr("BITPIXがありません", "BITPIX is missing"))?;
     let naxis = header.get_i64("NAXIS").unwrap_or(0);
     if naxis < 2 {
-        return Err("2次元画像ではありません".into());
+        return Err(crate::i18n::tr("2次元画像ではありません", "Not a 2-D image").into());
     }
     if naxis > 3 && (4..=naxis).any(|k| header.get_i64(&format!("NAXIS{k}")).unwrap_or(1) > 1) {
         return Err(crate::trf!("未対応の次元数です (NAXIS={})", "Unsupported number of axes (NAXIS={})", naxis));
@@ -153,7 +153,7 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
     let mut raw = vec![0u8; bytes];
-    f.read_exact(&mut raw).map_err(|e| format!("画像データ読込失敗: {e}"))?;
+    f.read_exact(&mut raw).map_err(|e| crate::trf!("画像データ読込失敗: {}", "Could not read the image data: {}", e))?;
 
     // Normalization to ~[0,1]
     let data: Vec<f32> = match bitpix {

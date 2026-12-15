@@ -47,12 +47,12 @@ for p in pkgs:
         sd=os.path.join(dirp,sub)
         if os.path.isdir(sd): files += [os.path.join(sub,f) for f in sorted(os.listdir(sd))]
     tag=f"{p['name']} {p['version']} ({p.get('license') or p.get('license_file')})"
-    if not files: missing.append(p); 
     # a licence choice ("Apache-2.0 OR GPL-2.0-only"): the app is GPL-3.0-or-later, so take the
     # permissive option and leave the GPL-2.0 text out
     spdx0=p.get('license') or ''
     if ' OR ' in spdx0 and ('MIT' in spdx0 or 'Apache-2.0' in spdx0):
         files=[f for f in files if 'GPL' not in f.upper()]
+    if not files: missing.append(p)
     for f in dict.fromkeys(files):
         t=open(os.path.join(dirp,f),encoding='utf-8',errors='replace').read().strip()
         texts.setdefault(t,[]).append(tag)
