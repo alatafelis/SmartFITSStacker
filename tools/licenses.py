@@ -48,6 +48,11 @@ for p in pkgs:
         if os.path.isdir(sd): files += [os.path.join(sub,f) for f in sorted(os.listdir(sd))]
     tag=f"{p['name']} {p['version']} ({p.get('license') or p.get('license_file')})"
     if not files: missing.append(p); 
+    # a licence choice ("Apache-2.0 OR GPL-2.0-only"): the app is GPL-3.0-or-later, so take the
+    # permissive option and leave the GPL-2.0 text out
+    spdx0=p.get('license') or ''
+    if ' OR ' in spdx0 and ('MIT' in spdx0 or 'Apache-2.0' in spdx0):
+        files=[f for f in files if 'GPL' not in f.upper()]
     for f in dict.fromkeys(files):
         t=open(os.path.join(dirp,f),encoding='utf-8',errors='replace').read().strip()
         texts.setdefault(t,[]).append(tag)
@@ -59,7 +64,8 @@ for p in pkgs:
         if 'Apache-2.0' in spdx:
             texts.setdefault(APACHE,[]).append(tag)
         if 'MIT' not in spdx and 'Apache-2.0' not in spdx:
-            print("WARNING: no licence text for",p['name'],spdx,file=sys.stderr)
+            # stop: a release must not ship without this crate's licence text
+            sys.exit(f"no licence text for {p['name']} ({spdx}): add it to tools/licenses.py")
 print(len(pkgs),"crates;",len(texts),"unique texts; missing:",[(p['name'],p['license']) for p in missing], file=sys.stderr)
 out=[]
 out.append("Smart FITS Stacker — Third-party software licenses\n"+"="*60+"\n")

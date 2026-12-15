@@ -1155,8 +1155,15 @@ impl App {
             max_haze: st.max_haze.unwrap_or(d.max_haze),
             max_noise: st.max_noise.unwrap_or(d.max_noise),
             min_local_tr: st.min_local_tr.unwrap_or(d.min_local_tr),
+        };
+        let migrated = self.th.clone().migrate_haze();
+        if (migrated.max_haze - self.th.max_haze).abs() > 1e-6 {
+            fitstack_core::gpu::log(&format!(
+                "settings: strictness preset saved with the old haze limit {:.2}, now {:.2} (0.7.8)",
+                self.th.max_haze, migrated.max_haze
+            ));
         }
-        .migrate_haze();
+        self.th = migrated;
         if let Some(v) = st.superpixel {
             self.debayer = if v {
                 DebayerMode::SuperPixel

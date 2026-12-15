@@ -126,29 +126,29 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
         return Err("2次元画像ではありません".into());
     }
     if naxis > 3 && (4..=naxis).any(|k| header.get_i64(&format!("NAXIS{k}")).unwrap_or(1) > 1) {
-        return Err(format!("未対応の次元数です (NAXIS={naxis})"));
+        return Err(crate::trf!("未対応の次元数です (NAXIS={})", "Unsupported number of axes (NAXIS={})", naxis));
     }
     let axis = |k: &str| header.get_i64(k).unwrap_or(0);
     let (w, h) = (axis("NAXIS1"), axis("NAXIS2"));
     let planes = if naxis >= 3 { header.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
     if w <= 0 || h <= 0 || planes <= 0 {
-        return Err("画像サイズが0です".into());
+        return Err(crate::i18n::tr("画像サイズが0です", "Image size is 0").into());
     }
     // a broken header must not ask for an absurd amount of memory: the data has to be in the file
     const MAX_SIDE: i64 = 100_000;
     if w > MAX_SIDE || h > MAX_SIDE || planes > 4 {
-        return Err(format!("画像サイズが大きすぎます ({w}×{h}×{planes})"));
+        return Err(crate::trf!("画像サイズが大きすぎます ({}×{}×{})", "Image too large ({}x{}x{})", w, h, planes));
     }
     let (w, h, planes) = (w as usize, h as usize, planes as usize);
     let bpp = match bitpix {
         8 | 16 | 32 | -32 | -64 => (bitpix.unsigned_abs() / 8) as usize,
-        _ => return Err(format!("未対応のBITPIX: {bitpix}")),
+        _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
     };
     let n = w * h * planes;
-    let bytes = n.checked_mul(bpp).ok_or("画像サイズが大きすぎます")?;
+    let bytes = n.checked_mul(bpp).ok_or(crate::i18n::tr("画像サイズが大きすぎます", "Image too large"))?;
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
     if (bytes as u64) > file_len {
-        return Err(format!("ファイルが短すぎます（画像データ {} MB、ファイル {} MB）", bytes >> 20, file_len >> 20));
+        return Err(crate::trf!("ファイルが短すぎます（画像データ {} MB、ファイル {} MB）", "File too short (image data {} MB, file {} MB)", bytes >> 20, file_len >> 20));
     }
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
@@ -184,7 +184,7 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
                 (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32
             })
             .collect(),
-        _ => return Err(format!("未対応のBITPIX: {bitpix}")),
+        _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
     };
     let mut data = data;
     if bitpix < 0 {

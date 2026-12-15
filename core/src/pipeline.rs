@@ -857,7 +857,7 @@ pub fn evaluate(
     // so each night is judged against its own most typical frame
     let night: Vec<usize> = {
         let mut ts: Vec<(f64, usize)> = (0..n).filter_map(|i| frames[i].as_ref().and_then(frame_time).map(|t| (t, i))).collect();
-        ts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        ts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut id = vec![0usize; n];
         let mut cur = 0usize;
         for k in 0..ts.len() {
@@ -1159,14 +1159,17 @@ trait PipeCross {
 impl PipeCross for Vec<Verdict> {
     /// Between nights the background pattern always differs (light pollution, airglow: typically
     /// ~3 per-mille), so a stack compared across nights is cloudy only when it stands out from the
-    /// other nights: above 1.5x their median, and never below 4x the in-night haze limit.
+    /// other nights: above 1.5x their median, and never below 1.6x the in-night haze limit. (Until 0.7.8
+    /// the floor was 4x a limit 2.5x lower: Standard 3.2, Low 4.8 per-mille. The in-night limits were
+    /// raised because the local background matching removes in-night haze; that says nothing about a
+    /// whole night under cloud, so this floor keeps its old level.)
     fn pipe_cross(mut self, th: &Thresholds) -> Vec<Verdict> {
         let mut xs: Vec<f32> = self.iter().filter(|v| v.haze_cross).map(|v| v.haze).collect();
         if xs.is_empty() {
             return self;
         }
         let med = if xs.len() >= 3 { cfa::median_of(&mut xs) } else { 0.0 };
-        let limit = (1.5 * med).max(4.0 * th.max_haze);
+        let limit = (1.5 * med).max(1.6 * th.max_haze);
         for v in self.iter_mut().filter(|v| v.haze_cross) {
             if v.haze > limit && !v.reasons.contains(&Reason::Cloud) && !v.reasons.contains(&Reason::Haze) {
                 v.reasons.push(Reason::Haze);
@@ -3146,8 +3149,15 @@ pub fn parse_time_s(s: &str) -> Option<f64> {
         return None;
     }
     let (y, m, d) = (dp[0], dp[1], dp[2]);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
     let tp: Vec<f64> = time.trim_end_matches('Z').split(':').filter_map(|x| x.parse().ok()).collect();
     let secs = tp.first().unwrap_or(&0.0) * 3600.0 + tp.get(1).unwrap_or(&0.0) * 60.0 + tp.get(2).unwrap_or(&0.0);
+    // "NaN" and "inf" parse as numbers: such a time is no time
+    if !secs.is_finite() {
+        return None;
+    }
     // days from civil (Howard Hinnant)
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -3533,6 +3543,14 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broken_times_are_no_times() {
+        assert!(parse_time_s("2026-12-13T05:51:42").is_some());
+        assert!(parse_time_s("2026-01-01TNaN").is_none());
+        assert!(parse_time_s("2026-01-01Tinf:00:00").is_none());
+        assert!(parse_time_s("1970-13-45T00:00:00").is_none());
+    }
+
     #[test]
     fn old_presets_follow_the_new_haze_limit() {
         for (l, h) in [(0, 1.2f32), (1, 0.8), (2, 0.6), (3, 0.45)] {

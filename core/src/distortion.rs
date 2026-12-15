@@ -236,7 +236,7 @@ pub fn refine(
     let mut last_pairs: Vec<Vec<((f64, f64), (f64, f64))>> = Vec::new();
     let tols = [3.0, 2.0, 1.5, 1.2];
     for (round, &tol) in tols.iter().enumerate() {
-        progress(round as f32 / tols.len() as f32, &format!("歪み補正: 星カタログ作成 {}/{}", round + 1, tols.len()));
+        progress(round as f32 / tols.len() as f32, &crate::trf!("歪み補正: 星カタログ作成 {}/{}", "Distortion: star catalogue {}/{}", round + 1, tols.len()));
         // ---- catalogue
         let cell = tol;
         let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
@@ -406,7 +406,7 @@ pub fn refine(
         last_pairs = pairs;
     }
     if !dist.fit_inverse() {
-        progress(1.0, "歪み補正: 逆変換を求められないため使いません");
+        progress(1.0, crate::i18n::tr("歪み補正: 逆変換を求められないため使いません", "Distortion: no inverse could be fitted, not used"));
         return None;
     }
     // final rms (inliers within 2px) with the final model
@@ -463,7 +463,7 @@ pub fn refine(
     let rms_final = if fin.is_empty() { 0.0 } else { (fin.iter().map(|r| r * r).sum::<f64>() / fin.len() as f64).sqrt() };
     // use the model only if it measurably helped (same inlier definition as rms_before: < 2 px)
     if fin.is_empty() || dist.rms_before <= 0.0 || rms_final >= dist.rms_before {
-        progress(1.0, "歪み補正: 改善しないため使いません");
+        progress(1.0, crate::i18n::tr("歪み補正: 改善しないため使いません", "Distortion: no improvement, not used"));
         return None;
     }
     // final residuals per frame
@@ -505,8 +505,14 @@ pub fn refine(
             d.b[j] += delta[k].1[j];
         }
         // a frame whose own inverse cannot be fitted gets the shared model
-        pf[fi] = Some(std::sync::Arc::new(if d.fit_inverse() { d } else { dist.clone() }));
+        pf[fi] = Some(std::sync::Arc::new(if d.fit_inverse() {
+            d
+        } else {
+            #[cfg(feature = "gpu")]
+            crate::gpu::log(&format!("distortion: frame {fi} own inverse not solvable, shared model used"));
+            dist.clone()
+        }));
     }
-    progress(1.0, "歪み補正 完了");
+    progress(1.0, crate::i18n::tr("歪み補正 完了", "Distortion done"));
     Some(Refined { shared: dist, per_frame: pf, aligns: out })
 }
