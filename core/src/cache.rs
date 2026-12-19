@@ -3,17 +3,12 @@
 //! Opening a folder analyses every frame (read the whole FITS, detect stars, build thumbnails),
 //! which takes most of the time when the same subs are opened again. The result of
 //! `analyze_frame` depends only on the file and on (CFA choice, detection sigma), so it is stored
-//! in one small file per frame, keyed by file name + size + modification time + those settings +
-//! a version tag (any change to the analysis code invalidates the entry).
-//!
-//! Entries live next to the subs, in `<folder>/.sfscache/<file name>.sfc`: they move or get
-//! deleted together with the folder, and each FITS file has at most one entry (overwritten when
-//! the settings or the program change). When the folder is not writable (card reader, read-only
-//! share) the entry goes to a central folder instead, keyed by the full path, with a size limit.
+//! in one small file per frame, keyed by path + size + modification time + those settings + a
+//! version tag (the program version: any change to the analysis invalidates the whole cache).
 //!
 //! One file per entry (instead of a single database) keeps parallel analysis lock-free and makes
 //! a damaged entry cost one re-analysis, never the whole cache. Entries are compressed (float
-//! arrays byte-shuffled, then deflate).
+//! arrays byte-shuffled, then deflate), and the oldest are deleted beyond a size limit.
 
 use crate::cfa::Cfa;
 use crate::pipeline::{CfaChoice, FrameInfo};
@@ -25,76 +20,100 @@ const MAGIC: &[u8; 4] = b"SFSC";
 /// bump when the entry layout changes
 const FORMAT: u32 = 1;
 const EXT: &str = "sfc";
-/// cache folder created inside the folder of the FITS files
-pub const LOCAL_DIR: &str = ".sfscache";
 
 pub struct FrameCache {
-    central: PathBuf,
+    dir: PathBuf,
     tag: String,
 }
 
 impl FrameCache {
-    /// `central`: fallback folder for read-only source folders (created on first use). `tag`:
-    /// program version; entries written by another version are ignored and overwritten.
-    pub fn new(central: PathBuf, tag: &str) -> FrameCache {
-        FrameCache { central, tag: tag.to_string() }
+    /// `dir`: cache folder (created on first write). `tag`: program version; entries written by
+    /// another version are ignored (and pruned eventually).
+    pub fn new(dir: PathBuf, tag: &str) -> FrameCache {
+        FrameCache { dir, tag: tag.to_string() }
     }
 
-    /// Key text for the entry next to the file (file name only: survives moving the folder) and
-    /// for the central entry (full path), plus the two entry files.
-    fn keys(&self, path: &Path, choice: CfaChoice, sigma: f32) -> Option<[(String, PathBuf); 2]> {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Full key text and the entry file it is stored in; None if the file cannot be stat'ed.
+    fn key(&self, path: &Path, choice: CfaChoice, sigma: f32) -> Option<(String, PathBuf)> {
         let md = std::fs::metadata(path).ok()?;
         let mtime = md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-        let name = path.file_name()?.to_string_lossy().to_string();
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let ch = match choice {
             CfaChoice::Auto => "auto",
             CfaChoice::Mono => "mono",
             CfaChoice::Force(c) => c.name(),
         };
-        let rest = format!("{}|{}|{}|{:08x}|{}", md.len(), mtime, ch, sigma.to_bits(), self.tag);
-        let local_key = format!("{name}|{rest}");
-        let local = path.parent().unwrap_or(Path::new(".")).join(LOCAL_DIR).join(format!("{name}.{EXT}"));
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let full_key = format!("{}|{rest}", abs.display());
-        let central = self.central.join(format!("{:016x}.{EXT}", fnv1a(full_key.as_bytes())));
-        Some([(local_key, local), (full_key, central)])
+        let key = format!("{}|{}|{}|{}|{}|{:08x}", self.tag, abs.display(), md.len(), mtime, ch, sigma.to_bits());
+        let file = self.dir.join(format!("{:016x}.{EXT}", fnv1a(key.as_bytes())));
+        Some((key, file))
     }
 
     /// Cached analysis of `path`, if there is a valid entry for the file as it is now.
     pub fn get(&self, path: &Path, choice: CfaChoice, sigma: f32) -> Option<FrameInfo> {
-        let keys = self.keys(path, choice, sigma)?;
-        let (mut info, file) = keys.into_iter().find_map(|(key, file)| {
-            let bytes = std::fs::read(&file).ok()?;
-            Some((decode(&bytes, &key)?, file))
-        })?;
+        let (key, file) = self.key(path, choice, sigma)?;
+        let bytes = std::fs::read(&file).ok()?;
+        let mut info = decode(&bytes, &key)?;
+        // the path the folder was opened with (the key uses the canonical one)
         info.path = path.to_path_buf();
         info.name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        // mark as recently used, so pruning of the central folder keeps it
-        if file.starts_with(&self.central) {
-            if let Ok(f) = std::fs::File::options().write(true).open(&file) {
-                let _ = f.set_modified(SystemTime::now());
-            }
+        // mark as recently used, so pruning keeps it
+        if let Ok(f) = std::fs::File::options().write(true).open(&file) {
+            let _ = f.set_modified(SystemTime::now());
         }
         Some(info)
     }
 
-    /// Store an analysis result next to the file, or centrally if that fails (errors are
-    /// ignored: the cache is only an accelerator).
+    /// Store an analysis result (errors are ignored: the cache is only an accelerator).
     pub fn put(&self, path: &Path, choice: CfaChoice, sigma: f32, info: &FrameInfo) {
-        let Some([(lkey, lfile), (ckey, cfile)]) = self.keys(path, choice, sigma) else { return };
-        if !write_entry(&lfile, &encode(info, &lkey)) {
-            write_entry(&cfile, &encode(info, &ckey));
+        let Some((key, file)) = self.key(path, choice, sigma) else { return };
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let bytes = encode(info, &key);
+        // write + rename, so a crash or a parallel reader never sees half an entry
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
-    /// Delete the least recently used central entries until that folder is below `max_bytes`
-    /// (down to 80 % of it, so that it does not run on every folder). Left-over temp files are
-    /// removed too.
+    /// Total size of the cache in bytes and number of entries.
+    pub fn usage(&self) -> (u64, usize) {
+        let mut total = 0;
+        let mut n = 0;
+        for (_, len, _) in self.entries() {
+            total += len;
+            n += 1;
+        }
+        (total, n)
+    }
+
+    fn entries(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        rd.flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension()?.to_str()?;
+                if ext != EXT && !ext.starts_with("tmp") {
+                    return None;
+                }
+                let md = e.metadata().ok()?;
+                md.is_file().then(|| (p, md.len(), md.modified().unwrap_or(UNIX_EPOCH)))
+            })
+            .collect()
+    }
+
+    /// Delete the least recently used entries until the cache is below `max_bytes` (down to 80 %
+    /// of it, so that it does not run on every folder). Left-over temp files are removed too.
     pub fn prune(&self, max_bytes: u64) {
-        let mut es = entries(&self.central);
+        let mut es = self.entries();
         let old_tmp = SystemTime::now() - std::time::Duration::from_secs(3600);
         es.retain(|(p, _, t)| {
-            let tmp = is_tmp(p);
+            let tmp = p.extension().and_then(|e| e.to_str()).map(|e| e != EXT).unwrap_or(false);
             if tmp && *t < old_tmp {
                 let _ = std::fs::remove_file(p);
             }
@@ -116,80 +135,12 @@ impl FrameCache {
         }
     }
 
-    /// In the cache folder next to the FITS files of `dir`: remove entries whose FITS file is
-    /// gone and old temp files.
-    pub fn prune_local(dir: &Path) {
-        let cdir = dir.join(LOCAL_DIR);
-        let old_tmp = SystemTime::now() - std::time::Duration::from_secs(3600);
-        for (p, _, t) in entries(&cdir) {
-            let gone = if is_tmp(&p) {
-                t < old_tmp
-            } else {
-                p.file_stem().map(|n| !dir.join(n).is_file()).unwrap_or(false)
-            };
-            if gone {
-                let _ = std::fs::remove_file(&p);
-            }
+    /// Delete every entry.
+    pub fn clear(&self) {
+        for (p, _, _) in self.entries() {
+            let _ = std::fs::remove_file(p);
         }
-        // remove the folder when empty (fails otherwise)
-        let _ = std::fs::remove_dir(&cdir);
     }
-
-    /// Delete the central entries and those of the given source folders; returns (bytes, entries).
-    pub fn clear(&self, dirs: &[PathBuf]) -> (u64, usize) {
-        let mut total = 0;
-        let mut n = 0;
-        let local: Vec<PathBuf> = dirs.iter().map(|d| d.join(LOCAL_DIR)).collect();
-        for d in std::iter::once(&self.central).chain(local.iter()) {
-            for (p, len, _) in entries(d) {
-                if std::fs::remove_file(&p).is_ok() {
-                    total += len;
-                    n += 1;
-                }
-            }
-        }
-        for d in &local {
-            let _ = std::fs::remove_dir(d);
-        }
-        (total, n)
-    }
-}
-
-/// write + rename, so a crash or a parallel reader never sees half an entry
-fn write_entry(file: &Path, bytes: &[u8]) -> bool {
-    let Some(dir) = file.parent() else { return false };
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    if std::fs::rename(&tmp, file).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
-}
-
-fn is_tmp(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).map(|e| e.starts_with("tmp")).unwrap_or(false)
-}
-
-fn entries(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    rd.flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let ext = p.extension()?.to_str()?;
-            if ext != EXT && !ext.starts_with("tmp") {
-                return None;
-            }
-            let md = e.metadata().ok()?;
-            md.is_file().then(|| (p, md.len(), md.modified().unwrap_or(UNIX_EPOCH)))
-        })
-        .collect()
 }
 
 fn fnv1a(b: &[u8]) -> u64 {
