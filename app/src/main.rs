@@ -680,8 +680,8 @@ fn settings_path() -> PathBuf {
     config_base().join(APP_DIR).join("settings.json")
 }
 
-/// Folder of the analysis cache: %LOCALAPPDATA%\\SmartFITSStacker\\cache (not roamed), else
-/// $XDG_CACHE_HOME or ~/.cache.
+/// Fallback folder of the analysis cache (entries normally go to `.sfscache` next to the FITS
+/// files): %LOCALAPPDATA%\\SmartFITSStacker\\cache (not roamed), else $XDG_CACHE_HOME or ~/.cache.
 fn cache_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
@@ -692,7 +692,7 @@ fn cache_dir() -> PathBuf {
         .join("cache")
 }
 
-/// Analysis cache limit; the least recently used entries are deleted beyond it.
+/// Limit of the fallback cache folder; the least recently used entries are deleted beyond it.
 const CACHE_MAX_BYTES: u64 = 4 << 30;
 
 /// Entries are valid only for this build of the analysis code (version + hash of core/src).
@@ -1577,6 +1577,7 @@ impl App {
         let choice = self.cfa_sel.choice();
         let sigma = self.detect_sigma;
         let cache = self.use_cache.then(frame_cache);
+        let parents = self.frame_dirs();
         std::thread::spawn(move || {
             // already analysed frames: from the cache, without reading the pixels
             let mut paths = paths;
@@ -1637,10 +1638,21 @@ impl App {
             });
             if let Some(c) = &cache {
                 c.prune(CACHE_MAX_BYTES);
+                for d in parents.iter() {
+                    FrameCache::prune_local(d);
+                }
             }
             let _ = tx.send(Msg::AnalyzeDone);
             ctx.request_repaint();
         });
+    }
+
+    /// Folders holding the loaded frames (for their `.sfscache`).
+    fn frame_dirs(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.frames.iter().filter_map(|f| f.path.parent().map(Path::to_path_buf)).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     fn infos(&self) -> Vec<Option<FrameInfo>> {
@@ -3656,13 +3668,11 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.use_cache, tr("解析結果を保存（同じファイルは再解析しない）", "Keep analysis results (same files are not analysed again)"))
                         .on_hover_text(tr(
-                            "一度解析したファイルは、次に開くとき解析を省略します。ファイルが変わった・ベイヤー配列や星検出しきい値を変えた・アプリを更新したときは解析し直します。\n保存先: %LOCALAPPDATA%\\SmartFITSStacker\\cache（最大 4GB、古いものから削除）",
-                            "Files analysed before are not analysed again when opened. They are re-analysed when the file changed, the Bayer pattern or detection threshold changed, or the app was updated.\nStored in %LOCALAPPDATA%\\SmartFITSStacker\\cache (up to 4 GB, oldest removed first)",
+                            "一度解析したファイルは、次に開くとき解析を省略します。ファイルが変わった・ベイヤー配列や星検出しきい値を変えた・アプリを更新したときは解析し直します。\n保存先: FITS のあるフォルダの .sfscache（1ファイルにつき .sfc が1つ）。書き込めないフォルダは %LOCALAPPDATA%\\SmartFITSStacker\\cache\n「削除」は開いているフォルダの分と %LOCALAPPDATA% の分を消します",
+                            "Files analysed before are not analysed again when opened. They are re-analysed when the file changed, the Bayer pattern or detection threshold changed, or the app was updated.\nStored in .sfscache in the folder of the FITS files (one .sfc per file); folders that cannot be written use %LOCALAPPDATA%\\SmartFITSStacker\\cache\n\"Clear\" deletes those of the open folders and of %LOCALAPPDATA%",
                         ));
-                    if ui.button(tr("削除", "Clear")).on_hover_text(tr("保存した解析結果をすべて削除", "Delete all kept analysis results")).clicked() {
-                        let c = frame_cache();
-                        let (bytes, n) = c.usage();
-                        c.clear();
+                    if ui.button(tr("削除", "Clear")).on_hover_text(tr("開いているフォルダと %LOCALAPPDATA% の解析結果を削除", "Delete the kept results of the open folders and of %LOCALAPPDATA%")).clicked() {
+                        let (bytes, n) = frame_cache().clear(&self.frame_dirs());
                         self.status = trf!("解析結果 {} 件（{:.0} MB）を削除しました", "Deleted {} kept analysis results ({:.0} MB)", n, bytes as f64 / 1e6);
                     }
                 });
