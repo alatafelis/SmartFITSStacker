@@ -152,7 +152,7 @@ pub fn median_of(v: &mut [f32]) -> f32 {
         return 0.0;
     }
     let m = v.len() / 2;
-    let (_, x, _) = v.select_nth_unstable_by(m, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (_, x, _) = v.select_nth_unstable_by(m, |a, b| a.total_cmp(b));
     *x
 }
 

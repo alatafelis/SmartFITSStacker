@@ -6,6 +6,7 @@ use crate::trf;
 use crate::align::Affine;
 use crate::cfa;
 use crate::pipeline::{load_raw, StackFrame, StackOpts};
+use crate::sysmem::try_vec;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -97,7 +98,13 @@ fn for_drops<F: FnMut(usize, usize, usize, f32, f32, f32)>(l: &Loaded, cw: usize
     let mut by0 = f64::MAX;
     let mut bx1 = f64::MIN;
     let mut by1 = f64::MIN;
-    for &(u, v) in &[(0.0, r0 as f64), (cw as f64, r0 as f64), (0.0, r1 as f64), (cw as f64, r1 as f64), (cw as f64 / 2.0, r0 as f64), (cw as f64 / 2.0, r1 as f64)] {
+    // top and bottom edges at 16 steps (with a distortion model the outline in the raw frame is
+    // curved, so corners and midpoints alone could miss pixels; the band is only a few rows tall)
+    let edge = (0..=16).flat_map(|k| {
+        let u = cw as f64 * k as f64 / 16.0;
+        [(u, r0 as f64), (u, r1 as f64)]
+    });
+    for (u, v) in edge {
         let (x, y) = (l.inv)(u, v);
         bx0 = bx0.min(x);
         by0 = by0.min(y);
@@ -199,15 +206,15 @@ pub fn drizzle_region(
     let clip = frames.len() >= 3 && o.sigma_clip;
     // pass-1 accumulators (per pixel & channel): sum w v, sum w v^2, sum w, min/max with weights;
     // the statistics (only needed for clipping) are not allocated otherwise
-    let stat = |v: f32| if clip { vec![v; np] } else { Vec::new() };
-    let mut sw = vec![0f32; np];
-    let mut swv = vec![0f32; np];
-    let mut swv2 = stat(0.0);
-    let mut vmin = stat(f32::MAX);
-    let mut wmin = stat(0.0);
-    let mut vmax = stat(f32::MIN);
-    let mut wmax = stat(0.0);
-    let mut cnt = vec![0u16; npx];
+    let stat = |v: f32| if clip { try_vec(np, v) } else { Ok(Vec::new()) };
+    let mut sw = try_vec(np, 0f32)?;
+    let mut swv = try_vec(np, 0f32)?;
+    let mut swv2 = stat(0.0)?;
+    let mut vmin = stat(f32::MAX)?;
+    let mut wmin = stat(0.0)?;
+    let mut vmax = stat(f32::MIN)?;
+    let mut wmax = stat(0.0)?;
+    let mut cnt = try_vec(npx, 0u16)?;
     // values are accumulated relative to the reference sky level (f32 sums of squares on a
     // pedestal lose the small variance)
     let sh: [f32; 3] = if planes == 1 { [o.ref_bg[0]; 3] } else { o.ref_bg };
@@ -283,7 +290,7 @@ pub fn drizzle_region(
             });
         })?;
         let had: Vec<bool> = sw.par_iter().map(|&w| w > 0.0).collect();
-        let mut out = vec![0f32; np];
+        let mut out = try_vec(np, 0f32)?;
         out.par_chunks_mut(planes).zip(sw.par_chunks(planes)).zip(swv.par_chunks(planes)).for_each(|((m, w), wv)| {
             for c in 0..m.len() {
                 if w[c] > 0.0 {
@@ -293,7 +300,7 @@ pub fn drizzle_region(
         });
         drop(sw);
         drop(swv);
-        return Ok(finish(out, had, cnt, cw, ch, planes));
+        return finish(out, had, cnt, cw, ch, planes);
     }
     run(0, &mut |l: &Loaded, k: usize| {
         let wt = l.weight;
@@ -339,8 +346,8 @@ pub fn drizzle_region(
 
     let had: Vec<bool> = sw.par_iter().map(|&w| w > 0.0).collect();
     // robust centre (without the extreme drops) and sigma
-    let mut mean = vec![0f32; np];
-    let mut sig = vec![f32::INFINITY; np];
+    let mut mean = try_vec(np, 0f32)?;
+    let mut sig = try_vec(np, f32::INFINITY)?;
     mean.par_iter_mut()
         .zip(sig.par_iter_mut())
         .enumerate()
@@ -413,19 +420,21 @@ pub fn drizzle_region(
             }
         }
     });
-    Ok(finish(out, had, cnt, cw, ch, planes))
+    finish(out, had, cnt, cw, ch, planes)
 }
 
 /// Fill channels that received no drop from their neighbours, zero uncovered pixels, de-interleave.
-fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize, planes: usize) -> (Vec<f32>, Vec<u16>) {
+fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize, planes: usize) -> Result<(Vec<f32>, Vec<u16>), String> {
     let npx = cw * ch;
     let np = npx * planes;
     let row_len = cw * planes;
     // fill holes (channels that received no drop, e.g. sparse R/B with few frames) from neighbours
     let mut have = had;
+    let mut prev = crate::sysmem::try_vec(out.len(), 0f32)?;
+    let mut prev_have = crate::sysmem::try_vec(have.len(), false)?;
     for _ in 0..FILL_ROUNDS {
-        let prev = out.clone();
-        let prev_have = have.clone();
+        prev.copy_from_slice(&out);
+        prev_have.copy_from_slice(&have);
         let any = std::sync::atomic::AtomicBool::new(false);
         out.par_chunks_mut(row_len).zip(have.par_chunks_mut(row_len)).enumerate().for_each(|(j, (orow, hrow))| {
             for i in 0..cw {
@@ -474,12 +483,12 @@ fn finish(mut out: Vec<f32>, had: Vec<bool>, cnt: Vec<u16>, cw: usize, ch: usize
         }
     }
     // interleaved -> planar
-    let mut data = vec![0f32; np];
+    let mut data = try_vec(np, 0f32)?;
     for c in 0..planes {
         let dst = &mut data[c * npx..(c + 1) * npx];
         dst.par_iter_mut().enumerate().for_each(|(i, d)| *d = out[i * planes + c]);
     }
-    (data, cnt)
+    Ok((data, cnt))
 }
 
 /// Fill holes (values < -1e29 or non-finite) from valid neighbours, a few iterations.
@@ -490,11 +499,12 @@ pub const FILL_ROUNDS: usize = 4;
 /// strip edge sees the same neighbours as in one piece (no seam); only the inner rows are kept.
 pub const STRIP_MARGIN: usize = FILL_ROUNDS;
 
-pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) {
+pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) -> Result<(), String> {
     let row_len = cw * planes;
     let bad = |v: f32| !v.is_finite() || v < -1.0e29;
+    let mut prev = crate::sysmem::try_vec(out.len(), 0f32)?;
     for _ in 0..FILL_ROUNDS {
-        let prev = out.to_vec();
+        prev.copy_from_slice(out);
         let any = std::sync::atomic::AtomicBool::new(false);
         out.par_chunks_mut(row_len).enumerate().for_each(|(j, orow)| {
             for i in 0..cw {
@@ -532,6 +542,7 @@ pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) {
             break;
         }
     }
+    Ok(())
 }
 
 /// Fill the gaps a drizzle stack leaves where only a few frames overlap (NaN: no drop of that channel,

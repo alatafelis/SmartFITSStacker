@@ -1,5 +1,7 @@
 pub mod align;
+pub mod cache;
 pub mod cfa;
+pub mod compare;
 pub mod distortion;
 pub mod drizzle;
 pub mod fits;

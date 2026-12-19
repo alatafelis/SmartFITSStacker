@@ -133,6 +133,121 @@ pub fn header_scale_deg(hd: &fits::Header) -> Option<f64> {
     Some((c11 * c11 + c21 * c21).sqrt())
 }
 
+/// Gnomonic projection of `p` (RA/DEC deg) around `c`: standard coordinates (xi, eta) in degrees.
+pub fn sky_to_plane(c: (f64, f64), p: (f64, f64)) -> (f64, f64) {
+    let (a0, d0, a, d) = (c.0.to_radians(), c.1.to_radians(), p.0.to_radians(), p.1.to_radians());
+    let den = d.sin() * d0.sin() + d.cos() * d0.cos() * (a - a0).cos();
+    let xi = d.cos() * (a - a0).sin() / den;
+    let eta = (d.sin() * d0.cos() - d.cos() * d0.sin() * (a - a0).cos()) / den;
+    (xi.to_degrees(), eta.to_degrees())
+}
+
+/// Inverse of `sky_to_plane`: RA (0..360) / DEC in degrees.
+pub fn plane_to_sky(c: (f64, f64), q: (f64, f64)) -> (f64, f64) {
+    let (a0, d0, xi, eta) = (c.0.to_radians(), c.1.to_radians(), q.0.to_radians(), q.1.to_radians());
+    let da = xi.atan2(d0.cos() - eta * d0.sin());
+    let d = ((d0.sin() + eta * d0.cos()) * da.cos()).atan2(d0.cos() - eta * d0.sin());
+    ((a0 + da).to_degrees().rem_euclid(360.0), d.to_degrees())
+}
+
+/// Sky position of reference-frame pixels, fitted from the header pointings (RA/DEC of the frame
+/// centres) of many frames. The headers have no orientation, so the pixel -> sky map is only known
+/// when the frames are spread widely enough (mosaic, large dither) for a reliable fit.
+#[derive(Clone, Copy, Debug)]
+pub struct SkyFit {
+    pub c: (f64, f64),     // tangent point (RA/DEC deg)
+    pub m: [f64; 6],       // ref px -> (xi, eta) deg: xi = m0 x + m1 y + m2, eta = m3 x + m4 y + m5
+    pub scale_deg: f64,    // fitted degrees per ref pixel
+    pub resid_px: f64,     // rms misfit of the pointings, ref px
+    pub spread_px: f64,    // rms distance of the frame centres from their mean, ref px
+}
+
+impl SkyFit {
+    pub fn radec(&self, x: f64, y: f64) -> (f64, f64) {
+        let m = &self.m;
+        plane_to_sky(self.c, (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]))
+    }
+}
+
+/// Fit `SkyFit` from (frame centre in ref px, header RA/DEC of that frame). `c`: tangent point
+/// (reference pointing). `hint`: pixel scale from the header (deg/px), checked against the fit.
+/// None unless the fit is trustworthy: >= 4 frames, centres spread >= 500 px, a near-similarity map
+/// (axes within 10%), the header scale within 10% when known, and misfit <= 1/4 of the spread.
+pub fn fit_sky(pts: &[((f64, f64), (f64, f64))], c: (f64, f64), hint: Option<f64>) -> Option<SkyFit> {
+    if pts.len() < 4 || !c.0.is_finite() || !c.1.is_finite() {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let (mx, my) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 .0 / n, a.1 + p.0 .1 / n));
+    let spread = (pts.iter().map(|p| (p.0 .0 - mx).powi(2) + (p.0 .1 - my).powi(2)).sum::<f64>() / n).sqrt();
+    if spread.is_nan() || spread < 500.0 {
+        return None;
+    }
+    let q: Vec<(f64, f64, f64, f64)> = pts
+        .iter()
+        .map(|&((x, y), s)| {
+            let (xi, eta) = sky_to_plane(c, s);
+            (x - mx, y - my, xi, eta)
+        })
+        .collect();
+    if q.iter().any(|v| !(v.2.is_finite() && v.3.is_finite())) {
+        return None;
+    }
+    // least squares on centred coordinates: the 2x2 part from the normal equations, offset = mean
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    let (mut sxu, mut syu, mut sxv, mut syv, mut mu, mut mv) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(x, y, u, v) in &q {
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        mu += u / n;
+        mv += v / n;
+        sxu += x * u;
+        syu += y * u;
+        sxv += x * v;
+        syv += y * v;
+    }
+    // u, v centred too (the x/y are already centred, so the cross sums are unchanged)
+    let det = sxx * syy - sxy * sxy;
+    if det.abs() < 1e-9 * sxx.max(syy).powi(2) {
+        return None; // frames on one line: orientation undetermined
+    }
+    let a = (sxu * syy - syu * sxy) / det;
+    let b = (syu * sxx - sxu * sxy) / det;
+    let cc = (sxv * syy - syv * sxy) / det;
+    let d = (syv * sxx - sxv * sxy) / det;
+    // singular values of [[a, b], [cc, d]]
+    let p1 = ((a + d).powi(2) + (b - cc).powi(2)).sqrt();
+    let p2 = ((a - d).powi(2) + (b + cc).powi(2)).sqrt();
+    let (s1, s2) = ((p1 + p2) / 2.0, (p1 - p2).abs() / 2.0);
+    if !(s1 > 0.0) || s2 / s1 < 0.9 {
+        return None;
+    }
+    let scale = (s1 * s2).sqrt();
+    if let Some(h) = hint.filter(|h| *h > 0.0 && h.is_finite()) {
+        if (scale / h - 1.0).abs() > 0.1 {
+            return None;
+        }
+    }
+    let resid = (q
+        .iter()
+        .map(|&(x, y, u, v)| (a * x + b * y + mu - u).powi(2) + (cc * x + d * y + mv - v).powi(2))
+        .sum::<f64>()
+        / n)
+        .sqrt()
+        / scale;
+    if !resid.is_finite() || resid > spread / 4.0 {
+        return None;
+    }
+    Some(SkyFit {
+        c,
+        m: [a, b, mu - a * mx - b * my, cc, d, mv - cc * mx - d * my],
+        scale_deg: scale,
+        resid_px: resid,
+        spread_px: spread,
+    })
+}
+
 pub fn ang_dist_deg(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (r1, d1, r2, d2) = (a.0.to_radians(), a.1.to_radians(), b.0.to_radians(), b.1.to_radians());
     let c = d1.sin() * d2.sin() + d1.cos() * d2.cos() * (r1 - r2).cos();
@@ -519,7 +634,7 @@ pub fn choose_reference(frames: &[Option<FrameInfo>]) -> Option<usize> {
     }
     let subs: Vec<(usize, &FrameInfo)> = all.iter().copied().filter(|(_, f)| f.n_sub <= 1).collect();
     if !subs.is_empty() {
-        return subs.iter().max_by(|a, b| quality_score(a.1).partial_cmp(&quality_score(b.1)).unwrap()).map(|x| x.0);
+        return subs.iter().max_by(|a, b| quality_score(a.1).total_cmp(&quality_score(b.1))).map(|x| x.0);
     }
     // only stacked files: most common size first, native (camera / other software) over FitStack re-stacks
     let mut sizes: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
@@ -533,7 +648,7 @@ pub fn choose_reference(frames: &[Option<FrameInfo>]) -> Option<usize> {
     }
     // within native stacks of the same size, more stars (depth, transparency) and sharp round stars
     // make the best yardstick
-    pool.iter().max_by(|a, b| quality_score(a.1).partial_cmp(&quality_score(b.1)).unwrap()).map(|x| x.0)
+    pool.iter().max_by(|a, b| quality_score(a.1).total_cmp(&quality_score(b.1))).map(|x| x.0)
 }
 
 fn ang_dist(a: &FrameInfo, b: &FrameInfo) -> Option<f64> {
@@ -611,7 +726,7 @@ pub fn align_all(
                         (d, j)
                     })
                     .collect();
-                cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                cands.sort_by(|a, b| a.0.total_cmp(&b.0));
                 // try nearest anchors, but spread across distinct positions
                 let mut tried = 0;
                 let mut used_pos: Vec<(f64, f64)> = Vec::new();
@@ -657,7 +772,7 @@ pub fn align_all(
     }
     // chained frames: adjust all together so that overlapping panels agree
     if !cancel.load(Ordering::Relaxed) {
-        crate::mosaic::adjust(frames, ref_idx, &mut res);
+        crate::mosaic::adjust(frames, ref_idx, &mut res, cancel);
     }
     res
 }
@@ -901,8 +1016,8 @@ pub fn evaluate(
         if members.len() < 4 {
             if let Some(c) = clear {
                 return members.iter().copied().min_by(|&a, &b| {
-                    c[a].partial_cmp(&c[b]).unwrap().then(
-                        quality_score(frames[b].as_ref().unwrap()).partial_cmp(&quality_score(frames[a].as_ref().unwrap())).unwrap(),
+                    c[a].total_cmp(&c[b]).then(
+                        quality_score(frames[b].as_ref().unwrap()).total_cmp(&quality_score(frames[a].as_ref().unwrap())),
                     )
                 });
             }
@@ -910,9 +1025,9 @@ pub fn evaluate(
             return members
                 .iter()
                 .copied()
-                .max_by(|&a, &b| quality_score(frames[a].as_ref().unwrap()).partial_cmp(&quality_score(frames[b].as_ref().unwrap())).unwrap());
+                .max_by(|&a, &b| quality_score(frames[a].as_ref().unwrap()).total_cmp(&quality_score(frames[b].as_ref().unwrap())));
         }
-        members.sort_by(|&a, &b| quality_score(frames[b].as_ref().unwrap()).partial_cmp(&quality_score(frames[a].as_ref().unwrap())).unwrap());
+        members.sort_by(|&a, &b| quality_score(frames[b].as_ref().unwrap()).total_cmp(&quality_score(frames[a].as_ref().unwrap())));
         let cands: Vec<usize> = members.iter().copied().take(8).collect();
         let step = (members.len() as f64 / 16.0).max(1.0);
         // up to 16 frames spread over the set (each at most once)
@@ -929,7 +1044,7 @@ pub fn evaluate(
                 (c, if hz.is_empty() { f32::MAX } else { cfa::median_of(&mut hz) })
             })
             .collect();
-        scores.iter().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|s| s.0)
+        scores.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|s| s.0)
     };
     let usable = |i: usize, nt: usize, fl: &Option<String>| night[i] == nt && filt(i) == *fl && frames[i].is_some() && aligns[i].is_some();
     let mut keys: Vec<(usize, usize, Option<String>)> =
@@ -1142,7 +1257,7 @@ pub fn evaluate(
             // a stack alone in its night: compare with the reference stack of another night; judged
             // below against what is normal between nights
             if !bg_ok && same_kind && !std::ptr::eq(f, gr) {
-                v.haze = haze_metric(f, &a.t, gr, &gra.t);
+                v.haze = haze_metric_x(f, &a.t, gr, &gra.t, true);
                 v.haze_cross = true;
             }
             v.ok = v.reasons.is_empty();
@@ -1159,7 +1274,7 @@ trait PipeCross {
 impl PipeCross for Vec<Verdict> {
     /// Between nights the background pattern always differs (light pollution, airglow: typically
     /// ~3 per-mille), so a stack compared across nights is cloudy only when it stands out from the
-    /// other nights: above 1.5x their median, and never below 1.6x the in-night haze limit. (Until 0.7.8
+    /// other nights: above 1.5x their lower quartile, and never below 1.6x the in-night haze limit. (Until 0.7.8
     /// the floor was 4x a limit 2.5x lower: Standard 3.2, Low 4.8 per-mille. The in-night limits were
     /// raised because the local background matching removes in-night haze; that says nothing about a
     /// whole night under cloud, so this floor keeps its old level.)
@@ -1168,8 +1283,17 @@ impl PipeCross for Vec<Verdict> {
         if xs.is_empty() {
             return self;
         }
-        let med = if xs.len() >= 3 { cfa::median_of(&mut xs) } else { 0.0 };
-        let limit = (1.5 * med).max(1.6 * th.max_haze);
+        // the lower quartile, not the median: with several bad nights the median itself rises
+        // (M 31: 4 of 10 nights hazy, median limit 6.9 let a whitish night through; quartile 4.8)
+        let q1 = if xs.len() >= 3 {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            xs[(xs.len() - 1) / 4]
+        } else {
+            0.0
+        };
+        let limit = (1.5 * q1).max(1.6 * th.max_haze);
+        #[cfg(feature = "gpu")]
+        crate::gpu::log(&format!("cross-night haze: {} stacks, limit {:.2} (quartile {:.2})", xs.len(), limit, q1));
         for v in self.iter_mut().filter(|v| v.haze_cross) {
             if v.haze > limit && !v.reasons.contains(&Reason::Cloud) && !v.reasons.contains(&Reason::Haze) {
                 v.reasons.push(Reason::Haze);
@@ -1264,7 +1388,7 @@ pub fn cloud_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f
         }
     }
     let mut res: Vec<f32> = pts.iter().map(|p| (p.2 - (coef[0] + coef[1] * p.0 + coef[2] * p.1)) as f32).collect();
-    res.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    res.sort_by(|a, b| a.total_cmp(b));
     let q = |p: f32| res[((res.len() - 1) as f32 * p) as usize];
     (q(0.95) - q(0.05)) / g.noise.max(1e-7)
 }
@@ -1357,6 +1481,13 @@ pub fn object_ratio(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> O
 }
 
 pub fn haze_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f32 {
+    haze_metric_x(f, tf, g, tg, false)
+}
+
+/// `cross`: `g` is a stack of another night. Tiles are then left out only when they are bright in
+/// the reference `g` (the object): a part bright in `f` alone (stray light, a glow along one edge) is
+/// background structure of `f`, exactly what the cross-night check is for.
+pub fn haze_metric_x(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine, cross: bool) -> f32 {
     if f.lum_small.is_empty() || g.lum_small.is_empty() || g.bg <= 0.0 {
         return 0.0;
     }
@@ -1422,7 +1553,7 @@ pub fn haze_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f3
     // bright object tiles (> 5 % above the sky) carry seeing / alignment residuals of the
     // object itself, not haze: leave them out (M42 core etc.)
     for k in 0..gw * gh {
-        if (gref[k].is_finite() && gref[k] > 0.05) || fobj[k] > 0.05 {
+        if (gref[k].is_finite() && gref[k] > 0.05) || (!cross && fobj[k] > 0.05) {
             grid[k] = f64::NAN;
         }
     }
@@ -1552,6 +1683,7 @@ pub struct StackFrame {
     pub valid: Option<[usize; 4]>,
 }
 
+#[derive(Clone)]
 pub struct StackOpts {
     pub kappa: f32,
     pub sigma_clip: bool,
@@ -1573,6 +1705,9 @@ pub struct StackOpts {
     pub canvas: Option<(usize, usize, Affine)>,
     /// live view while stacking (None = off)
     pub live: Option<std::sync::Arc<crate::live::Live>>,
+    /// frames already read and cut to a small region (strictness comparison): `prepare` takes them
+    /// from here instead of reading the file. CPU, no drizzle. None = read each file
+    pub cache: Option<std::sync::Arc<crate::compare::RegionCache>>,
 }
 
 pub struct StackResult {
@@ -1594,9 +1729,66 @@ struct Prepared {
     feather: f32,
     /// distortion path: canvas -> ref (c2r) -> A^-1 -> distort -> image px (finv)
     dist: Option<(Affine, Affine, Affine, std::sync::Arc<crate::distortion::Distortion>)>,
+    /// image held from (ox, oy) of a (fw x fh) image (cut from the cache): the mosaic feather is
+    /// measured on the whole image. (0, 0, w, h) when the whole image is held
+    fo: (f32, f32, f32, f32),
 }
 
-fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine) -> Result<Prepared, String> {
+/// A frame read, hot pixels fixed, debayered and (option) flattened: planar `planes` x w x h, image
+/// pixels of `s` frame pixels (super-pixel: 2), held from (ox, oy) of the whole (fw x fh) image.
+#[derive(Clone)]
+pub struct PreFrame {
+    pub data: Vec<f32>,
+    pub w: usize,
+    pub h: usize,
+    pub s: f64,
+    pub planes: usize,
+    pub ox: usize,
+    pub oy: usize,
+    pub fw: usize,
+    pub fh: usize,
+}
+
+impl PreFrame {
+    /// The whole image shrunk by `d` (box mean of d x d pixels): image pixels of `s * d` frame pixels.
+    pub fn shrink(&self, d: usize) -> PreFrame {
+        let (w, h) = (self.w / d, self.h / d);
+        let mut data = vec![0f32; w * h * self.planes];
+        let inv = 1.0 / (d * d) as f32;
+        for p in 0..self.planes {
+            let src = &self.data[p * self.w * self.h..(p + 1) * self.w * self.h];
+            let dst = &mut data[p * w * h..(p + 1) * w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut acc = 0f32;
+                    for yy in y * d..(y + 1) * d {
+                        let r = yy * self.w + x * d;
+                        acc += src[r..r + d].iter().sum::<f32>();
+                    }
+                    dst[y * w + x] = acc * inv;
+                }
+            }
+        }
+        PreFrame { data, w, h, s: self.s * d as f64, planes: self.planes, ox: 0, oy: 0, fw: w, fh: h }
+    }
+
+    /// The part x0..x1, y0..y1 (image pixels).
+    pub fn cut(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> PreFrame {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut data = Vec::with_capacity(w * h * self.planes);
+        for p in 0..self.planes {
+            for y in y0..y1 {
+                let r = p * self.w * self.h + y * self.w;
+                data.extend_from_slice(&self.data[r + x0..r + x1]);
+            }
+        }
+        PreFrame { data, w, h, s: self.s, planes: self.planes, ox: self.ox + x0, oy: self.oy + y0, fw: self.fw, fh: self.fh }
+    }
+}
+
+/// Read and pre-process a whole frame (the part of `prepare` that does not depend on levels, gain
+/// or the canvas).
+pub fn preload(sf: &StackFrame, o: &StackOpts) -> Result<PreFrame, String> {
     let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
     let cfa = cfa.or(sf.cfa).filter(|_| img.planes == 1);
     let (w, h) = (img.w, img.h);
@@ -1623,14 +1815,24 @@ fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine
             flatten_plane(&mut data[p * n..(p + 1) * n], iw, ih);
         }
     }
+    Ok(PreFrame { data, w: iw, h: ih, s, planes: src_planes, ox: 0, oy: 0, fw: iw, fh: ih })
+}
+
+fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine) -> Result<Prepared, String> {
+    let pre = match o.cache.as_ref().and_then(|c| c.get(&sf.path)) {
+        Some(p) => p.clone(),
+        None => preload(sf, o)?,
+    };
+    let PreFrame { data, w: iw, h: ih, s, planes: src_planes, ox, oy, fw: imw, fh: imh } = pre;
+    let n = iw * ih;
     let mut inter = vec![0f32; n * planes];
     let lv = sf.level;
     let (fw, fh) = (sf.w as f32, sf.h as f32);
     let sf32 = s as f32;
     inter.par_chunks_mut(planes * iw).enumerate().for_each(|(y, row)| {
-        let v = (sf32 * y as f32 + (sf32 - 1.0) / 2.0) / fh - 0.5;
+        let v = (sf32 * (y + oy) as f32 + (sf32 - 1.0) / 2.0) / fh - 0.5;
         for x in 0..iw {
-            let u = (sf32 * x as f32 + (sf32 - 1.0) / 2.0) / fw - 0.5;
+            let u = (sf32 * (x + ox) as f32 + (sf32 - 1.0) / 2.0) / fw - 0.5;
             let i = y * iw + x;
             for c in 0..planes {
                 let p = c.min(src_planes - 1);
@@ -1648,7 +1850,7 @@ fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine
     if let Some([vx0, vy0, vx1, vy1]) = sf.valid {
         // outside the valid area of a stacked input: no data
         let to_img = |v: usize| -> f64 { (v as f64 - (s - 1.0) / 2.0) / s };
-        let (x0, y0, x1, y1) = (to_img(vx0), to_img(vy0), to_img(vx1), to_img(vy1));
+        let (x0, y0, x1, y1) = (to_img(vx0) - ox as f64, to_img(vy0) - oy as f64, to_img(vx1) - ox as f64, to_img(vy1) - oy as f64);
         inter.par_chunks_mut(iw * planes).enumerate().for_each(|(y, row)| {
             let yo = (y as f64) < y0 || (y as f64) >= y1;
             for x in 0..iw {
@@ -1661,7 +1863,7 @@ fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine
         });
     }
     if let Some((mx, my, mr)) = sf.mask {
-        let (cx, cy, r) = ((mx - (s - 1.0) / 2.0) / s, (my - (s - 1.0) / 2.0) / s, mr / s);
+        let (cx, cy, r) = ((mx - (s - 1.0) / 2.0) / s - ox as f64, (my - (s - 1.0) / 2.0) / s - oy as f64, mr / s);
         let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil().max(0.0) as usize).min(ih));
         let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil().max(0.0) as usize).min(iw));
         for y in y0..y1 {
@@ -1675,13 +1877,16 @@ fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine
         }
     }
     let f = Affine::scale_offset(s, (s - 1.0) / 2.0);
-    let m = f.inverse().compose(&sf.t.inverse()).compose(canvas_to_ref);
+    // full image px -> held part (only when a part is held: the whole image keeps the exact maps)
+    let finv = if ox > 0 || oy > 0 { Affine::translate(-(ox as f64), -(oy as f64)).compose(&f.inverse()) } else { f.inverse() };
+    let m = finv.compose(&sf.t.inverse()).compose(canvas_to_ref);
     let dist = sf
         .dist
         .as_ref()
         .filter(|d| d.w == sf.w && d.h == sf.h && !d.is_identity())
-        .map(|d| (*canvas_to_ref, sf.t.inverse(), f.inverse(), d.clone()));
-    Ok(Prepared { img: inter, w: iw, h: ih, m, weight: sf.weight.max(1e-6), feather: if o.mosaic { FEATHER } else { 0.0 }, dist })
+        .map(|d| (*canvas_to_ref, sf.t.inverse(), finv, d.clone()));
+    let fo = (ox as f32, oy as f32, imw as f32, imh as f32);
+    Ok(Prepared { img: inter, w: iw, h: ih, m, weight: sf.weight.max(1e-6), feather: if o.mosaic { FEATHER } else { 0.0 }, dist, fo })
 }
 
 /// Fit and subtract a plane (keeping the mean level) using star-free tile medians.
@@ -2152,7 +2357,7 @@ pub fn local_normalize(items: &[LevelInput], levels: &[[[f32; 7]; 3]], weights: 
                 let mut out = [0f32; 3];
                 for (c, o) in out.iter_mut().enumerate() {
                     let mut v: Vec<(f32, f32)> = l.iter().map(|e| (e.1[c], weights.get(e.0).copied().unwrap_or(1.0).max(1e-6))).collect();
-                    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let tot: f32 = v.iter().map(|e| e.1).sum();
                     let mut acc = 0f32;
                     *o = v[v.len() - 1].0;
@@ -2433,7 +2638,7 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
             continue;
         }
         // sorted by overlap, then by index (deterministic); evenly spaced picks
-        p.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        p.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         for k in 0..cap {
             let j = p[k * (p.len() - 1) / (cap - 1)].1;
             keep.insert((i.min(j), i.max(j)));
@@ -2733,7 +2938,7 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
 }
 
 /// Solve A x = b for symmetric positive definite A (row-major, overwritten).
-fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+pub fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     for j in 0..n {
         let mut d = a[j * n + j];
         for k in 0..j {
@@ -2812,6 +3017,24 @@ fn stack_region(
         }
     };
     let run_pass = |pass: usize, f: &mut dyn FnMut(&Prepared, usize)| -> Result<(), String> {
+        // frames cut to a small region (strictness comparison): preparing them is most of the work,
+        // so prepare a few at once in parallel; they are still added one by one in file order
+        if o.cache.is_some() {
+            let chunk = (rayon::current_num_threads() * 2).max(2);
+            for (c, part) in frames.chunks(chunk).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::i18n::cancelled());
+                }
+                let prepared: Vec<Result<Prepared, String>> = part.par_iter().map(|fr| prepare(fr, o, planes, &c2r)).collect();
+                for (j, p) in prepared.into_iter().enumerate() {
+                    let k = c * chunk + j;
+                    f(&p?, k);
+                    let done = (pass * frames.len() + k + 1) as f32;
+                    progress(p0 + (p1 - p0) * done / total, &trf!("パス{}/{} : {}/{}", "pass {}/{} : {}/{}", pass + 1, passes, k + 1, frames.len()));
+                }
+            }
+            return Ok(());
+        }
         std::thread::scope(|sc| -> Result<(), String> {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Prepared, String>>(1);
             sc.spawn(move || {
@@ -2861,7 +3084,7 @@ fn stack_region(
                         let (x, y) = p.map(u as f64, v as f64);
                         if sample(p, planes, x, y, &mut px) {
                             cr[u] = cr[u].saturating_add(1);
-                            let wf = if clip { p.weight * feather_w(x as f32, y as f32, p.w as f32, p.h as f32, p.feather) } else { 0.0 };
+                            let wf = if clip { p.weight * feather_w(x as f32 + p.fo.0, y as f32 + p.fo.1, p.fo.2, p.fo.3, p.feather) } else { 0.0 };
                             for c in 0..planes {
                                 let i = u * planes + c;
                                 let val = px[c] - sh[c];
@@ -2996,7 +3219,7 @@ fn stack_region(
                     for u in 0..cw {
                         let (x, y) = p.map(u as f64, v as f64);
                         if sample(p, planes, x, y, &mut px) {
-                            let wf = p.weight * feather_w(x as f32, y as f32, p.w as f32, p.h as f32, p.feather);
+                            let wf = p.weight * feather_w(x as f32 + p.fo.0, y as f32 + p.fo.1, p.fo.2, p.fo.3, p.feather);
                             for c in 0..planes {
                                 let i = u * planes + c;
                                 let m = mean_ref[base + i];
@@ -3049,7 +3272,7 @@ pub fn crop_rect(cov: &[u16], w: usize, h: usize, min_cov: u16) -> (usize, usize
             bad_col(x0, y0, y1) as f64 / (y1 - y0) as f64,
             bad_col(x1 - 1, y0, y1) as f64 / (y1 - y0) as f64,
         ];
-        let (k, &mx) = c.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        let (k, &mx) = c.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
         if mx <= 0.0 {
             break;
         }
@@ -3543,6 +3766,40 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sky_fit_finds_the_crop_centre() {
+        // synthetic mosaic: 3.7"/px, rotated 25 deg and mirrored, pointing noise ~60 px
+        let sc = 3.7 / 3600.0;
+        let c0 = (359.8, 61.0); // across RA 0
+        let (cs, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+        let truth = |x: f64, y: f64| plane_to_sky(c0, (sc * (cs * x - sn * y), sc * (-sn * x - cs * y)));
+        let mut pts = Vec::new();
+        let mut k = 0u32;
+        for gy in 0..3 {
+            for gx in 0..4 {
+                let (x, y) = (gx as f64 * 900.0 - 300.0, gy as f64 * 1500.0 - 200.0);
+                k = k.wrapping_mul(1103515245).wrapping_add(12345);
+                let (nx, ny) = (((k >> 8) % 120) as f64 - 60.0, ((k >> 16) % 120) as f64 - 60.0);
+                pts.push(((x, y), truth(x + nx, y + ny)));
+            }
+        }
+        let f = fit_sky(&pts, truth(0.0, 0.0), Some(sc)).expect("fit");
+        assert!((f.scale_deg / sc - 1.0).abs() < 0.02);
+        let (x, y) = (2500.0, 2600.0);
+        let e = ang_dist_deg(f.radec(x, y), truth(x, y)) / sc;
+        assert!(e < 60.0, "error {e} px");
+        // a dither of a few px, frames in a line, or a wrong header scale: no fit
+        let small: Vec<_> = pts.iter().map(|&((x, y), _)| ((x / 20.0, y / 20.0), truth(x / 20.0, y / 20.0))).collect();
+        assert!(fit_sky(&small, truth(0.0, 0.0), Some(sc)).is_none());
+        let line: Vec<_> = (0..6).map(|i| ((i as f64 * 800.0, 0.0), truth(i as f64 * 800.0, 0.0))).collect();
+        assert!(fit_sky(&line, truth(0.0, 0.0), Some(sc)).is_none());
+        assert!(fit_sky(&pts, truth(0.0, 0.0), Some(sc * 2.0)).is_none());
+        // projection round trip
+        let p = (0.3, 60.5);
+        let q = plane_to_sky(c0, sky_to_plane(c0, p));
+        assert!(ang_dist_deg(p, q) < 1e-9);
+    }
+
     #[test]
     fn broken_times_are_no_times() {
         assert!(parse_time_s("2026-12-13T05:51:42").is_some());

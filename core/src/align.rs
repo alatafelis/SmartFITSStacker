@@ -78,7 +78,7 @@ fn triangles(p: &[(f64, f64)], knn: usize, min_side: f64) -> Vec<Tri> {
     let d = |i: usize, j: usize| ((p[i].0 - p[j].0).powi(2) + (p[i].1 - p[j].1).powi(2)).sqrt();
     for i in 0..n {
         let mut nb: Vec<(f64, usize)> = (0..n).filter(|&j| j != i).map(|j| (d(i, j), j)).collect();
-        nb.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        nb.sort_by(|a, b| a.0.total_cmp(&b.0));
         nb.truncate(knn);
         for a in 0..nb.len() {
             for b in a + 1..nb.len() {
@@ -90,7 +90,7 @@ fn triangles(p: &[(f64, f64)], knn: usize, min_side: f64) -> Vec<Tri> {
                 let [i0, i1, i2] = ids;
                 // side opposite each vertex
                 let mut v = [(d(i1, i2), i0), (d(i0, i2), i1), (d(i0, i1), i2)];
-                v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let (s0, s1, s2) = (v[0].0, v[1].0, v[2].0);
                 if s2 < min_side || s0 < 0.5 * min_side {
                     continue;
@@ -232,7 +232,7 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
     let pr: Vec<(f64, f64)> = reference[..nr].iter().map(|s| (s.x, s.y)).collect();
     let tf = triangles(&pf, o.knn, 8.0);
     let mut tr = triangles(&pr, o.knn, 8.0);
-    tr.sort_by(|a, b| a.inv[0].partial_cmp(&b.inv[0]).unwrap());
+    tr.sort_by(|a, b| a.inv[0].total_cmp(&b.inv[0]));
     let keys: Vec<f64> = tr.iter().map(|t| t.inv[0]).collect();
     let eps = 0.006;
     let mut votes = vec![0u32; nf * nr];

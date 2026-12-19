@@ -188,10 +188,14 @@ struct Raw {
 /// Decoded frames kept for the second pass (and further strips): frames, bytes held, byte limit.
 type Cache = Mutex<(HashMap<PathBuf, Arc<Raw>>, usize, usize)>;
 
-/// Upper limit of the RAM cache: a third of the free RAM, 2-16 GB; frames beyond it are read again.
+/// Upper limit of the RAM cache: a third of the free RAM, at most 16 GB (2 GB when it cannot be
+/// read); frames beyond it are read again. No floor: with little free RAM, reading again is better
+/// than running out of memory.
 fn cache_limit() -> usize {
-    let free = crate::sysmem::available().map(|a| a.0 as usize).unwrap_or(0);
-    (free / 3).clamp(2 << 30, 16 << 30)
+    match crate::sysmem::available() {
+        Some(a) => (a.0 as usize / 3).min(16 << 30),
+        None => 2 << 30,
+    }
 }
 
 /// Frames sent to the GPU together in one submit: at most this many, and up to about this many
@@ -671,7 +675,7 @@ pub fn stack_canvas(
         }
         t_gpu += tg.elapsed().as_secs_f64();
         if drizzle {
-            crate::drizzle::fill_holes(&mut inter, cw, sh, planes);
+            crate::drizzle::fill_holes(&mut inter, cw, sh, planes)?;
             put(&mut data, &mut cov, 0, &inter, &cnts_all);
         }
     }

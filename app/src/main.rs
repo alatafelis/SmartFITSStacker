@@ -1,8 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui;
+
+mod compare_ui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use fitstack_core::align::AlignResult;
+use fitstack_core::cache::FrameCache;
 use fitstack_core::cfa::Cfa;
 use fitstack_core::i18n::tr;
 use fitstack_core::pipeline::*;
@@ -40,6 +43,8 @@ struct FrameEntry {
     note: Option<String>,
     /// excluded as a stacked file of the same night as its subs (thumbnail tag "stacked")
     note_stacked: bool,
+    /// a lone sub excluded next to a much deeper stacked file of its night
+    note_single: bool,
     dist: Option<Arc<fitstack_core::distortion::Distortion>>,
 }
 
@@ -56,6 +61,159 @@ impl FrameEntry {
     }
 }
 
+/// Inputs of a stack of the included frames (the stack and the strictness comparison).
+#[derive(Clone)]
+struct StackJob {
+    frames: Vec<StackFrame>,
+    /// info, alignment and gain of each frame for the level solve and local background matching
+    /// (empty: neither, e.g. comet mode)
+    level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)>,
+    /// index of the reference frame in `frames` (level solve anchor)
+    anchor: usize,
+    /// filter of each frame, the filters (reference first), and whether they are mixed
+    filt: Vec<Option<String>>,
+    filters: Vec<Option<String>>,
+    mixed: bool,
+}
+
+/// Level solve (mosaic), local background matching, the stack (per filter and merged when the
+/// filters are mixed) and background neutralization. `send`: progress (0..1, text).
+fn run_stack_job(
+    job: StackJob,
+    opts: StackOpts,
+    do_levels: bool,
+    neutral: bool,
+    send: &(dyn Fn(f32, String) + Sync),
+    cancel: &AtomicBool,
+) -> Result<StackResult, String> {
+    let StackJob { mut frames, level_in, anchor, filt, filters, mixed } = job;
+    if !level_in.is_empty() {
+        // the level solve and local background matching run over all filters together:
+        // tried per filter (0.6.19 review), the merged M42 IRCUT+LP sky came out less flat
+        let items: Vec<LevelInput> = level_in
+            .iter()
+            .map(|(i, t, g)| LevelInput {
+                info: i,
+                t: *t,
+                gain: *g,
+            })
+            .collect();
+        if do_levels {
+            let lv = solve_levels(&items, anchor, &|p, m| {
+                send(p * 0.05, m.to_string());
+            });
+            for (f, l) in frames.iter_mut().zip(lv) {
+                f.level = l;
+            }
+        }
+        if items.len() == frames.len() {
+            let lvs: Vec<[[f32; 7]; 3]> = frames.iter().map(|f| f.level).collect();
+            let wts: Vec<f32> = frames.iter().map(|f| f.weight).collect();
+            let t0 = std::time::Instant::now();
+            let corr =
+                fitstack_core::pipeline::local_normalize(&items, &lvs, &wts, &|p, m| {
+                    send(0.05 + p * 0.01, m.to_string());
+                });
+            let mut mx = 0f32;
+            for (f, c) in frames.iter_mut().zip(corr) {
+                if let Some(c) = &c {
+                    for ch in 0..3 {
+                        mx = c.v[ch].iter().fold(mx, |a, &b| a.max(b.abs()));
+                    }
+                }
+                f.bgcorr = c.map(Arc::new);
+            }
+            fitstack_core::gpu::log(&format!(
+                "local background matching {:.2}s, max correction {:.2e}",
+                t0.elapsed().as_secs_f64(),
+                mx
+            ));
+        }
+    }
+    // mixed filters (IRCUT + LP): each filter is stacked on its own onto one canvas and the
+    // stacks are combined (nebula from all, stars from the reference filter)
+    let res = if mixed {
+        let (cw, ch, c2r) = fitstack_core::pipeline::canvas_for(&frames, &opts);
+        let o2 = StackOpts {
+            canvas: Some((cw, ch, c2r)),
+            ..opts
+        };
+        let nf = filters.len() as f32;
+        let mut parts: Vec<(StackResult, f32)> = Vec::new();
+        let mut err = None;
+        for (k, key) in filters.iter().enumerate() {
+            let sub: Vec<StackFrame> = frames
+                .iter()
+                .zip(&filt)
+                .filter(|(_, f)| *f == key)
+                .map(|(f, _)| f.clone())
+                .collect();
+            let wsum: f32 = sub.iter().map(|f| f.weight).sum();
+            let name = key
+                .clone()
+                .unwrap_or_else(|| tr("フィルターなし", "No filter").into());
+            match stack(
+                &sub,
+                &o2,
+                &|p, m| {
+                    send(
+                        (k as f32 + p) / nf * 0.97,
+                        format!("{name} {m}"),
+                    );
+                },
+                cancel,
+            ) {
+                Ok(r) => parts.push((r, wsum)),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => {
+                send(
+                    0.98,
+                    tr(
+                        "フィルター別スタックを合成中…",
+                        "Merging the per-filter stacks…",
+                    )
+                    .into(),
+                );
+                let mut it = parts.into_iter();
+                let (p0, w0) = it.next().unwrap();
+                let n_all = frames.len();
+                let mut r =
+                    fitstack_core::pipeline::merge_filter_stacks(p0, w0, it.collect());
+                r.n_frames = n_all;
+                fitstack_core::gpu::log(&format!(
+                    "mixed filters: {} per-filter stacks merged",
+                    filters.len()
+                ));
+                Ok(r)
+            }
+        }
+    } else {
+        stack(
+            &frames,
+            &opts,
+            &|p, m| {
+                send(p, trf!("スタック中 {m}", "Stacking {m}"));
+            },
+            cancel,
+        )
+    };
+    // background neutralization here, not on the UI thread
+    res.map(|mut r| {
+        if neutral {
+            let sky = fitstack_core::pipeline::neutralize_background(&mut r);
+            fitstack_core::gpu::log(&format!("background neutralized: sky {sky:?}"));
+        }
+        r
+    })
+}
+
 /// Screen preview of a stack result: downsampled to <= 4096 px, auto-stretched, RGBA8.
 fn stack_preview(res: &StackResult) -> (Vec<u8>, usize, usize) {
     let (d, dw, dh) = stretch::downsample(&res.data, res.w, res.h, res.planes, 4096);
@@ -65,7 +223,8 @@ fn stack_preview(res: &StackResult) -> (Vec<u8>, usize, usize) {
 
 enum Msg {
     Progress(f32, String),
-    Analyzed(usize, Box<Result<FrameInfo, String>>),
+    /// frame index, result, whether it came from the analysis cache
+    Analyzed(usize, Box<Result<FrameInfo, String>>, bool),
     AnalyzeDone,
     Aligned(
         Vec<Option<AlignResult>>,
@@ -74,6 +233,8 @@ enum Msg {
     ),
     /// result + preview (RGBA, w, h), both prepared in the worker
     StackDone(Box<Result<(StackResult, Vec<u8>, usize, usize), String>>),
+    /// strictness comparison finished
+    CompareDone(Box<Result<compare_ui::CmpOut, String>>),
     Preview(usize, PathBuf, Vec<u8>, usize, usize),
     /// live view: the frame being added / the image so far (RGBA, w, h, label)
     LiveFrame(PathBuf),
@@ -99,6 +260,7 @@ enum Job {
     Stack,
     Save,
     Search,
+    Compare,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -560,6 +722,10 @@ struct App {
     hot_map: Arc<Vec<u32>>,
     show_only_rejected: bool,
     analyzed: usize,
+    /// frames of the current analysis taken from the cache
+    cache_hits: usize,
+    /// keep analysis results on disk (re-opening a folder skips the analysis)
+    use_cache: bool,
     save_name: String,
     mosaic_auto_checked: bool,
     scroll_to_sel: bool,
@@ -576,6 +742,9 @@ struct App {
     /// strictness of the stack (FITS SFSSTRCT) and a one-line note of how it was made (HISTORY)
     stack_strict: &'static str,
     stack_note: String,
+    /// reference pixel -> sky, fitted from the header pointings at the start of the stack (None:
+    /// frames not spread enough to know the orientation; the reference pointing is written)
+    stack_sky: Option<SkyFit>,
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
@@ -589,6 +758,13 @@ struct App {
     last_settings: String,
     /// overlap-search results grouped by folder: (folder, files, checked)
     found: Option<Vec<(PathBuf, Vec<FoundFits>, bool)>>,
+    /// strictness comparison: window open, its region, the result and the reference it was made for
+    cmp_open: bool,
+    cmp_rect: Option<compare_ui::CmpRect>,
+    cmp: Option<compare_ui::CmpView>,
+    cmp_ref: Option<PathBuf>,
+    /// horizontal scroll of the comparison crops to apply on the next frame (dragging a crop)
+    cmp_scroll: Option<f32>,
     append_mode: bool,
     comet_mode: bool,
     comet_marks: std::collections::BTreeMap<usize, (f64, f64)>,
@@ -627,6 +803,7 @@ struct Settings {
     cfa: Option<String>,
     detect_sigma: Option<f32>,
     hot_fix: Option<bool>,
+    analysis_cache: Option<bool>,
     distortion: Option<bool>,
     low_memory: Option<bool>,
     gpu: Option<bool>,
@@ -661,7 +838,14 @@ fn config_base() -> PathBuf {
 
 /// Stacked files excluded as duplicates of the subs are not analysed (no star data): they cannot be
 /// included by hand. Said instead of silently ignoring the click.
-fn dup_note() -> String {
+fn dup_note(single: bool) -> String {
+    if single {
+        return tr(
+            "この単独フレームは同じ夜のずっと多い枚数のスタック済みファイルと重なるため、解析しておらず採用できません。使う場合は、スタック済みファイルを含まないフォルダで開いてください",
+            "This single frame overlaps a much deeper stacked file of the same night and was not analysed, so it cannot be included. To use it, open a folder without the stacked file",
+        )
+        .into();
+    }
     tr(
         "このファイルはサブフレームと重複するスタック済みファイルのため、解析しておらず採用できません。使う場合は、元のサブフレームを含まないフォルダで開いてください",
         "This stacked file duplicates the subs and was not analysed, so it cannot be included. To use it, open a folder without its subs",
@@ -671,6 +855,26 @@ fn dup_note() -> String {
 
 fn settings_path() -> PathBuf {
     config_base().join(APP_DIR).join("settings.json")
+}
+
+/// Folder of the analysis cache: %LOCALAPPDATA%\\SmartFITSStacker\\cache (not roamed), else
+/// $XDG_CACHE_HOME or ~/.cache.
+fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(config_base)
+        .join(APP_DIR)
+        .join("cache")
+}
+
+/// Analysis cache limit; the least recently used entries are deleted beyond it.
+const CACHE_MAX_BYTES: u64 = 4 << 30;
+
+/// Entries are valid only for this build of the analysis code (version + hash of core/src).
+fn frame_cache() -> FrameCache {
+    FrameCache::new(cache_dir(), concat!(env!("CARGO_PKG_VERSION"), "-", env!("SFS_CORE_HASH")))
 }
 
 /// The app was called FitStack up to 0.6.26: carry its settings over once (the old folder is kept).
@@ -858,6 +1062,10 @@ fn primary_button(text: &str) -> egui::Button<'static> {
     .fill(pal::AMBER)
     .min_size(egui::vec2(0.0, 28.0))
 }
+/// Sky-blue filled button (secondary action that should stand out, e.g. the strictness comparison).
+fn accent_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_string()).color(pal::BG).strong()).fill(pal::SKY)
+}
 fn outline_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(
         egui::RichText::new(text.to_string())
@@ -995,6 +1203,8 @@ impl App {
             hot_map: Arc::new(Vec::new()),
             show_only_rejected: false,
             analyzed: 0,
+            cache_hits: 0,
+            use_cache: true,
             save_name: String::new(),
             mosaic_auto_checked: false,
             scroll_to_sel: false,
@@ -1006,6 +1216,7 @@ impl App {
             stack_drizzle: false,
             stack_strict: "",
             stack_note: String::new(),
+            stack_sky: None,
             individual_stretch: false,
             accept_all: false,
             name_counts: false,
@@ -1015,6 +1226,11 @@ impl App {
             drizzle: false,
             last_settings: String::new(),
             found: None,
+            cmp_open: false,
+            cmp_rect: None,
+            cmp: None,
+            cmp_ref: None,
+            cmp_scroll: None,
             append_mode: false,
             comet_mode: false,
             comet_marks: Default::default(),
@@ -1086,6 +1302,7 @@ impl App {
             cfa: Some(self.cfa_sel.key().into()),
             detect_sigma: Some(self.detect_sigma),
             hot_fix: Some(self.hot_fix),
+            analysis_cache: Some(self.use_cache),
             distortion: Some(self.distortion_on),
             low_memory: Some(self.low_memory),
             gpu: Some(self.use_gpu),
@@ -1164,6 +1381,17 @@ impl App {
             ));
         }
         self.th = migrated;
+        // a hand-edited or damaged file must not get past the slider ranges (or be NaN)
+        let fit = |v: &mut f32, lo: f32, hi: f32, def: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { def };
+        fit(&mut self.th.min_star_ratio, 0.1, 1.0, d.min_star_ratio);
+        fit(&mut self.th.max_fwhm_ratio, 1.0, 3.0, d.max_fwhm_ratio);
+        fit(&mut self.th.max_cloud, 0.1, 5.0, d.max_cloud);
+        fit(&mut self.th.max_haze, 0.2, 10.0, d.max_haze);
+        fit(&mut self.th.max_noise, 1.1, 5.0, d.max_noise);
+        fit(&mut self.th.min_transparency, 0.1, 1.0, d.min_transparency);
+        fit(&mut self.th.min_local_tr, 0.1, 1.0, d.min_local_tr);
+        fit(&mut self.th.max_bg_rise, 1.0, 200.0, d.max_bg_rise);
+        fit(&mut self.th.max_ell, 1.1, 3.0, d.max_ell);
         if let Some(v) = st.superpixel {
             self.debayer = if v {
                 DebayerMode::SuperPixel
@@ -1171,8 +1399,8 @@ impl App {
                 DebayerMode::Bilinear
             };
         }
-        if let Some(v) = st.kappa {
-            self.kappa = v;
+        if let Some(v) = st.kappa.filter(|v| v.is_finite()) {
+            self.kappa = v.clamp(1.5, 5.0);
         }
         if let Some(v) = &st.live {
             self.live_mode = match v.as_str() {
@@ -1194,8 +1422,11 @@ impl App {
         if let Some(v) = &st.cfa {
             self.cfa_sel = CfaSel::from_key(v);
         }
-        if let Some(v) = st.detect_sigma {
-            self.detect_sigma = v;
+        if let Some(v) = st.detect_sigma.filter(|v| v.is_finite()) {
+            self.detect_sigma = v.clamp(3.0, 15.0);
+        }
+        if let Some(v) = st.analysis_cache {
+            self.use_cache = v;
         }
         if let Some(v) = st.hot_fix {
             self.hot_fix = v;
@@ -1216,8 +1447,8 @@ impl App {
         if let Some(v) = st.normalize {
             self.normalize = v;
         }
-        if let Some(v) = st.thumb_size {
-            self.thumb_size = v;
+        if let Some(v) = st.thumb_size.filter(|v| v.is_finite()) {
+            self.thumb_size = v.clamp(70.0, 240.0);
         }
         if let Some(v) = st.snr_weight {
             self.snr_weight = v;
@@ -1438,6 +1669,7 @@ impl App {
                 dup: false,
                 note: None,
                 note_stacked: false,
+                note_single: false,
                 dist: None,
             });
         }
@@ -1475,7 +1707,9 @@ impl App {
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         if self.busy() || paths.is_empty() {
-            if paths.is_empty() {
+            if !paths.is_empty() {
+                self.status = tr("処理中はフォルダを開けません（■ 中止してから開いてください）", "Cannot open a folder while working (press ■ Cancel first)").into();
+            } else {
                 self.status = tr("FITSファイルが見つかりません (.fit/.fits/.fts)。__MACOSX フォルダはmacの付属情報なので、その外の同名フォルダを開いてください", "No FITS files found (.fit/.fits/.fts). __MACOSX only holds Mac metadata: open the folder of the same name outside it").into();
             }
             return;
@@ -1504,6 +1738,7 @@ impl App {
                 dup: false,
                 note: None,
                 note_stacked: false,
+                note_single: false,
                 dist: None,
             })
             .collect();
@@ -1513,6 +1748,8 @@ impl App {
         self.comet_marks.clear();
         self.comet_results = None;
         self.stack = None;
+        self.cmp = None;
+        self.cmp_rect = None;
         self.stack_view.clear();
         self.stack_view.crop = None;
         self.stack_view.marks.clear();
@@ -1524,6 +1761,7 @@ impl App {
         self.frame_view.clicked = None;
         self.dist_info = None;
         self.analyzed = 0;
+        self.cache_hits = 0;
         self.mosaic_auto_checked = false;
         self.append_mode = false;
         let idx: Vec<usize> = (0..self.frames.len()).collect();
@@ -1542,7 +1780,30 @@ impl App {
         let cancel = self.cancel.clone();
         let choice = self.cfa_sel.choice();
         let sigma = self.detect_sigma;
+        let cache = self.use_cache.then(frame_cache);
         std::thread::spawn(move || {
+            // already analysed frames: from the cache, without reading the pixels
+            let mut paths = paths;
+            if let Some(c) = &cache {
+                let miss: Vec<bool> = paths
+                    .par_iter()
+                    .map(|(i, p)| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return true;
+                        }
+                        match c.get(p, choice, sigma) {
+                            Some(info) => {
+                                let _ = tx.send(Msg::Analyzed(*i, Box::new(Ok(info)), true));
+                                ctx.request_repaint();
+                                false
+                            }
+                            None => true,
+                        }
+                    })
+                    .collect();
+                let mut m = miss.into_iter();
+                paths.retain(|_| m.next().unwrap_or(true));
+            }
             // limit parallelism by frame size (memory)
             // the largest file decides (subs mixed with stacked RGB or drizzle results); the
             // headers are small, reading them all is quick
@@ -1560,21 +1821,28 @@ impl App {
                 .map(|n| n.get())
                 .unwrap_or(4);
             let nthreads = (6_000_000_000usize / per.max(1)).clamp(1, cores);
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(nthreads)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                paths.par_iter().for_each(|(i, p)| {
-                    let i = *i;
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let r = analyze_frame(p, choice, sigma);
-                    let _ = tx.send(Msg::Analyzed(i, Box::new(r)));
-                    ctx.request_repaint();
-                });
-            });
+            let one = |i: usize, p: &PathBuf| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let r = analyze_frame(p, choice, sigma);
+                if let (Some(c), Ok(info)) = (&cache, &r) {
+                    c.put(p, choice, sigma, info);
+                }
+                let _ = tx.send(Msg::Analyzed(i, Box::new(r), false));
+                ctx.request_repaint();
+            };
+            match rayon::ThreadPoolBuilder::new().num_threads(nthreads).build() {
+                Ok(pool) => pool.install(|| paths.par_iter().for_each(|(i, p)| one(*i, p))),
+                Err(e) => {
+                    // no threads to be had: one frame at a time rather than stopping the app
+                    fitstack_core::gpu::log(&format!("analysis thread pool failed ({e}), analysing one frame at a time"));
+                    paths.iter().for_each(|(i, p)| one(*i, p));
+                }
+            }
+            if let Some(c) = &cache {
+                c.prune(CACHE_MAX_BYTES);
+            }
             let _ = tx.send(Msg::AnalyzeDone);
             ctx.request_repaint();
         });
@@ -1849,11 +2117,9 @@ impl App {
         Some([x as f32, y as f32, (x + w) as f32, (y + h) as f32])
     }
 
-    fn start_stack(&mut self, ctx: &egui::Context) {
-        let Some(r) = self.ref_idx else { return };
-        let Some(rf) = self.frames[r].info.clone() else {
-            return;
-        };
+    /// Stack inputs from the included frames: the frames, the level / local matching inputs
+    /// (`with_levels`), the reference position and the filters.
+    fn stack_job(&self, rf: &FrameInfo, with_levels: bool) -> StackJob {
         let frames: Vec<StackFrame> = self
             .frames
             .iter()
@@ -1878,6 +2144,58 @@ impl App {
                 }
             })
             .collect();
+        // frames through the reference filter (mixed IRCUT + LP sessions: stars are taken from these)
+        let rfilt = rf.filter.clone();
+        let filt: Vec<Option<String>> = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .map(|f| f.info.as_ref().and_then(|i| i.filter.clone()))
+            .collect();
+        let mut filters: Vec<Option<String>> = filt.clone();
+        filters.sort();
+        filters.dedup();
+        // reference filter first
+        filters.sort_by_key(|k| if *k == rfilt { 0 } else { 1 });
+        let mixed = filters.len() > 1 && filters[0] == rfilt;
+        let level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)> = if with_levels {
+            self.frames
+                .iter()
+                .filter(|f| f.included())
+                .map(|f| {
+                    (
+                        f.info.clone().unwrap(),
+                        f.align.unwrap().t,
+                        self.frame_gain(f),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let anchor = self
+            .frames
+            .iter()
+            .filter(|f| f.included())
+            .position(|f| Some(&f.path) == self.ref_idx.map(|r| &self.frames[r].path))
+            .unwrap_or(0);
+        StackJob { frames, level_in, anchor, filt, filters, mixed }
+    }
+
+    fn start_stack(&mut self, ctx: &egui::Context) {
+        // one job at a time (the buttons are disabled meanwhile; this guards other callers)
+        if self.busy() {
+            return;
+        }
+        let Some(r) = self.ref_idx else { return };
+        let Some(rf) = self.frames[r].info.clone() else {
+            return;
+        };
+        // level solve (mosaic) and local background matching (always, except comet mode)
+        // (comet mode without a usable nucleus track falls back to a normal stack: match it too)
+        let comet_fallback = self.comet_mode && !self.mosaic && self.comet_track().is_none();
+        let StackJob { frames, level_in, anchor, filt, filters, mixed } =
+            self.stack_job(&rf, self.mosaic || !self.comet_mode || comet_fallback);
         if frames.is_empty() {
             self.status = tr("採用フレームがありません", "No frames are included").into();
             return;
@@ -1902,6 +2220,7 @@ impl App {
             drizzle: self.drizzle,
             canvas: None,
             live: self.live_sink(ctx),
+            cache: None,
         };
         fitstack_core::gpu::log(&format!(
             "stack start: {} frames, live {}",
@@ -1912,25 +2231,39 @@ impl App {
                 LiveMode::Every => "all",
             }
         ));
-        // frames through the reference filter (mixed IRCUT + LP sessions: stars are taken from these)
-        let rfilt = rf.filter.clone();
-        let filt: Vec<Option<String>> = self
-            .frames
-            .iter()
-            .filter(|f| f.included())
-            .map(|f| f.info.as_ref().and_then(|i| i.filter.clone()))
-            .collect();
-        let mut filters: Vec<Option<String>> = filt.clone();
-        filters.sort();
-        filters.dedup();
-        // reference filter first
-        filters.sort_by_key(|k| if *k == rfilt { 0 } else { 1 });
-        let mixed = filters.len() > 1 && filters[0] == rfilt;
         let (subs, exp) = self.included_exposure();
         self.stack_exp = exp;
         self.stack_subs = subs;
         self.stack_filters = filters.iter().flatten().cloned().collect();
         self.stack_drizzle = self.drizzle;
+        // sky position of the output centre (FITS RA/DEC): from the pointings of all included frames
+        self.stack_sky = match (rf.ra, rf.dec) {
+            (Some(ra), Some(dec)) => {
+                let pts: Vec<((f64, f64), (f64, f64))> = self
+                    .frames
+                    .iter()
+                    .filter(|f| f.included())
+                    .filter_map(|f| {
+                        let i = f.info.as_ref()?;
+                        let c = f.align?.t.apply(i.w as f64 / 2.0, i.h as f64 / 2.0);
+                        Some((c, (i.ra?, i.dec?)))
+                    })
+                    .collect();
+                let fit = fit_sky(&pts, (ra, dec), rf.scale_deg);
+                fitstack_core::gpu::log(&match &fit {
+                    Some(f) => format!(
+                        "sky fit: {} pointings, scale {:.2}\"/px, misfit {:.0} px, spread {:.0} px",
+                        pts.len(),
+                        f.scale_deg * 3600.0,
+                        f.resid_px,
+                        f.spread_px
+                    ),
+                    None => format!("sky fit: none ({} pointings), RA/DEC of the reference frame are written", pts.len()),
+                });
+                fit
+            }
+            _ => None,
+        };
         // what the core actually does: kappa-sigma needs sigma clipping on and >= 3 frames
         let mth = if self.sigma_clip && frames.len() >= 3 {
             format!("KAPPA-SIGMA {:.1}", self.kappa)
@@ -1981,33 +2314,7 @@ impl App {
             .collect();
         self.job = Job::Stack;
         self.cancel.store(false, Ordering::Relaxed);
-        // inputs for the global background-level solve (mosaic only)
-        // level solve (mosaic) and local background matching (always, except comet mode)
         let do_levels = self.mosaic;
-        // (comet mode without a usable nucleus track falls back to a normal stack: match it too)
-        let comet_fallback = self.comet_mode && !self.mosaic && self.comet_track().is_none();
-        let level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)> =
-            if self.mosaic || !self.comet_mode || comet_fallback {
-                self.frames
-                    .iter()
-                    .filter(|f| f.included())
-                    .map(|f| {
-                        (
-                            f.info.clone().unwrap(),
-                            f.align.unwrap().t,
-                            self.frame_gain(f),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let anchor = self
-            .frames
-            .iter()
-            .filter(|f| f.included())
-            .position(|f| Some(&f.path) == self.ref_idx.map(|r| &self.frames[r].path))
-            .unwrap_or(0);
         // comet: star-aligned frames with the nucleus masked + nucleus-aligned frames
         let comet = if self.comet_mode && !self.mosaic {
             self.comet_track().map(|tr| {
@@ -2052,7 +2359,7 @@ impl App {
         let ctx = ctx.clone();
         let cancel = self.cancel.clone();
         let neutral = self.neutral_bg;
-        let mut frames = frames;
+        let frames = frames;
         if let Some((stars, cometf)) = comet {
             let ref_bg = opts.ref_bg;
             std::thread::spawn(move || {
@@ -2096,135 +2403,15 @@ impl App {
             });
             return;
         }
+        let job = StackJob { frames, level_in, anchor, filt, filters, mixed };
         std::thread::spawn(move || {
-            if !level_in.is_empty() {
-                // the level solve and local background matching run over all filters together:
-                // tried per filter (0.6.19 review), the merged M42 IRCUT+LP sky came out less flat
-                let items: Vec<LevelInput> = level_in
-                    .iter()
-                    .map(|(i, t, g)| LevelInput {
-                        info: i,
-                        t: *t,
-                        gain: *g,
-                    })
-                    .collect();
-                if do_levels {
-                    let lv = solve_levels(&items, anchor, &|p, m| {
-                        let _ = tx.send(Msg::Progress(p * 0.05, m.to_string()));
-                        ctx.request_repaint();
-                    });
-                    for (f, l) in frames.iter_mut().zip(lv) {
-                        f.level = l;
-                    }
-                }
-                if items.len() == frames.len() {
-                    let lvs: Vec<[[f32; 7]; 3]> = frames.iter().map(|f| f.level).collect();
-                    let wts: Vec<f32> = frames.iter().map(|f| f.weight).collect();
-                    let t0 = std::time::Instant::now();
-                    let corr =
-                        fitstack_core::pipeline::local_normalize(&items, &lvs, &wts, &|p, m| {
-                            let _ = tx.send(Msg::Progress(0.05 + p * 0.01, m.to_string()));
-                            ctx.request_repaint();
-                        });
-                    let mut mx = 0f32;
-                    for (f, c) in frames.iter_mut().zip(corr) {
-                        if let Some(c) = &c {
-                            for ch in 0..3 {
-                                mx = c.v[ch].iter().fold(mx, |a, &b| a.max(b.abs()));
-                            }
-                        }
-                        f.bgcorr = c.map(Arc::new);
-                    }
-                    fitstack_core::gpu::log(&format!(
-                        "local background matching {:.2}s, max correction {:.2e}",
-                        t0.elapsed().as_secs_f64(),
-                        mx
-                    ));
-                }
-            }
-            // mixed filters (IRCUT + LP): each filter is stacked on its own onto one canvas and the
-            // stacks are combined (nebula from all, stars from the reference filter)
-            let res = if mixed {
-                let (cw, ch, c2r) = fitstack_core::pipeline::canvas_for(&frames, &opts);
-                let o2 = StackOpts {
-                    canvas: Some((cw, ch, c2r)),
-                    ..opts
-                };
-                let nf = filters.len() as f32;
-                let mut parts: Vec<(StackResult, f32)> = Vec::new();
-                let mut err = None;
-                for (k, key) in filters.iter().enumerate() {
-                    let sub: Vec<StackFrame> = frames
-                        .iter()
-                        .zip(&filt)
-                        .filter(|(_, f)| *f == key)
-                        .map(|(f, _)| f.clone())
-                        .collect();
-                    let wsum: f32 = sub.iter().map(|f| f.weight).sum();
-                    let name = key
-                        .clone()
-                        .unwrap_or_else(|| tr("フィルターなし", "No filter").into());
-                    match stack(
-                        &sub,
-                        &o2,
-                        &|p, m| {
-                            let _ = tx.send(Msg::Progress(
-                                (k as f32 + p) / nf * 0.97,
-                                format!("{name} {m}"),
-                            ));
-                            ctx.request_repaint();
-                        },
-                        &cancel,
-                    ) {
-                        Ok(r) => parts.push((r, wsum)),
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => {
-                        let _ = tx.send(Msg::Progress(
-                            0.98,
-                            tr(
-                                "フィルター別スタックを合成中…",
-                                "Merging the per-filter stacks…",
-                            )
-                            .into(),
-                        ));
-                        ctx.request_repaint();
-                        let mut it = parts.into_iter();
-                        let (p0, w0) = it.next().unwrap();
-                        let n_all = frames.len();
-                        let mut r =
-                            fitstack_core::pipeline::merge_filter_stacks(p0, w0, it.collect());
-                        r.n_frames = n_all;
-                        fitstack_core::gpu::log(&format!(
-                            "mixed filters: {} per-filter stacks merged",
-                            filters.len()
-                        ));
-                        Ok(r)
-                    }
-                }
-            } else {
-                stack(
-                    &frames,
-                    &opts,
-                    &|p, m| {
-                        let _ = tx.send(Msg::Progress(p, trf!("スタック中 {m}", "Stacking {m}")));
-                        ctx.request_repaint();
-                    },
-                    &cancel,
-                )
+            let send = |p: f32, m: String| {
+                let _ = tx.send(Msg::Progress(p, m));
+                ctx.request_repaint();
             };
-            // background neutralization and the preview are done here, not on the UI thread
-            let res = res.map(|mut r| {
-                if neutral {
-                    let sky = fitstack_core::pipeline::neutralize_background(&mut r);
-                    fitstack_core::gpu::log(&format!("background neutralized: sky {sky:?}"));
-                }
+            let res = run_stack_job(job, opts, do_levels, neutral, &send, &cancel);
+            // the preview is made here, not on the UI thread
+            let res = res.map(|r| {
                 let (rgba, dw, dh) = stack_preview(&r);
                 (r, rgba, dw, dh)
             });
@@ -2234,6 +2421,10 @@ impl App {
     }
 
     fn start_save(&mut self, path: PathBuf, ctx: &egui::Context) {
+        // one job at a time (the buttons are disabled meanwhile; this guards other callers)
+        if self.busy() {
+            return;
+        }
         let Some(res) = self.stack.clone() else {
             return;
         };
@@ -2243,6 +2434,7 @@ impl App {
         };
         let ref_path = self.frames[r].path.clone();
         let stack_filters = self.stack_filters.clone();
+        let stack_sky = self.stack_sky;
         let (stack_strict, stack_note) = (self.stack_strict, self.stack_note.clone());
         // totals of the frames that went into this result (recorded when the stack was started;
         // the selection may have changed since)
@@ -2312,7 +2504,23 @@ impl App {
                     if let Some(d) = &rf.date_obs {
                         extra.push(("DATE-OBS".into(), d.clone(), true));
                     }
-                    if let (Some(ra), Some(dec)) = (rf.ra, rf.dec) {
+                    // RA/DEC of the image centre when the frames tell the orientation (mosaic,
+                    // crop), else the reference pointing as before
+                    let centre = stack_sky.map(|sky| {
+                        let (cx, cy) = match crop_r {
+                            Some((x, y, w, h)) => (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0),
+                            None => (res.w as f64 / 2.0, res.h as f64 / 2.0),
+                        };
+                        let (rx, ry) = res.canvas_to_ref.apply(cx, cy);
+                        sky.radec(rx, ry)
+                    });
+                    if let Some((ra, dec)) = centre {
+                        fitstack_core::gpu::log(&format!(
+                            "save: RA/DEC of the image centre {ra:.4} {dec:.4} (reference pointing {:?} {:?})",
+                            rf.ra, rf.dec
+                        ));
+                    }
+                    if let (Some(ra), Some(dec)) = centre.map(|(a, d)| (Some(a), Some(d))).unwrap_or((rf.ra, rf.dec)) {
                         extra.push(("RA".into(), format!("{ra:.6}"), false));
                         extra.push(("DEC".into(), format!("{dec:.6}"), false));
                     }
@@ -2387,6 +2595,10 @@ impl App {
     }
 
     fn start_search(&mut self, root: PathBuf, ctx: &egui::Context) {
+        // one job at a time (the buttons are disabled meanwhile; this guards other callers)
+        if self.busy() {
+            return;
+        }
         let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_ref()).collect();
         let Some(rf) = self.ref_idx.and_then(|r| self.frames[r].info.as_ref()) else {
             self.status = tr("先にフォルダを読み込んでください", "Load a folder first").into();
@@ -2412,6 +2624,8 @@ impl App {
         };
         let geom = (rf.w, rf.h);
         let want_stacked = rf.n_sub > 1;
+        // by path and by file name: Seestar/DWARF names carry the target and the time, so the same name
+        // elsewhere is a copy of a frame already loaded (an archive folder, say), not another frame
         let mut skip: std::collections::HashSet<PathBuf> =
             self.frames.iter().map(|f| f.path.clone()).collect();
         skip.extend(
@@ -2553,11 +2767,17 @@ impl App {
                     self.progress = p;
                     self.status = s;
                 }
-                Msg::Analyzed(i, r) => {
+                Msg::CompareDone(r) => self.compare_done(ctx, *r),
+                Msg::Analyzed(i, r, hit) => {
                     self.analyzed += 1;
+                    self.cache_hits += hit as usize;
                     let n = self.frames.len();
                     self.progress = self.analyzed as f32 / n as f32;
-                    self.status = trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n);
+                    self.status = if self.cache_hits > 0 {
+                        trf!("解析中 {}/{}（保存済み {}）", "Analyzing {}/{} ({} cached)", self.analyzed, n, self.cache_hits)
+                    } else {
+                        trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n)
+                    };
                     let f = &mut self.frames[i];
                     match *r {
                         Ok(mut info) => {
@@ -2618,7 +2838,6 @@ impl App {
                     }
                     // subs mixed with already-stacked files (e.g. a previous result saved in the same
                     // folder): exclude the stacked ones and pick the reference among the subs
-                    let has_sub = infos.iter().flatten().any(|i| i.n_sub == 1);
                     // times of the subs: a stacked file of the SAME night duplicates them (exclude);
                     // one from another night is independent data and stays in
                     let sub_times: Vec<f64> = infos
@@ -2627,24 +2846,41 @@ impl App {
                         .filter(|i| i.n_sub == 1)
                         .filter_map(frame_time)
                         .collect();
-                    let same_night = |i: &FrameInfo| -> bool {
-                        match frame_time(i) {
-                            Some(t) if !sub_times.is_empty() => {
-                                // DWARF stacks carry the time they were written (often the next day)
-                                let win = if i.is_dwarf
-                                    || fitstack_core::pipeline::is_dwarf(
-                                        None,
-                                        i.instrument.as_deref(),
-                                    ) {
-                                    36.0
-                                } else {
-                                    12.0
-                                };
-                                sub_times.iter().any(|&s| (s - t).abs() < win * 3600.0)
-                            }
-                            _ => true,
+                    // DWARF stacks carry the time they were written (often the next day)
+                    let win = |i: &FrameInfo| -> f64 {
+                        if i.is_dwarf || fitstack_core::pipeline::is_dwarf(None, i.instrument.as_deref()) {
+                            36.0 * 3600.0
+                        } else {
+                            12.0 * 3600.0
                         }
                     };
+                    // a stacked file of the same night as subs duplicates them, unless it is at least
+                    // 10× deeper: then the few subs (Seestar's Stacked_1 of a restarted run) cannot stand
+                    // in for it, so the stack stays and those subs go instead
+                    let dup_stack = |i: &FrameInfo| -> bool {
+                        if i.n_sub <= 1 || sub_times.is_empty() {
+                            return false;
+                        }
+                        match frame_time(i) {
+                            Some(t) => {
+                                let n = sub_times.iter().filter(|&&s| (s - t).abs() < win(i)).count();
+                                n > 0 && (i.n_sub as usize) < 10 * n
+                            }
+                            None => true,
+                        }
+                    };
+                    let kept_stacks: Vec<(f64, f64)> = infos
+                        .iter()
+                        .flatten()
+                        .filter(|i| i.n_sub > 1 && !i.by_fitstack && !dup_stack(i))
+                        .filter_map(|i| frame_time(i).map(|t| (t, win(i))))
+                        .collect();
+                    let stray_sub = |i: &FrameInfo| -> bool {
+                        i.n_sub == 1
+                            && frame_time(i).map(|t| kept_stacks.iter().any(|&(s, w)| (s - t).abs() < w)).unwrap_or(false)
+                    };
+                    let dup: Vec<bool> = infos.iter().map(|i| i.as_ref().map(|i| dup_stack(i)).unwrap_or(false)).collect();
+                    let stray: Vec<bool> = infos.iter().map(|i| i.as_ref().map(|i| stray_sub(i)).unwrap_or(false)).collect();
                     let mut infos = infos;
                     // our own results are made from other files (usually ones in this set):
                     // re-stacking them double counts the subs. Exclude them as long as anything else
@@ -2660,18 +2896,24 @@ impl App {
                             }
                         }
                     }
-                    if has_sub {
+                    {
                         let mut n_ex = 0;
-                        for (f, inf) in self.frames.iter_mut().zip(infos.iter_mut()) {
-                            if inf
-                                .as_ref()
-                                .map(|i| i.n_sub > 1 && same_night(i))
-                                .unwrap_or(false)
-                            {
+                        for (k, (f, inf)) in self.frames.iter_mut().zip(infos.iter_mut()).enumerate() {
+                            if inf.is_none() {
+                                continue;
+                            }
+                            if dup[k] {
                                 f.manual = Manual::Exclude;
                                 f.dup = true;
                                 f.note = Some(tr("スタック済みファイル（同じ夜のサブフレームと重複のため除外）", "Stacked file (excluded: duplicates the subs of the same night)").into());
                                 f.note_stacked = true;
+                                *inf = None;
+                                n_ex += 1;
+                            } else if stray[k] {
+                                f.manual = Manual::Exclude;
+                                f.dup = true;
+                                f.note = Some(tr("単独フレーム（同じ夜のずっと多い枚数のスタック済みファイルがあるため除外）", "Single frame (excluded: a much deeper stacked file of the same night is here)").into());
+                                f.note_single = true;
                                 *inf = None;
                                 n_ex += 1;
                             }
@@ -2680,6 +2922,7 @@ impl App {
                             self.dist_info = None;
                         }
                     }
+                    let has_sub = infos.iter().flatten().any(|i| i.n_sub == 1);
                     let keep = if self.append_mode {
                         self.ref_idx.filter(|&r| infos[r].is_some())
                     } else {
@@ -3061,8 +3304,7 @@ impl App {
         }
         if space {
             if let Some(i) = self.selected.filter(|&i| self.frames[i].dup && self.frames[i].info.is_none()) {
-                let _ = i;
-                self.status = dup_note();
+                self.status = dup_note(self.frames[i].note_single);
             } else if let Some(i) = self.selected {
                 let f = &mut self.frames[i];
                 f.manual = if f.included() {
@@ -3333,7 +3575,9 @@ impl App {
                 continue;
             }
             if f.manual == Manual::Exclude {
-                if f.dup {
+                if f.dup && f.note_single {
+                    bump(&mut counts, tr("重複", "duplicate"), tr("重複(単独フレーム)", "duplicate (single frame)"));
+                } else if f.dup {
                     bump(&mut counts, tr("重複", "duplicate"), tr("重複(スタック済み)", "duplicate (stacked)"));
                 } else {
                     bump(&mut counts, tr("手動", "manual"), tr("手動除外", "excluded by hand"));
@@ -3395,7 +3639,7 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(self.ref_idx.is_some(), egui::Button::new(tr("重なるFITSを探す…", "Find overlapping FITS…")))
+                    .add_enabled(self.ref_idx.is_some() && !self.busy(), egui::Button::new(tr("重なるFITSを探す…", "Find overlapping FITS…")))
                     .on_hover_text(tr("指定フォルダ以下（4階層）から、同じセンサーで撮影範囲が重なるFITSを探す", "Search a folder (4 levels deep) for FITS from the same sensor that overlap this field"))
                     .clicked()
                 {
@@ -3413,16 +3657,16 @@ impl App {
                     }
                 }
                 ui.separator();
-                let can_stack = self.ref_idx.is_some() && self.frames.iter().any(|f| f.included());
+                let can_stack = self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) && !self.busy();
                 if ui.add_enabled(can_stack, primary_button(tr("▶ スタック", "▶ Stack"))).clicked() {
                     self.start_stack(&ctx);
                 }
-                if ui.add_enabled(self.stack.is_some(), outline_button(tr("保存…", "Save…"))).clicked() {
+                if ui.add_enabled(self.stack.is_some() && !self.busy(), outline_button(tr("保存…", "Save…"))).clicked() {
                     #[cfg(windows)]
                     {
                         let mut dlg = rfd::FileDialog::new()
                             .add_filter("FITS (32bit float)", &["fits", "fit"])
-                            .add_filter("TIFF (16bit)", &["tif", "tiff"])
+                            .add_filter(tr("TIFF（16bit 線形、表示のストレッチなし）", "TIFF (16-bit linear, no display stretch)"), &["tif", "tiff"])
                             .set_file_name(self.default_save_name());
                         if !self.folder_text.is_empty() {
                             dlg = dlg.set_directory(&self.folder_text);
@@ -3433,8 +3677,13 @@ impl App {
                     }
                     #[cfg(not(windows))]
                     {
-                        let p = PathBuf::from(&self.folder_text).join(self.default_save_name());
-                        self.start_save(p, &ctx);
+                        // no dialog here: an empty folder box would save into the current directory
+                        if self.folder_text.trim().is_empty() {
+                            self.status = tr("保存先のフォルダが空です（フォルダのパスを入れてください）", "No folder to save into (enter the folder path)").into();
+                        } else {
+                            let p = PathBuf::from(&self.folder_text).join(self.default_save_name());
+                            self.start_save(p, &ctx);
+                        }
                     }
                 }
                 ui.checkbox(&mut self.name_counts, tr("枚数・露出", "Subs & exposure")).on_hover_text(tr(
@@ -3442,7 +3691,7 @@ impl App {
                     "Add \"<subs>_<total exposure>\" to the file name (e.g. SFStacker_IC 1805_20261213_680_11h20min.fits). A drizzle result always gets _drizzle",
                 ));
             });
-            if self.busy() && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
+            if self.busy() && self.job != Job::Save && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
             // UI language at the right end (saved with the settings)
@@ -3470,16 +3719,35 @@ impl App {
         // strictness presets: always visible, the details are in the collapsible section below
         ui.horizontal(|ui| {
             ui.label(tr("判定の厳しさ", "Strictness"));
-            let cur = self.th.which_preset();
+            let all = self.accept_all;
+            let cur = if all { None } else { self.th.which_preset() };
+            if ui
+                .selectable_label(all, tr("全部", "All"))
+                .on_hover_text(tr("自動除外しない：雲・もや・星像などの判定で除外せず、位置合わせできた全フレームをスタック\n（手動の除外と、重複するスタック済みファイルの除外は有効）", "No automatic rejection: stacks every aligned frame, skipping the cloud/haze/star checks\n(manual exclusions and excluded duplicate stacked files still apply)"))
+                .clicked()
+                && !all
+            {
+                self.accept_all = true;
+                self.reevaluate();
+                self.status = tr("自動除外オフ：全フレーム採用", "Automatic rejection off: all frames included").into();
+            }
             let names = [("ゆるい", "Low"), ("標準", "Mid"), ("厳しい", "High"), ("とても厳しい", "Very high")];
             for (l, (ja, en)) in names.iter().enumerate() {
                 if ui.selectable_label(cur == Some(l), tr(ja, en)).clicked() && cur != Some(l) {
+                    self.accept_all = false;
                     self.th = Thresholds::preset(l);
                     self.reevaluate();
                 }
             }
-            if cur.is_none() {
+            if !all && cur.is_none() {
                 ui.label(egui::RichText::new(tr("カスタム", "Custom")).color(pal::AMBER));
+            }
+            if ui
+                .add_enabled(self.ref_idx.is_some(), accent_button(tr("比較…", "Compare…")))
+                .on_hover_text(tr("「全部」と4つの厳しさで、一部の範囲だけをスタックして、ノイズ・星の鋭さ・コントラストを比べる", "Stack a small region with \"All\" and the four strictness levels and compare noise, star sharpness and contrast"))
+                .clicked()
+            {
+                self.cmp_open = true;
             }
         });
         egui::CollapsingHeader::new(tr("判定しきい値（リファレンス比）", "Rejection thresholds (vs reference)")).default_open(false).show(ui, |ui| {
@@ -3514,6 +3782,8 @@ impl App {
                 changed = true;
             }
             if changed {
+                // touching a threshold means judging by the thresholds again
+                self.accept_all = false;
                 self.reevaluate();
             }
         });
@@ -3585,6 +3855,19 @@ impl App {
                     });
                 });
                 ui.add(egui::Slider::new(&mut self.detect_sigma, 3.0..=15.0).text(tr("星検出しきい値(σ)", "Star detection threshold (σ)")));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.use_cache, tr("解析結果を保存（同じファイルは再解析しない）", "Keep analysis results (same files are not analysed again)"))
+                        .on_hover_text(tr(
+                            "一度解析したファイルは、次に開くとき解析を省略します。ファイルが変わった・ベイヤー配列や星検出しきい値を変えた・アプリを更新したときは解析し直します。\n保存先: %LOCALAPPDATA%\\SmartFITSStacker\\cache（最大 4GB、古いものから削除）",
+                            "Files analysed before are not analysed again when opened. They are re-analysed when the file changed, the Bayer pattern or detection threshold changed, or the app was updated.\nStored in %LOCALAPPDATA%\\SmartFITSStacker\\cache (up to 4 GB, oldest removed first)",
+                        ));
+                    if ui.button(tr("削除", "Clear")).on_hover_text(tr("保存した解析結果をすべて削除", "Delete all kept analysis results")).clicked() {
+                        let c = frame_cache();
+                        let (bytes, n) = c.usage();
+                        c.clear();
+                        self.status = trf!("解析結果 {} 件（{:.0} MB）を削除しました", "Deleted {} kept analysis results ({:.0} MB)", n, bytes as f64 / 1e6);
+                    }
+                });
                 if ui.button(tr("この設定で再解析", "Re-analyze with these settings")).clicked() && !self.frames.is_empty() {
                     let paths: Vec<PathBuf> = self.frames.iter().map(|f| f.path.clone()).collect();
                     self.open_paths(paths, &ctx);
@@ -3633,14 +3916,6 @@ impl App {
         }
         if let Some(msg) = self.mixed_filter_note() {
             ui.add(egui::Label::new(egui::RichText::new(msg).color(pal::AMBER)).wrap());
-        }
-        if ui
-            .checkbox(&mut self.accept_all, tr("自動除外しない（全フレーム採用）", "No automatic rejection (include all frames)"))
-            .on_hover_text(tr("雲・もや・星像などの判定で除外せず、位置合わせできた全フレームをスタック\n（手動の除外と、重複するスタック済みファイルの除外は有効）", "Stacks every aligned frame, skipping the cloud/haze/star checks\n(manual exclusions and excluded duplicate stacked files still apply)"))
-            .changed()
-        {
-            self.reevaluate();
-            self.status = if self.accept_all { tr("自動除外オフ：全フレーム採用", "Automatic rejection off: all frames included").into() } else { tr("自動除外オン：しきい値で判定", "Automatic rejection on: judged by the thresholds").into() };
         }
         ui.horizontal(|ui| {
             ui.add(egui::Slider::new(&mut self.thumb_size, 70.0..=240.0).text(tr("サイズ", "Size")));
@@ -3965,6 +4240,8 @@ impl App {
                             } else {
                                 let why = if f.err.is_some() {
                                     tr("読込×", "load×")
+                                } else if f.note.is_some() && f.note_single {
+                                    tr("単独", "single")
                                 } else if f.note.is_some() && f.note_stacked {
                                     tr("スタック済", "stacked")
                                 } else if f.note.is_some() {
@@ -4014,7 +4291,9 @@ impl App {
                         let line1 = format!("#{i} {}", short(&f.name, (ts / 7.0) as usize));
                         let line2 = match &f.info {
                             Some(info) => {
-                                let tag = if !inc && f.note.is_some() && f.note_stacked {
+                                let tag = if !inc && f.note.is_some() && f.note_single {
+                                    tr("単独", "single").to_string()
+                                } else if !inc && f.note.is_some() && f.note_stacked {
                                     tr("スタック済", "stacked").to_string()
                                 } else if !inc && f.note.is_some() {
                                     tr("合成済", "combined").to_string()
@@ -4113,7 +4392,7 @@ impl App {
                     self.start_preview(i, &ctx);
                 }
                 1 => self.set_reference(i, &ctx),
-                2 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(),
+                2 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(self.frames[i].note_single),
                 2 => {
                     self.frames[i].manual = Manual::Include;
                     self.frames[i].note = None;
@@ -4123,7 +4402,7 @@ impl App {
                     self.frames[i].manual = Manual::Auto;
                     self.frames[i].note = None;
                 }
-                5 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(),
+                5 if self.frames[i].dup && self.frames[i].info.is_none() => self.status = dup_note(self.frames[i].note_single),
                 5 => {
                     let f = &mut self.frames[i];
                     f.manual = if f.included() {
@@ -4592,6 +4871,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        // closing while a file is written would leave its temporary file behind: wait for the save
+        if self.job == Job::Save && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = tr("保存中です。終わってから閉じてください", "Saving: close the window when it is done").into();
+        }
         self.handle_keys(&ctx);
         // settings are compared (JSON) at most once a second, and once more on exit
         if self.settings_checked.elapsed().as_secs_f32() >= 1.0 {
@@ -4599,6 +4883,7 @@ impl eframe::App for App {
             self.save_settings_if_changed();
         }
         self.found_window(&ctx);
+        self.compare_window(&ctx);
         // drag & drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -4746,7 +5031,21 @@ unsafe impl std::alloc::GlobalAlloc for LoggingAlloc {
 #[global_allocator]
 static ALLOC: LoggingAlloc = LoggingAlloc;
 
+/// Switches for the test harness and debugging that change the processing. A variable left in the
+/// environment for something else must not change a stack, so the app ignores them unless
+/// SFS_DEBUG=1 (examples/run reads them as before).
+const DEBUG_ENV: &[&str] = &[
+    "STRIPROWS", "ALIGNDBG", "DISTDBG", "MOSAICEVAL", "MOSAICCAP", "LEVELTILEPAR", "LEVELOBS", "LEVELCAP",
+    "FS_ONE_NIGHT", "FS_LEVEL_TERMS", "FS_GAIN", "FITSTACK_ADD",
+];
+
 fn main() -> eframe::Result {
+    // before any thread starts (removing variables is only sound then)
+    if std::env::var("SFS_DEBUG").map_or(true, |v| v != "1") {
+        for k in DEBUG_ENV {
+            std::env::remove_var(k);
+        }
+    }
     migrate_old_settings();
     fitstack_core::i18n::set_english(initial_english());
     let opts = eframe::NativeOptions {

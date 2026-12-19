@@ -10,6 +10,8 @@ A free FITS stacking app for smart telescopes (ZWO Seestar, DWARF / DRACO). Wind
 
 - **Automatic sub rejection** – frames with clouds, haze, trailed stars, bad focus, high noise or few stars are compared with a reference frame and rejected. Thresholds can be adjusted and every decision is shown on the thumbnail (with the reason), so you can override it.
 - **Reference frame chosen automatically** from star count and sharpness.
+- **Compare strictness levels** – stacks a small region with "All" and the four presets (each frame read once) and compares object/noise, star sharpness, contrast and background flatness, with a recommendation.
+- **Analysis results are kept**, so a folder opened again loads at once.
 - **Mosaics** – panels are aligned and joined automatically; clouds are also checked across overlapping panels.
 - **Several nights and pre-stacked files** – Seestar, DWARF and AstroWizard stacks are recognised and weighted by their sub count; duplicates of the same night are skipped.
 - **Find overlapping FITS** across folders.
@@ -52,6 +54,8 @@ Developed with the help of Claude (Anthropic).
 スマート望遠鏡（Seestar、DWARF）で撮った FITS をまとめて選別・スタックする無料ソフトです。Windows 用、exe ひとつで動き、インストールは不要です。
 
 - 雲・もや・星像の流れ・ピンぼけのフレームを、リファレンスと比べて自動で除外（理由をサムネイルに表示、手動で切り替え可）
+- 判定の厳しさの比較（5通りを一部の範囲だけスタックして、ノイズ・星の鋭さ・コントラスト・背景のむらとおすすめを表示）
+- 解析結果の保存（同じフォルダを開き直すとすぐ読み込み）
 - モザイク、複数の夜やスタック済みファイルの合成、重なる FITS の検索
 - レンズ歪み補正、彗星モード、ドリズル2倍、GPU スタック、スタック中の途中経過表示
 

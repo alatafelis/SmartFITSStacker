@@ -144,7 +144,7 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
         8 | 16 | 32 | -32 | -64 => (bitpix.unsigned_abs() / 8) as usize,
         _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
     };
-    let n = w * h * planes;
+    let n = w.checked_mul(h).and_then(|x| x.checked_mul(planes)).ok_or(crate::i18n::tr("画像サイズが大きすぎます", "Image too large"))?;
     let bytes = n.checked_mul(bpp).ok_or(crate::i18n::tr("画像サイズが大きすぎます", "Image too large"))?;
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
     if (bytes as u64) > file_len {
@@ -152,41 +152,34 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     }
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
-    let mut raw = vec![0u8; bytes];
+    // a huge (but complete) file must end in an error, not an aborting allocation
+    let mut raw = crate::sysmem::try_vec(bytes, 0u8)?;
     f.read_exact(&mut raw).map_err(|e| crate::trf!("画像データ読込失敗: {}", "Could not read the image data: {}", e))?;
 
     // Normalization to ~[0,1]
-    let data: Vec<f32> = match bitpix {
-        8 => raw.iter().map(|&b| ((b as f64 * bscale + bzero) / 255.0) as f32).collect(),
+    let mut data: Vec<f32> = Vec::new();
+    data.try_reserve_exact(n).map_err(|_| {
+        crate::trf!("メモリが足りません（{:.1} GB を確保できませんでした）", "Out of memory (could not allocate {:.1} GB)", (n * 4) as f64 / 1e9)
+    })?;
+    match bitpix {
+        8 => data.extend(raw.iter().map(|&b| ((b as f64 * bscale + bzero) / 255.0) as f32)),
         16 => {
             // unsigned 16 if BZERO=32768, otherwise signed
             let (off, range) = if (bzero - 32768.0).abs() < 0.5 { (0.0, 65535.0) } else { (0.0, 32767.0) };
-            raw.chunks_exact(2)
-                .map(|c| {
-                    let v = i16::from_be_bytes([c[0], c[1]]) as f64 * bscale + bzero;
-                    ((v + off) / range) as f32
-                })
-                .collect()
+            data.extend(raw.chunks_exact(2).map(|c| {
+                let v = i16::from_be_bytes([c[0], c[1]]) as f64 * bscale + bzero;
+                ((v + off) / range) as f32
+            }))
         }
         32 => {
             let range = if (bzero - 2147483648.0).abs() < 1.0 { 4294967295.0 } else { 2147483647.0 };
-            raw.chunks_exact(4)
-                .map(|c| ((i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) / range) as f32)
-                .collect()
+            data.extend(raw.chunks_exact(4).map(|c| ((i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) / range) as f32))
         }
-        -32 => raw
-            .chunks_exact(4)
-            .map(|c| (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) as f32)
-            .collect(),
-        -64 => raw
-            .chunks_exact(8)
-            .map(|c| {
-                (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32
-            })
-            .collect(),
+        -32 => data.extend(raw.chunks_exact(4).map(|c| (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) as f32)),
+        -64 => data.extend(raw.chunks_exact(8).map(|c| (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32)),
         _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
-    };
-    let mut data = data;
+    }
+    drop(raw);
     if bitpix < 0 {
         // Float data: if it looks like 0..65535 ADU, rescale.
         let mut mx = 0f32;

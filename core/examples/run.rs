@@ -149,6 +149,23 @@ fn main() {
     eprintln!("hot pixels: {}", hot.len());
     let rf = frames[r].as_ref().unwrap();
     let _ = REF_EXP.set(rf.exptime);
+    // SKYFIT: reference px -> sky from the header pointings (FITS RA/DEC of the output centre)
+    if std::env::var("SKYFIT").is_ok() {
+        let pts: Vec<((f64, f64), (f64, f64))> = (0..frames.len())
+            .filter(|&i| v[i].ok)
+            .filter_map(|i| {
+                let f = frames[i].as_ref()?;
+                Some((al[i]?.t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0), (f.ra?, f.dec?)))
+            })
+            .collect();
+        match (rf.ra, rf.dec) {
+            (Some(ra), Some(dec)) => match fit_sky(&pts, (ra, dec), rf.scale_deg) {
+                Some(f) => println!("SKYFIT {} pts: scale {:.3}\"/px misfit {:.1} px spread {:.0} px; ref centre -> {:?} (header {ra:.5} {dec:.5})", pts.len(), f.scale_deg * 3600.0, f.resid_px, f.spread_px, f.radec(rf.w as f64 / 2.0, rf.h as f64 / 2.0)),
+                None => println!("SKYFIT {} pts: none", pts.len()),
+            },
+            _ => println!("SKYFIT: no RA/DEC"),
+        }
+    }
     // PICK=1,5,9: stack exactly these frames (indices as in the log); FORCEALL: every aligned frame
     let picked: Option<Vec<usize>> = std::env::var("PICK").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     let pick = |i: usize| match &picked {
@@ -249,6 +266,7 @@ fn main() {
         drizzle: a.iter().any(|s| s == "drizzle"),
         gpu: a.iter().any(|s| s == "gpu"),
         canvas: None,
+        cache: None,
         // LIVE=<seconds>: live view like the app (stretch each image); LIVEDUMP=<dir>: save them
         live: std::env::var("LIVE").ok().and_then(|v| v.parse::<f64>().ok()).map(|interval| {
             let n = std::sync::atomic::AtomicUsize::new(0);
@@ -271,6 +289,23 @@ fn main() {
                 }),
             })
         }),
+    };
+    // REGION=x0,y0,side (reference px): stack only that square on the CPU (strictness comparison);
+    // CACHE=1 reads each frame once into a region cache first (must give the same pixels)
+    let o = match std::env::var("REGION").ok().map(|q| q.split(',').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<_>>()) {
+        Some(q) => {
+            let s = if o.debayer == DebayerMode::SuperPixel { 2.0 } else { 1.0 };
+            let (cw, ch, c2r) = fitstack_core::compare::region_canvas((q[0], q[1], q[2] as usize), s);
+            let mut o = StackOpts { canvas: Some((cw, ch, c2r)), gpu: false, drizzle: false, ..o };
+            if std::env::var("CACHE").is_ok() {
+                let t = Instant::now();
+                let (c, _) = fitstack_core::compare::build_cache(&sf, &o, cw, ch, c2r, 0, &|_, _| {}, &cancel).unwrap();
+                eprintln!("region cache: {} frames, {:.1} MB, {:.2}s", c.len(), c.bytes() as f64 / 1e6, t.elapsed().as_secs_f64());
+                o.cache = Some(std::sync::Arc::new(c));
+            }
+            o
+        }
+        None => o,
     };
     let t0 = Instant::now();
     let last = std::sync::Mutex::new(-1i32);

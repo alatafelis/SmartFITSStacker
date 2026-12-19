@@ -147,7 +147,7 @@ fn fit_affine(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<Affine> {
 /// all 9061 pairs 0.782 px with all, 0.784 with 32, 0.789 with 16 partners.
 pub const PARTNERS: usize = 24;
 
-pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<AlignResult>]) {
+pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<AlignResult>], cancel: &std::sync::atomic::AtomicBool) {
     let t0 = std::time::Instant::now();
     let idx: Vec<usize> = (0..frames.len()).filter(|&i| res[i].is_some() && frames[i].as_ref().is_some_and(|f| f.stars.len() >= 20)).collect();
     let Some(r) = idx.iter().position(|&i| i == ref_idx) else { return };
@@ -186,7 +186,8 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
     // hundreds of stars.
     let all_cand: Vec<(usize, usize)> = if std::env::var("MOSAICEVAL").is_ok() { cand.iter().map(|&(a, b, _)| (a, b)).collect() } else { Vec::new() };
     let t_init = t.clone();
-    let cap: usize = std::env::var("MOSAICCAP").ok().and_then(|v| v.parse().ok()).unwrap_or(PARTNERS);
+    // 0 = all; otherwise at least 2 (the spread over the overlap range divides by cap - 1)
+    let cap: usize = std::env::var("MOSAICCAP").ok().and_then(|v| v.parse().ok()).map(|c: usize| if c == 0 { 0 } else { c.max(2) }).unwrap_or(PARTNERS);
     let cand: Vec<(usize, usize)> = if cap == 0 {
         cand.into_iter().map(|(a, b, _)| (a, b)).collect()
     } else {
@@ -201,7 +202,7 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
                 keep.extend(p.iter().map(|&(_, b)| (a.min(b), a.max(b))));
                 continue;
             }
-            p.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+            p.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
             for k in 0..cap {
                 let b = p[k * (p.len() - 1) / (cap - 1)].1;
                 keep.insert((a.min(b), a.max(b)));
@@ -230,13 +231,19 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
     }
     // Gauss-Seidel: refit each frame's affine onto where its partners put the same stars
     for sweep in 0..300 {
+        // cancelled: keep the transforms as they were
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut moved = 0.0f64;
         for k in 0..idx.len() {
             if k == r || links[k].len() < 12 {
                 continue;
             }
             let (src, dst): (Vec<(f64, f64)>, Vec<(f64, f64)>) = links[k].iter().map(|&(p, j, q)| (p, t[j].apply(q.0, q.1))).unzip();
-            if let Some(n) = fit_affine(&src, &dst) {
+            // a refit may move and turn a frame a little, never rescale it: a near-degenerate star
+            // set must not give a (nearly) singular transform, whose inverse the stacking needs
+            if let Some(n) = fit_affine(&src, &dst).filter(|n| (0.9..=1.1).contains(&(n.scale() / t[k].scale()))) {
                 let f = frames[idx[k]].as_ref().unwrap();
                 let c = (f.w as f64 / 2.0, f.h as f64 / 2.0);
                 let (a, b) = (t[k].apply(c.0, c.1), n.apply(c.0, c.1));
@@ -259,7 +266,7 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
             })
             .collect();
         let mut per: Vec<f64> = all.iter().map(|p| pair_rms(std::slice::from_ref(p), &t)).collect();
-        per.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        per.sort_by(|a, b| a.total_cmp(b));
         crate::gpu::log(&format!(
             "mosaic eval: all {} pairs rms {:.3} px, worst pair {:.3}, p99 {:.3}",
             all.len(),

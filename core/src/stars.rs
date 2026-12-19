@@ -75,8 +75,10 @@ impl BgMap {
                 grid[gy * gw + gx] = median_of(&mut v);
             }
         }
-        let mut sig: Vec<f32> = cells.iter().map(|c| c.1).collect();
-        let noise = median_of(&mut sig);
+        // cells without data (the empty part of a mosaic or a cropped stack: all one value) have no
+        // noise; counting them would pull the noise to 0 and every noise speck would become a star
+        let mut sig: Vec<f32> = cells.iter().map(|c| c.1).filter(|&s| s > 0.0).collect();
+        let noise = if sig.is_empty() { 0.0 } else { median_of(&mut sig) };
         (BgMap { gw, gh, tile, grid }, noise)
     }
 
@@ -219,7 +221,7 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
     };
 
     let mut stars: Vec<Star> = peaks.par_iter().filter_map(|&(x, y)| measure(x, y)).collect();
-    stars.sort_by(|a, b| b.flux.partial_cmp(&a.flux).unwrap_or(std::cmp::Ordering::Equal));
+    stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));
     // dedupe (two peaks converging to same centroid)
     let mut kept: Vec<Star> = Vec::with_capacity(stars.len());
     let cell = 4.0f64;
@@ -227,8 +229,8 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
     let gh = (h as f64 / cell).ceil() as usize + 1;
     let mut occ = vec![false; gw * gh];
     for s in stars {
-        let gx = (s.x / cell) as usize;
-        let gy = (s.y / cell) as usize;
+        let gx = ((s.x / cell) as usize).min(gw - 1);
+        let gy = ((s.y / cell) as usize).min(gh - 1);
         let mut dup = false;
         'o: for yy in gy.saturating_sub(1)..=(gy + 1).min(gh - 1) {
             for xx in gx.saturating_sub(1)..=(gx + 1).min(gw - 1) {

@@ -39,7 +39,7 @@ fn phi_full(u: f64, v: f64) -> [f64; 10] {
 fn solve(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>> {
     // Gaussian elimination with partial pivoting
     for c in 0..n {
-        let p = (c..n).max_by(|&i, &j| a[i * n + c].abs().partial_cmp(&a[j * n + c].abs()).unwrap())?;
+        let p = (c..n).max_by(|&i, &j| a[i * n + c].abs().total_cmp(&a[j * n + c].abs()))?;
         if a[p * n + c].abs() < 1e-14 {
             return None;
         }

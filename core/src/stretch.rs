@@ -25,7 +25,13 @@ pub fn auto_stf(data: &[f32], n: usize, planes: usize, linked: bool, target: f32
     let step = (n / 200_000).max(1);
     let mut st = [(0f32, 0f32); 3];
     for c in 0..planes.min(3) {
-        st[c] = robust_stats(data[c * n..(c + 1) * n].iter().step_by(step).copied());
+        // exact zeros are no data (the empty part of a mosaic, rotated borders): they would put the
+        // median at 0 and turn the whole image white
+        let ch = &data[c * n..(c + 1) * n];
+        st[c] = robust_stats(ch.iter().step_by(step).copied().filter(|&v| v != 0.0));
+        if st[c] == (0.0, 0.0) {
+            st[c] = robust_stats(ch.iter().step_by(step).copied());
+        }
     }
     if planes == 1 {
         st[1] = st[0];
@@ -83,13 +89,15 @@ pub fn downsample(data: &[f32], w: usize, h: usize, planes: usize, max_dim: usiz
         let oy = row_i % oh;
         let src = &data[c * n..(c + 1) * n];
         for ox in 0..ow {
-            let mut s = 0f32;
+            let (mut s, mut k) = (0f32, 0usize);
             for yy in oy * f..(oy * f + f).min(h) {
                 for xx in ox * f..(ox * f + f).min(w) {
                     s += src[yy * w + xx];
+                    k += 1;
                 }
             }
-            row[ox] = s / (f * f) as f32;
+            // blocks are whole except in an image smaller than the factor
+            row[ox] = s / k.max(1) as f32;
         }
     });
     (out, ow, oh)
