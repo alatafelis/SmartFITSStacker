@@ -3,6 +3,7 @@
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use fitstack_core::align::AlignResult;
+use fitstack_core::cache::FrameCache;
 use fitstack_core::cfa::Cfa;
 use fitstack_core::i18n::tr;
 use fitstack_core::pipeline::*;
@@ -65,7 +66,8 @@ fn stack_preview(res: &StackResult) -> (Vec<u8>, usize, usize) {
 
 enum Msg {
     Progress(f32, String),
-    Analyzed(usize, Box<Result<FrameInfo, String>>),
+    /// frame index, result, whether it came from the analysis cache
+    Analyzed(usize, Box<Result<FrameInfo, String>>, bool),
     AnalyzeDone,
     Aligned(
         Vec<Option<AlignResult>>,
@@ -560,6 +562,10 @@ struct App {
     hot_map: Arc<Vec<u32>>,
     show_only_rejected: bool,
     analyzed: usize,
+    /// frames of the current analysis taken from the cache
+    cache_hits: usize,
+    /// keep analysis results on disk (re-opening a folder skips the analysis)
+    use_cache: bool,
     save_name: String,
     mosaic_auto_checked: bool,
     scroll_to_sel: bool,
@@ -627,6 +633,7 @@ struct Settings {
     cfa: Option<String>,
     detect_sigma: Option<f32>,
     hot_fix: Option<bool>,
+    analysis_cache: Option<bool>,
     distortion: Option<bool>,
     low_memory: Option<bool>,
     gpu: Option<bool>,
@@ -671,6 +678,26 @@ fn dup_note() -> String {
 
 fn settings_path() -> PathBuf {
     config_base().join(APP_DIR).join("settings.json")
+}
+
+/// Folder of the analysis cache: %LOCALAPPDATA%\\SmartFITSStacker\\cache (not roamed), else
+/// $XDG_CACHE_HOME or ~/.cache.
+fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(config_base)
+        .join(APP_DIR)
+        .join("cache")
+}
+
+/// Analysis cache limit; the least recently used entries are deleted beyond it.
+const CACHE_MAX_BYTES: u64 = 4 << 30;
+
+/// Entries are valid only for this build of the analysis code (version + hash of core/src).
+fn frame_cache() -> FrameCache {
+    FrameCache::new(cache_dir(), concat!(env!("CARGO_PKG_VERSION"), "-", env!("SFS_CORE_HASH")))
 }
 
 /// The app was called FitStack up to 0.6.26: carry its settings over once (the old folder is kept).
@@ -995,6 +1022,8 @@ impl App {
             hot_map: Arc::new(Vec::new()),
             show_only_rejected: false,
             analyzed: 0,
+            cache_hits: 0,
+            use_cache: true,
             save_name: String::new(),
             mosaic_auto_checked: false,
             scroll_to_sel: false,
@@ -1086,6 +1115,7 @@ impl App {
             cfa: Some(self.cfa_sel.key().into()),
             detect_sigma: Some(self.detect_sigma),
             hot_fix: Some(self.hot_fix),
+            analysis_cache: Some(self.use_cache),
             distortion: Some(self.distortion_on),
             low_memory: Some(self.low_memory),
             gpu: Some(self.use_gpu),
@@ -1196,6 +1226,9 @@ impl App {
         }
         if let Some(v) = st.detect_sigma {
             self.detect_sigma = v;
+        }
+        if let Some(v) = st.analysis_cache {
+            self.use_cache = v;
         }
         if let Some(v) = st.hot_fix {
             self.hot_fix = v;
@@ -1524,6 +1557,7 @@ impl App {
         self.frame_view.clicked = None;
         self.dist_info = None;
         self.analyzed = 0;
+        self.cache_hits = 0;
         self.mosaic_auto_checked = false;
         self.append_mode = false;
         let idx: Vec<usize> = (0..self.frames.len()).collect();
@@ -1542,7 +1576,30 @@ impl App {
         let cancel = self.cancel.clone();
         let choice = self.cfa_sel.choice();
         let sigma = self.detect_sigma;
+        let cache = self.use_cache.then(frame_cache);
         std::thread::spawn(move || {
+            // already analysed frames: from the cache, without reading the pixels
+            let mut paths = paths;
+            if let Some(c) = &cache {
+                let miss: Vec<bool> = paths
+                    .par_iter()
+                    .map(|(i, p)| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return true;
+                        }
+                        match c.get(p, choice, sigma) {
+                            Some(info) => {
+                                let _ = tx.send(Msg::Analyzed(*i, Box::new(Ok(info)), true));
+                                ctx.request_repaint();
+                                false
+                            }
+                            None => true,
+                        }
+                    })
+                    .collect();
+                let mut m = miss.into_iter();
+                paths.retain(|_| m.next().unwrap_or(true));
+            }
             // limit parallelism by frame size (memory)
             // the largest file decides (subs mixed with stacked RGB or drizzle results); the
             // headers are small, reading them all is quick
@@ -1571,10 +1628,16 @@ impl App {
                         return;
                     }
                     let r = analyze_frame(p, choice, sigma);
-                    let _ = tx.send(Msg::Analyzed(i, Box::new(r)));
+                    if let (Some(c), Ok(info)) = (&cache, &r) {
+                        c.put(p, choice, sigma, info);
+                    }
+                    let _ = tx.send(Msg::Analyzed(i, Box::new(r), false));
                     ctx.request_repaint();
                 });
             });
+            if let Some(c) = &cache {
+                c.prune(CACHE_MAX_BYTES);
+            }
             let _ = tx.send(Msg::AnalyzeDone);
             ctx.request_repaint();
         });
@@ -2553,11 +2616,16 @@ impl App {
                     self.progress = p;
                     self.status = s;
                 }
-                Msg::Analyzed(i, r) => {
+                Msg::Analyzed(i, r, hit) => {
                     self.analyzed += 1;
+                    self.cache_hits += hit as usize;
                     let n = self.frames.len();
                     self.progress = self.analyzed as f32 / n as f32;
-                    self.status = trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n);
+                    self.status = if self.cache_hits > 0 {
+                        trf!("解析中 {}/{}（保存済み {}）", "Analyzing {}/{} ({} cached)", self.analyzed, n, self.cache_hits)
+                    } else {
+                        trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n)
+                    };
                     let f = &mut self.frames[i];
                     match *r {
                         Ok(mut info) => {
@@ -3585,6 +3653,19 @@ impl App {
                     });
                 });
                 ui.add(egui::Slider::new(&mut self.detect_sigma, 3.0..=15.0).text(tr("星検出しきい値(σ)", "Star detection threshold (σ)")));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.use_cache, tr("解析結果を保存（同じファイルは再解析しない）", "Keep analysis results (same files are not analysed again)"))
+                        .on_hover_text(tr(
+                            "一度解析したファイルは、次に開くとき解析を省略します。ファイルが変わった・ベイヤー配列や星検出しきい値を変えた・アプリを更新したときは解析し直します。\n保存先: %LOCALAPPDATA%\\SmartFITSStacker\\cache（最大 4GB、古いものから削除）",
+                            "Files analysed before are not analysed again when opened. They are re-analysed when the file changed, the Bayer pattern or detection threshold changed, or the app was updated.\nStored in %LOCALAPPDATA%\\SmartFITSStacker\\cache (up to 4 GB, oldest removed first)",
+                        ));
+                    if ui.button(tr("削除", "Clear")).on_hover_text(tr("保存した解析結果をすべて削除", "Delete all kept analysis results")).clicked() {
+                        let c = frame_cache();
+                        let (bytes, n) = c.usage();
+                        c.clear();
+                        self.status = trf!("解析結果 {} 件（{:.0} MB）を削除しました", "Deleted {} kept analysis results ({:.0} MB)", n, bytes as f64 / 1e6);
+                    }
+                });
                 if ui.button(tr("この設定で再解析", "Re-analyze with these settings")).clicked() && !self.frames.is_empty() {
                     let paths: Vec<PathBuf> = self.frames.iter().map(|f| f.path.clone()).collect();
                     self.open_paths(paths, &ctx);
