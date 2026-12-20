@@ -29,9 +29,10 @@ enum Manual {
 struct FrameEntry {
     path: PathBuf,
     name: String,
-    info: Option<FrameInfo>,
+    info: Option<Arc<FrameInfo>>,
     err: Option<String>,
-    thumb: Vec<f32>,
+    /// shared with the worker that re-stretches the thumbnails
+    thumb: Arc<Vec<f32>>,
     tw: usize,
     th: usize,
     tex: Option<TextureHandle>,
@@ -67,7 +68,7 @@ struct StackJob {
     frames: Vec<StackFrame>,
     /// info, alignment and gain of each frame for the level solve and local background matching
     /// (empty: neither, e.g. comet mode)
-    level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)>,
+    level_in: Vec<(Arc<FrameInfo>, fitstack_core::align::Affine, f32)>,
     /// index of the reference frame in `frames` (level solve anchor)
     anchor: usize,
     /// filter of each frame, the filters (reference first), and whether they are mixed
@@ -99,9 +100,17 @@ fn run_stack_job(
             })
             .collect();
         if do_levels {
-            let lv = solve_levels(&items, anchor, &|p, m| {
-                send(p * 0.05, m.to_string());
-            });
+            let lv = solve_levels(
+                &items,
+                anchor,
+                &|p, m| {
+                    send(p * 0.05, m.to_string());
+                },
+                &|| cancel.load(Ordering::Relaxed),
+            );
+            if cancel.load(Ordering::Relaxed) {
+                return Err(fitstack_core::i18n::cancelled());
+            }
             for (f, l) in frames.iter_mut().zip(lv) {
                 f.level = l;
             }
@@ -226,13 +235,21 @@ enum Msg {
     /// frame index, result, whether it came from the analysis cache
     Analyzed(usize, Box<Result<FrameInfo, String>>, bool),
     AnalyzeDone,
+    /// alignments, distortion models, distortion note, verdicts (worked out in the same thread)
     Aligned(
         Vec<Option<AlignResult>>,
         Vec<Option<Arc<fitstack_core::distortion::Distortion>>>,
         Option<String>,
+        Vec<Verdict>,
     ),
+    /// background re-evaluation finished (request number, verdicts)
+    Evaluated(u64, Vec<Verdict>),
+    /// re-stretched thumbnails (request number, frame index and image)
+    Thumbs(u64, Vec<(usize, egui::ColorImage)>),
     /// result + preview (RGBA, w, h), both prepared in the worker
     StackDone(Box<Result<(StackResult, Vec<u8>, usize, usize), String>>),
+    /// strictness comparison: the verdicts of the five choices (None: cancelled)
+    CompareVerdicts(Option<Vec<Vec<Verdict>>>),
     /// strictness comparison finished
     CompareDone(Box<Result<compare_ui::CmpOut, String>>),
     Preview(usize, PathBuf, Vec<u8>, usize, usize),
@@ -252,7 +269,7 @@ enum View {
     Frame,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Job {
     None,
     Analyze,
@@ -724,6 +741,16 @@ struct App {
     analyzed: usize,
     /// frames of the current analysis taken from the cache
     cache_hits: usize,
+    /// when the last frame was drawn (a long gap while working = the UI thread was blocked)
+    last_frame: std::time::Instant,
+    /// background re-evaluation: request number, one running, settings changed meanwhile
+    eval_gen: u64,
+    eval_running: bool,
+    eval_dirty: bool,
+    /// thumbnail re-stretch request number (results of older requests are dropped)
+    thumbs_gen: u64,
+    /// for workers started from code without a context at hand (repaint when done)
+    ctx: egui::Context,
     /// keep analysis results on disk (re-opening a folder skips the analysis)
     use_cache: bool,
     save_name: String,
@@ -997,9 +1024,11 @@ fn area_resample(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8
     }
     let tx = taps(w, ow);
     let ty = taps(h, oh);
+    // single-threaded on purpose: this runs on the UI thread, and the shared thread pool may be
+    // busy with a CPU stack, which left the window waiting a second at a time for its turn
     // horizontal pass
     let mut mid = vec![0f32; ow * h * 4];
-    mid.par_chunks_mut(ow * 4).enumerate().for_each(|(y, row)| {
+    mid.chunks_mut(ow * 4).enumerate().for_each(|(y, row)| {
         let s = &src[y * w * 4..(y + 1) * w * 4];
         for (ox, t) in tx.iter().enumerate() {
             let mut acc = [0f32; 4];
@@ -1013,7 +1042,7 @@ fn area_resample(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8
     });
     // vertical pass
     let mut out = vec![0u8; ow * oh * 4];
-    out.par_chunks_mut(ow * 4).enumerate().for_each(|(oy, row)| {
+    out.chunks_mut(ow * 4).enumerate().for_each(|(oy, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let mut acc = 0f32;
             for &(i, wgt) in &ty[oy] {
@@ -1204,6 +1233,12 @@ impl App {
             show_only_rejected: false,
             analyzed: 0,
             cache_hits: 0,
+            last_frame: std::time::Instant::now(),
+            eval_gen: 0,
+            eval_running: false,
+            eval_dirty: false,
+            thumbs_gen: 0,
+            ctx: cc.egui_ctx.clone(),
             use_cache: true,
             save_name: String::new(),
             mosaic_auto_checked: false,
@@ -1659,7 +1694,7 @@ impl App {
                 path: p,
                 info: None,
                 err: None,
-                thumb: Vec::new(),
+                thumb: Arc::default(),
                 tw: 0,
                 th: 0,
                 tex: None,
@@ -1718,6 +1753,11 @@ impl App {
             self.folder_text = d.display().to_string();
             self.save_name = d.join("SFStacker_result.fits").display().to_string();
         }
+        // verdicts and thumbnails still being worked out belong to the old set
+        self.thumbs_gen += 1;
+        self.eval_gen += 1;
+        self.eval_running = false;
+        self.eval_dirty = false;
         self.frames = paths
             .iter()
             .map(|p| FrameEntry {
@@ -1728,7 +1768,7 @@ impl App {
                     .unwrap_or_default(),
                 info: None,
                 err: None,
-                thumb: Vec::new(),
+                thumb: Arc::default(),
                 tw: 0,
                 th: 0,
                 tex: None,
@@ -1849,7 +1889,7 @@ impl App {
     }
 
     fn infos(&self) -> Vec<Option<FrameInfo>> {
-        self.frames.iter().map(|f| f.info.clone()).collect()
+        self.frames.iter().map(|f| f.info.as_deref().cloned()).collect()
     }
 
     fn start_align(&mut self, ctx: &egui::Context) {
@@ -1857,13 +1897,21 @@ impl App {
         self.job = Job::Align;
         self.cancel.store(false, Ordering::Relaxed);
         self.status = tr("位置合わせ中…", "Aligning…").into();
-        let infos = self.infos();
+        let shared: Vec<Option<Arc<FrameInfo>>> = self.frames.iter().map(|f| f.info.clone()).collect();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let cancel = self.cancel.clone();
         let mosaic = self.mosaic;
         let dist_on = self.distortion_on;
+        let th = self.th.clone();
+        // a re-evaluation still running would bring verdicts for the old alignment
+        self.eval_gen += 1;
+        self.eval_running = false;
+        self.eval_dirty = false;
         std::thread::spawn(move || {
+            // the aligner takes owned infos: copied here, off the UI thread
+            let infos: Vec<Option<FrameInfo>> = shared.iter().map(|f| f.as_deref().cloned()).collect();
+            drop(shared);
             let n = infos.len();
             let res = align_all(
                 &infos,
@@ -1899,16 +1947,46 @@ impl App {
                     dists = rf.per_frame;
                 }
             }
-            let _ = tx.send(Msg::Aligned(res, dists, info));
+            // the verdicts too: evaluating takes seconds for a thousand frames
+            let verdicts = evaluate(&infos, &res, r, &th, mosaic);
+            let _ = tx.send(Msg::Aligned(res, dists, info, verdicts));
             ctx.request_repaint();
         });
     }
 
+    /// Judge the frames again with the current thresholds, in the background: evaluating takes
+    /// seconds for a thousand frames (3.7 s for 1085 on 2 cores), which froze the window when it
+    /// ran on the UI thread. Changes made meanwhile are judged once the running one is done.
     fn reevaluate(&mut self) {
         let Some(r) = self.ref_idx else { return };
-        let infos = self.infos();
+        if self.eval_running {
+            self.eval_dirty = true;
+            return;
+        }
+        self.eval_running = true;
+        self.eval_dirty = false;
+        self.eval_gen += 1;
+        let gen = self.eval_gen;
+        let shared: Vec<Option<Arc<FrameInfo>>> = self.frames.iter().map(|f| f.info.clone()).collect();
         let aligns: Vec<Option<AlignResult>> = self.frames.iter().map(|f| f.align).collect();
-        let v = evaluate(&infos, &aligns, r, &self.th, self.mosaic);
+        let th = self.th.clone();
+        let mosaic = self.mosaic;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let infos: Vec<Option<FrameInfo>> = shared.iter().map(|f| f.as_deref().cloned()).collect();
+            drop(shared);
+            let v = evaluate(&infos, &aligns, r, &th, mosaic);
+            let _ = tx.send(Msg::Evaluated(gen, v));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Put verdicts on the frames ("All": metrics kept, no automatic rejection).
+    fn apply_verdicts(&mut self, v: Vec<Verdict>) {
+        if v.len() != self.frames.len() {
+            return;
+        }
         let all = self.accept_all;
         for (f, mut v) in self.frames.iter_mut().zip(v) {
             if all && f.info.is_some() && f.align.is_some() {
@@ -1918,11 +1996,13 @@ impl App {
             }
             f.verdict = v;
         }
+        let n = self.frames.iter().filter(|f| f.verdict.ok && f.align.is_some()).count();
+        fitstack_core::gpu::log(&format!("judged: {n} of {} frames pass", self.frames.len()));
     }
 
     /// Mixed sessions or stacked inputs -> stretch each thumbnail individually.
     fn auto_individual(&self) -> bool {
-        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_ref()).collect();
+        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_deref()).collect();
         if infos.iter().any(|i| i.n_sub > 1) {
             return true;
         }
@@ -1973,26 +2053,43 @@ impl App {
                 (k, stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22))
             })
             .collect();
+        // the images themselves in the background: about 0.5 s for 1085 thumbnails on the UI
+        // thread (2 cores); the current ones stay until the new ones arrive
         let indiv = self.individual_stretch;
-        let fstf = self.filter_stf.clone();
-        for (i, f) in self.frames.iter_mut().enumerate() {
-            if f.thumb.is_empty() {
-                continue;
-            }
-            let own = f
-                .info
-                .as_ref()
-                .and_then(|x| fstf.get(&x.filter).copied())
-                .unwrap_or(stf);
-            let stf = if indiv {
-                stretch::auto_stf(&f.thumb, f.tw * f.th, 3, false, 0.22)
-            } else {
-                own
-            };
-            let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf);
-            let img = egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
-            f.tex = Some(ctx.load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
-        }
+        let jobs: Vec<(usize, Arc<Vec<f32>>, usize, usize, stretch::Stf)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.thumb.is_empty())
+            .map(|(i, f)| {
+                let own = f
+                    .info
+                    .as_ref()
+                    .and_then(|x| self.filter_stf.get(&x.filter).copied())
+                    .unwrap_or(stf);
+                (i, f.thumb.clone(), f.tw, f.th, own)
+            })
+            .collect();
+        self.thumbs_gen += 1;
+        let gen = self.thumbs_gen;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let imgs: Vec<(usize, egui::ColorImage)> = jobs
+                .par_iter()
+                .map(|(i, t, w, h, own)| {
+                    let stf = if indiv {
+                        stretch::auto_stf(t, w * h, 3, false, 0.22)
+                    } else {
+                        *own
+                    };
+                    let rgba = stretch::to_rgba8(t, *w, *h, 3, &stf);
+                    (*i, egui::ColorImage::from_rgba_unmultiplied([*w, *h], &rgba))
+                })
+                .collect();
+            let _ = tx.send(Msg::Thumbs(gen, imgs));
+            ctx.request_repaint();
+        });
     }
 
     fn set_reference(&mut self, i: usize, ctx: &egui::Context) {
@@ -2158,7 +2255,7 @@ impl App {
         // reference filter first
         filters.sort_by_key(|k| if *k == rfilt { 0 } else { 1 });
         let mixed = filters.len() > 1 && filters[0] == rfilt;
-        let level_in: Vec<(FrameInfo, fitstack_core::align::Affine, f32)> = if with_levels {
+        let level_in: Vec<(Arc<FrameInfo>, fitstack_core::align::Affine, f32)> = if with_levels {
             self.frames
                 .iter()
                 .filter(|f| f.included())
@@ -2183,8 +2280,9 @@ impl App {
     }
 
     fn start_stack(&mut self, ctx: &egui::Context) {
-        // one job at a time (the buttons are disabled meanwhile; this guards other callers)
-        if self.busy() {
+        // one job at a time (the buttons are disabled meanwhile; this guards other callers);
+        // not on verdicts that are being worked out again
+        if self.busy() || self.eval_running {
             return;
         }
         let Some(r) = self.ref_idx else { return };
@@ -2328,7 +2426,7 @@ impl App {
                 for (k, &i) in inc.iter().enumerate() {
                     let t = self.frames[i]
                         .info
-                        .as_ref()
+                        .as_deref()
                         .and_then(frame_time)
                         .unwrap_or(tref);
                     let p = tr.at(t);
@@ -2599,7 +2697,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_ref()).collect();
+        let infos: Vec<&FrameInfo> = self.frames.iter().filter_map(|f| f.info.as_deref()).collect();
         let Some(rf) = self.ref_idx.and_then(|r| self.frames[r].info.as_ref()) else {
             self.status = tr("先にフォルダを読み込んでください", "Load a folder first").into();
             return;
@@ -2761,11 +2859,40 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(m) = self.rx.try_recv() {
+        let t0 = std::time::Instant::now();
+        loop {
+            // a burst (hundreds of saved analysis results arrive at once when a folder is opened
+            // again) is handled over several frames, so the window keeps drawing meanwhile
+            if t0.elapsed() > std::time::Duration::from_millis(30) {
+                ctx.request_repaint();
+                break;
+            }
+            let Ok(m) = self.rx.try_recv() else { break };
             match m {
                 Msg::Progress(p, s) => {
                     self.progress = p;
                     self.status = s;
+                }
+                Msg::CompareVerdicts(v) => self.compare_verdicts(ctx, v),
+                Msg::Thumbs(gen, imgs) => {
+                    // older requests (another reference, a new folder) are dropped
+                    if gen == self.thumbs_gen {
+                        for (i, img) in imgs {
+                            if let Some(f) = self.frames.get_mut(i) {
+                                f.tex = Some(ctx.load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
+                            }
+                        }
+                    }
+                }
+                Msg::Evaluated(gen, v) => {
+                    // an older request (superseded by an alignment or a new folder) is dropped
+                    if gen == self.eval_gen {
+                        self.eval_running = false;
+                        self.apply_verdicts(v);
+                        if self.eval_dirty {
+                            self.reevaluate();
+                        }
+                    }
                 }
                 Msg::CompareDone(r) => self.compare_done(ctx, *r),
                 Msg::Analyzed(i, r, hit) => {
@@ -2781,10 +2908,10 @@ impl App {
                     let f = &mut self.frames[i];
                     match *r {
                         Ok(mut info) => {
-                            f.thumb = std::mem::take(&mut info.thumb);
+                            f.thumb = Arc::new(std::mem::take(&mut info.thumb));
                             f.tw = info.tw;
                             f.th = info.th;
-                            f.info = Some(info);
+                            f.info = Some(Arc::new(info));
                             if let Some(stf) = &self.thumb_stf {
                                 let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, stf);
                                 let img =
@@ -2813,6 +2940,13 @@ impl App {
                 }
                 Msg::AnalyzeDone => {
                     self.job = Job::None;
+                    fitstack_core::gpu::log(&format!(
+                        "analysis done: {} of {} frames ({} from the saved results){}",
+                        self.frames.iter().filter(|f| f.info.is_some()).count(),
+                        self.frames.len(),
+                        self.cache_hits,
+                        if self.cancel.load(Ordering::Relaxed) { ", cancelled" } else { "" }
+                    ));
                     if self.open_pending(ctx) {
                         continue;
                     }
@@ -2820,7 +2954,9 @@ impl App {
                         self.status = tr("中止しました", "Cancelled").into();
                         continue;
                     }
-                    let infos = self.infos();
+                    // shared, not copied: a copy of every frame's analysis (about 2.6 MB each) on the
+                    // UI thread stopped the window for a second at 667 frames
+                    let infos: Vec<Option<Arc<FrameInfo>>> = self.frames.iter().map(|f| f.info.clone()).collect();
                     // hot pixel map from frames sharing the most common geometry (single-plane
                     // frames: CFA subs or mono; stacked RGB files have no hot-pixel candidates)
                     let geo = {
@@ -2833,7 +2969,7 @@ impl App {
                     };
                     if let Some(g) = geo {
                         let same: Vec<&FrameInfo> =
-                            infos.iter().flatten().filter(|f| (f.w, f.h) == g).collect();
+                            infos.iter().flatten().map(|f| &**f).filter(|f| (f.w, f.h) == g).collect();
                         self.hot_map = Arc::new(build_hot_map(&same, 0.5));
                     }
                     // subs mixed with already-stacked files (e.g. a previous result saved in the same
@@ -2844,7 +2980,7 @@ impl App {
                         .iter()
                         .flatten()
                         .filter(|i| i.n_sub == 1)
-                        .filter_map(frame_time)
+                        .filter_map(|i| frame_time(i))
                         .collect();
                     // DWARF stacks carry the time they were written (often the next day)
                     let win = |i: &FrameInfo| -> f64 {
@@ -2930,7 +3066,7 @@ impl App {
                     };
                     // the reference is always a sub when subs are present (stacked files of other nights
                     // have very different noise / star statistics)
-                    let ref_pool: Vec<Option<FrameInfo>> = if has_sub {
+                    let ref_pool: Vec<Option<Arc<FrameInfo>>> = if has_sub {
                         infos
                             .iter()
                             .map(|i| i.clone().filter(|x| x.n_sub == 1))
@@ -2952,7 +3088,7 @@ impl App {
                         .into();
                     }
                 }
-                Msg::Aligned(res, dists, dinfo) => {
+                Msg::Aligned(res, dists, dinfo, verdicts) => {
                     self.job = Job::None;
                     if self.open_pending(ctx) {
                         continue;
@@ -2961,6 +3097,11 @@ impl App {
                         f.align = a;
                         f.dist = d;
                     }
+                    fitstack_core::gpu::log(&format!(
+                        "alignment done: {} of {} frames aligned",
+                        self.frames.iter().filter(|f| f.align.is_some()).count(),
+                        self.frames.len()
+                    ));
                     self.dist_info = dinfo;
                     // cancelled: frames not reached are None - they are not "far away", so the
                     // automatic mosaic decision must not run on a partial result
@@ -2988,7 +3129,7 @@ impl App {
                             continue;
                         }
                     }
-                    self.reevaluate();
+                    self.apply_verdicts(verdicts);
                     if cancelled {
                         self.status = tr(
                             "位置合わせを中止しました（未処理のフレームは位置合わせ失敗の扱い）",
@@ -3050,6 +3191,7 @@ impl App {
                             self.view = View::Stack;
                         }
                         Err(e) => {
+                            fitstack_core::gpu::log(&format!("stack ended without a result: {e}"));
                             self.status = trf!("スタック失敗: {e}", "Stack failed: {e}");
                             // the live image is not a result: back to the previous stack (or none)
                             if had_live {
@@ -3144,6 +3286,7 @@ impl App {
                             self.view = View::Stack;
                         }
                         Err(e) => {
+                            fitstack_core::gpu::log(&format!("stack ended without a result: {e}"));
                             self.status = trf!("スタック失敗: {e}", "Stack failed: {e}");
                             // the live image is not a result: back to the previous stack (or none)
                             if had_live {
@@ -3220,7 +3363,7 @@ impl App {
             .filter(|f| f.included())
             .filter_map(|f| {
                 f.info
-                    .as_ref()
+                    .as_deref()
                     .and_then(fitstack_core::pipeline::frame_time)
             })
             .fold(f64::NAN, f64::max);
@@ -3386,7 +3529,7 @@ impl App {
             .iter()
             .map(|f| {
                 f.info
-                    .as_ref()
+                    .as_deref()
                     .and_then(fitstack_core::pipeline::frame_time)
             })
             .collect();
@@ -3506,7 +3649,7 @@ impl App {
             .enumerate()
             .filter_map(|(i, f)| {
                 f.info
-                    .as_ref()
+                    .as_deref()
                     .and_then(fitstack_core::pipeline::frame_time)
                     .map(|t| (t, i))
             })
@@ -3657,7 +3800,7 @@ impl App {
                     }
                 }
                 ui.separator();
-                let can_stack = self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) && !self.busy();
+                let can_stack = self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) && !self.busy() && !self.eval_running;
                 if ui.add_enabled(can_stack, primary_button(tr("▶ スタック", "▶ Stack"))).clicked() {
                     self.start_stack(&ctx);
                 }
@@ -3681,7 +3824,13 @@ impl App {
                         if self.folder_text.trim().is_empty() {
                             self.status = tr("保存先のフォルダが空です（フォルダのパスを入れてください）", "No folder to save into (enter the folder path)").into();
                         } else {
-                            let p = PathBuf::from(&self.folder_text).join(self.default_save_name());
+                            let mut p = PathBuf::from(&self.folder_text).join(self.default_save_name());
+                            // test hook of the Linux build (no file dialog to pick TIFF there)
+                            if let Ok(e) = std::env::var("SFS_SAVE_EXT") {
+                                if !e.is_empty() {
+                                    p.set_extension(e);
+                                }
+                            }
                             self.start_save(p, &ctx);
                         }
                     }
@@ -3716,8 +3865,14 @@ impl App {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // strictness presets: always visible, the details are in the collapsible section below
+        // strictness presets: always visible, the details are in the collapsible section below.
+        // Not while working: a re-evaluation then waits for the busy thread pool (seconds) and
+        // would change the frames under a running stack or comparison
+        let idle = !self.busy();
         ui.horizontal(|ui| {
+            if !idle {
+                ui.disable();
+            }
             ui.label(tr("判定の厳しさ", "Strictness"));
             let all = self.accept_all;
             let cur = if all { None } else { self.th.which_preset() };
@@ -3751,6 +3906,9 @@ impl App {
             }
         });
         egui::CollapsingHeader::new(tr("判定しきい値（リファレンス比）", "Rejection thresholds (vs reference)")).default_open(false).show(ui, |ui| {
+            if !idle {
+                ui.disable();
+            }
             let mut changed = false;
             changed |= th_slider(ui, &mut self.th.min_star_ratio, 0.1..=1.0, 0.05, false, tr("星数 下限", "Stars min"), None);
             changed |= th_slider(ui, &mut self.th.max_fwhm_ratio, 1.0..=3.0, 0.05, false, tr("FWHM 上限", "FWHM max"), None);
@@ -3903,6 +4061,12 @@ impl App {
                 )
             };
             ui.label(egui::RichText::new(rest).color(pal::MUTED));
+            // the count above is from the previous settings until the new verdicts arrive (at
+            // the end of the line, which wraps: no button moves while judging)
+            if self.eval_running {
+                ui.spinner();
+                ui.label(egui::RichText::new(tr("判定中…", "Judging…")).color(pal::AMBER));
+            }
         });
         let counts = self.reject_counts();
         if !counts.is_empty() {
@@ -4869,7 +5033,30 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // any frame that takes half a second or more (work done on the UI thread itself, idle or
+        // not) goes to the log when it ends
+        struct FrameTimer(std::time::Instant);
+        impl Drop for FrameTimer {
+            fn drop(&mut self) {
+                let t = self.0.elapsed().as_secs_f64();
+                if t >= 0.5 {
+                    fitstack_core::gpu::log(&format!("UI frame took {t:.1} s"));
+                }
+            }
+        }
+        let _timer = FrameTimer(std::time::Instant::now());
         let ctx = ui.ctx().clone();
+        // while working the window keeps redrawing (spinner, progress); a gap of a second or more
+        // means the UI thread was busy itself, which leaves the window "not responding"
+        let now = std::time::Instant::now();
+        let gap = now.duration_since(self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        if self.busy() {
+            if gap >= 1.0 {
+                fitstack_core::gpu::log(&format!("UI blocked {gap:.1} s while working ({:?})", self.job));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.poll(&ctx);
         // closing while a file is written would leave its temporary file behind: wait for the save
         if self.job == Job::Save && ctx.input(|i| i.viewport().close_requested()) {
@@ -4913,9 +5100,11 @@ impl eframe::App for App {
                 self.top_bar(ui);
                 ui.add_space(2.0);
             });
+        // wide enough at start for three thumbnail columns at the saved size (160 -> 3 columns)
+        let left_w = (3.0 * (self.thumb_size + 6.0) - 6.0 + 2.0 * 10.0 + THUMB_SCROLLBAR).max(440.0);
         egui::Panel::left("left")
             .resizable(true)
-            .default_size(440.0)
+            .default_size(left_w)
             .min_size(260.0)
             .frame(
                 egui::Frame::new()
@@ -5038,6 +5227,9 @@ const DEBUG_ENV: &[&str] = &[
     "STRIPROWS", "ALIGNDBG", "DISTDBG", "MOSAICEVAL", "MOSAICCAP", "LEVELTILEPAR", "LEVELOBS", "LEVELCAP",
     "FS_ONE_NIGHT", "FS_LEVEL_TERMS", "FS_GAIN", "FITSTACK_ADD",
 ];
+
+/// Room the thumbnail list's vertical scroll bar takes from its width.
+const THUMB_SCROLLBAR: f32 = 14.0;
 
 fn main() -> eframe::Result {
     // before any thread starts (removing variables is only sound then)

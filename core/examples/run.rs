@@ -214,7 +214,7 @@ fn main() {
             if mosaic {
                 let anchor = set.iter().position(|&k| idx[k] == r).unwrap_or(0);
                 let t0 = Instant::now();
-                let lv = solve_levels(&its, anchor, &|_, m| eprintln!("{m}"));
+                let lv = solve_levels(&its, anchor, &|_, m| eprintln!("{m}"), &|| false);
                 eprintln!("levels {:.2}s", t0.elapsed().as_secs_f64());
                 if std::env::var("DUMPLEVELS").is_ok() {
                     for (&k, l) in set.iter().zip(&lv) {

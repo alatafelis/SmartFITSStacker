@@ -627,8 +627,8 @@ pub fn quality_score(f: &FrameInfo) -> f64 {
 /// Reference frame: it fixes the canvas geometry and is the yardstick for the checks, so it should be
 /// a typical native frame, not the deepest file. Subs are preferred over stacked files; among stacked
 /// files those with the most common (sensor) size, not re-stacked by FitStack, ranked by quality.
-pub fn choose_reference(frames: &[Option<FrameInfo>]) -> Option<usize> {
-    let all: Vec<(usize, &FrameInfo)> = frames.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (i, f))).collect();
+pub fn choose_reference<T: std::borrow::Borrow<FrameInfo>>(frames: &[Option<T>]) -> Option<usize> {
+    let all: Vec<(usize, &FrameInfo)> = frames.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (i, f.borrow()))).collect();
     if all.is_empty() {
         return None;
     }
@@ -2533,7 +2533,14 @@ pub const LEVEL_POINTS_PER_FRAME: usize = 12_000;
 /// against a spread of 0.004 between frames, so all pairs are kept until that is shown harmless.
 pub const LEVEL_PARTNERS: usize = 0;
 
-pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32, &str) + Sync)) -> Vec<[[f32; 7]; 3]> {
+/// `stop`: polled between the steps (the dense solve takes about a minute for a thousand frames
+/// on 2 cores); when it says stop, the levels found so far (zeros) are returned.
+pub fn solve_levels(
+    items: &[LevelInput],
+    anchor: usize,
+    progress: &(dyn Fn(f32, &str) + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Vec<[[f32; 7]; 3]> {
     let n = items.len();
     let mut out = vec![[[0f32; 7]; 3]; n];
     if n < 2 {
@@ -2566,6 +2573,9 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
     let grids: Vec<Option<BgGrid>> = items
         .par_iter()
         .map(|it| {
+            if stop() {
+                return None;
+            }
             let f = it.info;
             let (sw, sh) = (f.sw, f.sh);
             let ni = sw * sh;
@@ -2680,6 +2690,9 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
     let obs: Vec<Obs> = pairs
         .par_iter()
         .flat_map_iter(|&(i, j)| {
+            if stop() {
+                return Vec::new().into_iter();
+            }
             let (fi, fj) = (items[i].info, items[j].info);
             let m = items[j].t.inverse().compose(&items[i].t); // i full -> j full
             let (gi, gj) = (items[i].gain, items[j].gain);
@@ -2767,7 +2780,7 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
         .collect();
     crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points (every {stride}. tile)", pairs.len(), obs.len()));
     progress(0.4, &trf!("背景レベルを解いています（{}組・{}点）…", "Solving background levels ({} pairs, {} points)…", pairs.len(), obs.len()));
-    if obs.is_empty() {
+    if obs.is_empty() || stop() {
         return out;
     }
 
@@ -2836,6 +2849,9 @@ pub fn solve_levels(items: &[LevelInput], anchor: usize, progress: &(dyn Fn(f32,
         let mut w = vec![1f64; obs.len()];
         let mut x = vec![0f64; dim];
         for _iter in 0..4 {
+            if stop() {
+                return out;
+            }
             // accumulate the normal equations in a few large chunks (one dense matrix per chunk);
             // the number of chunks is limited so that the partial matrices stay within ~1 GB
             // (700 frames: one matrix is ~140 MB)

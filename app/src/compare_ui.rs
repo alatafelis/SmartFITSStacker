@@ -64,17 +64,73 @@ impl App {
             return;
         }
         let Some(r) = self.ref_idx else { return };
-        let Some(rf) = self.frames[r].info.clone() else { return };
+        if self.frames[r].info.is_none() {
+            return;
+        }
+        // the verdicts of the five choices are worked out in the background: each is a full
+        // evaluation (about 4 s for 1085 frames on 2 cores), and five of them on the UI thread left
+        // the window not responding (IC 1805, 1094 frames)
+        let infos = self.infos();
+        let aligns: Vec<Option<AlignResult>> = self.frames.iter().map(|f| f.align).collect();
+        let ths: Vec<Thresholds> = (0..5).map(|k| if k == 0 { self.th.clone() } else { Thresholds::preset(k - 1) }).collect();
+        let mosaic = self.mosaic;
+        self.job = Job::Compare;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.progress = 0.0;
+        self.status = tr("比較の準備中（5通りの判定）…", "Preparing the comparison (five verdicts)…").into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(5);
+            for (k, th) in ths.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(Msg::CompareVerdicts(None));
+                    ctx.request_repaint();
+                    return;
+                }
+                out.push(evaluate(&infos, &aligns, r, th, mosaic));
+                let _ = tx.send(Msg::Progress(
+                    (k + 1) as f32 / 5.0 * 0.05,
+                    trf!("比較の準備中（判定 {}/5）…", "Preparing the comparison (verdict {}/5)…", k + 1),
+                ));
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::CompareVerdicts(Some(out)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The verdicts of the five choices are ready: choose the frames of each like the real stack
+    /// (manual choices kept), then stack all five on the region in the background.
+    pub(crate) fn compare_verdicts(&mut self, ctx: &egui::Context, vs: Option<Vec<Vec<Verdict>>>) {
+        self.job = Job::None;
+        // a cancel pressed after the last verdict counts too (the flag was cleared when the
+        // comparison started and must not be cleared again before the region stacks)
+        let vs = vs.filter(|_| !self.cancel.load(Ordering::Relaxed));
+        let Some(vs) = vs.filter(|v| v.len() == 5 && v.iter().all(|x| x.len() == self.frames.len())) else {
+            fitstack_core::gpu::log("compare cancelled while preparing");
+            self.status = tr("比較を中止しました", "Comparison cancelled").into();
+            return;
+        };
+        let Some(r) = self.ref_idx else { return };
+        let Some(rf) = self.frames[r].info.as_deref().cloned() else { return };
         let rpath = self.frames[r].path.clone();
-        // the frames of each choice (the current settings are put back afterwards)
+        // the frames of each choice (the current verdicts are put back afterwards)
         let saved_th = self.th.clone();
         let saved_all = self.accept_all;
         let saved: Vec<Verdict> = self.frames.iter().map(|f| f.verdict.clone()).collect();
         let mut jobs = Vec::new();
-        for k in 0..5 {
+        for (k, v) in vs.into_iter().enumerate() {
             self.accept_all = k == 0;
-            self.th = if k == 0 { saved_th.clone() } else { Thresholds::preset(k - 1) };
-            self.reevaluate();
+            for (f, mut v) in self.frames.iter_mut().zip(v) {
+                // "All": as reevaluate() with accept_all (metrics kept, no automatic rejection)
+                if k == 0 && f.info.is_some() && f.align.is_some() {
+                    v.ok = true;
+                    v.reasons.clear();
+                }
+                f.verdict = v;
+            }
             jobs.push(self.stack_job(&rf, true));
         }
         self.th = saved_th;
@@ -94,17 +150,20 @@ impl App {
         let s = if self.debayer == DebayerMode::SuperPixel && jobs.iter().any(|j| j.frames.iter().any(|f| f.cfa.is_some())) { 2.0 } else { 1.0 };
         let (x0, y0, side0) = self.cmp_region(&rpath, &rf);
         let (cx, cy) = (x0 + side0 as f64 / 2.0, y0 + side0 as f64 / 2.0);
-        let budget = fitstack_core::sysmem::available().map(|(phys, _)| phys / 3).unwrap_or(1 << 30).min(3 << 30);
+        let phys = fitstack_core::sysmem::available().map(|(phys, _)| phys).unwrap_or(3 << 30);
+        let budget = (phys / 3).min(3 << 30);
         let all: Vec<StackFrame> = jobs.iter().flat_map(|j| j.frames.iter().cloned()).collect();
         let ref_path = rpath.clone();
         let side = match compare::choose_side(&all, cx, cy, s, budget) {
             Ok(v) => v.min(side0),
+            // the smallest region still fits in most of the free memory: go ahead with it
+            Err(need) if need <= phys / 10 * 6 => 256.min(side0),
             Err(need) => {
                 self.status = trf!(
                     "メモリが足りないため比較できません（約 {:.1} GB 必要、使えるのは {:.1} GB）",
                     "Not enough memory to compare (about {:.1} GB needed, {:.1} GB usable)",
                     need as f64 / 1e9,
-                    budget as f64 / 1e9
+                    (phys / 10 * 6) as f64 / 1e9
                 );
                 return;
             }
@@ -143,7 +202,6 @@ impl App {
         self.cmp_rect = Some((rpath.clone(), rect.0, rect.1, rect.2));
         self.cmp_ref = Some(rpath);
         self.job = Job::Compare;
-        self.cancel.store(false, Ordering::Relaxed);
         self.progress = 0.0;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -282,7 +340,10 @@ impl App {
                     None => tr("比較完了", "Comparison done").into(),
                 };
             }
-            Err(e) => self.status = trf!("比較失敗: {e}", "Comparison failed: {e}"),
+            Err(e) => {
+                fitstack_core::gpu::log(&format!("compare ended without a result: {e}"));
+                self.status = trf!("比較失敗: {e}", "Comparison failed: {e}");
+            }
         }
     }
 
@@ -318,6 +379,8 @@ impl App {
             .resizable(true)
             .default_width(1000.0)
             .default_height(720.0)
+            // below the toolbar and the status line, which it would otherwise hide
+            .default_pos([16.0, 88.0])
             .show(ctx, |ui| {
                 let Some((rpath, rf, ri)) = &refd else {
                     ui.label(tr("フォルダを読み込んで位置合わせしてから使えます", "Open a folder and let it align first"));
@@ -329,15 +392,22 @@ impl App {
                         start = true;
                     }
                     if self.job == Job::Compare {
+                        // the window may cover the toolbar's cancel button and the status line:
+                        // both are repeated here while the comparison runs
                         ui.spinner();
+                        if ui.button(tr("■ 中止", "■ Cancel")).clicked() {
+                            self.cancel.store(true, Ordering::Relaxed);
+                        }
+                        ui.label(egui::RichText::new(self.status.clone()).color(pal::MUTED));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "「全部」と4つの厳しさで、下の範囲だけをスタックして比べます。",
+                                "Stacks only the region below with \"All\" and the four strictness levels.",
+                            ))
+                            .color(pal::MUTED),
+                        );
                     }
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "「全部」と4つの厳しさで、下の範囲だけをスタックして比べます。",
-                            "Stacks only the region below with \"All\" and the four strictness levels.",
-                        ))
-                        .color(pal::MUTED),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr("閉じる", "Close")).clicked() {
                             close = true;

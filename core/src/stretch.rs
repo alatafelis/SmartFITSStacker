@@ -59,7 +59,7 @@ pub fn auto_stf(data: &[f32], n: usize, planes: usize, linked: bool, target: f32
 pub fn to_rgba8(data: &[f32], w: usize, h: usize, planes: usize, stf: &Stf) -> Vec<u8> {
     let n = w * h;
     let mut out = vec![255u8; n * 4];
-    out.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+    let line = |(y, row): (usize, &mut [u8])| {
         for x in 0..w {
             let i = y * w + x;
             for c in 0..3 {
@@ -69,7 +69,14 @@ pub fn to_rgba8(data: &[f32], w: usize, h: usize, planes: usize, stf: &Stf) -> V
                 row[x * 4 + c] = (mtf(stf.m[c], x01) * 255.0 + 0.5) as u8;
             }
         }
-    });
+    };
+    if n < 1 << 18 {
+        // thumbnails: done on the UI thread while the analysis keeps the thread pool busy, so a
+        // parallel loop would wait (0.9 s seen with 1085 frames) for a sub-millisecond job
+        out.chunks_mut(4 * w).enumerate().for_each(line);
+    } else {
+        out.par_chunks_mut(4 * w).enumerate().for_each(line);
+    }
     out
 }
 

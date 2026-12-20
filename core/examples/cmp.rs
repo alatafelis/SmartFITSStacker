@@ -99,7 +99,7 @@ fn main() {
         let items: Vec<LevelInput> = idx.iter().zip(&sf).map(|(&i, s)| LevelInput { info: frames[i].as_ref().unwrap(), t: s.t, gain: s.gain }).collect();
         if mosaic {
             let anchor = idx.iter().position(|&i| i == r).unwrap_or(0);
-            for (s, l) in sf.iter_mut().zip(solve_levels(&items, anchor, &|_, _| {})) {
+            for (s, l) in sf.iter_mut().zip(solve_levels(&items, anchor, &|_, _| {}, &|| false)) {
                 s.level = l;
             }
         }

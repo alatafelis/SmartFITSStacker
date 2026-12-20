@@ -265,6 +265,7 @@ pub fn choose_side(frames: &[StackFrame], cx: f64, cy: f64, s: f64, budget: u64)
     let mut need = 0;
     for side in [512usize, 448, 384, 320, 256] {
         let h = side as f64 / 2.0;
+        // each file once: `frames` holds the five choices one after another, the cache each frame once
         let n = frames
             .iter()
             .filter(|f| {
@@ -273,7 +274,9 @@ pub fn choose_side(frames: &[StackFrame], cx: f64, cy: f64, s: f64, budget: u64)
                 let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
                 x1 > cx - h && x0 < cx + h && y1 > cy - h && y0 < cy + h
             })
-            .count() as u64;
+            .map(|f| &f.path)
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u64;
         let px = (side as f64 / s + 2.0 * MARGIN).powi(2) as u64;
         need = n * px * 3 * 4;
         if need <= budget {
