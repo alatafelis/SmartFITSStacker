@@ -22,6 +22,9 @@ res = {"name": name, "folder": folder, "gpu": gpu}
 STACK, SAVE, RELOAD, CANCEL = (812, 23), (893, 23), (440, 23), (1053, 23)
 PRESETS = {"全部": (131, 117), "ゆるい": (191, 117), "標準": (252, 117), "厳しい": (312, 117), "とても厳しい": (398, 117)}
 COMPARE_BTN, COMPARE_RUN, COMPARE_CLOSE = (484, 117), (66, 149), (979, 149)
+# "Compare…" sits further left in English (a click at the Japanese spot opened nothing, and
+# close_compare then clicked the view row: "Every frame" turned the live preview on)
+COMPARE_BTN_EN = (420, 117)
 EN, JA = (1456, 23), (1387, 23)
 
 
@@ -266,7 +269,7 @@ if "B9" not in skip and alive():
     click(EN)
     time.sleep(2)
     shot("b9_en")
-    click(COMPARE_BTN)
+    click(COMPARE_BTN_EN)
     time.sleep(2)
     shot("b9_en_compare")
     close_compare()

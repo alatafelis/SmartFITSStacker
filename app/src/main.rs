@@ -4869,8 +4869,8 @@ impl App {
             + ui.spacing().item_spacing.x;
         let bar_id = egui::Id::unique("view_bar_fixed_w");
         let fixed: f32 = ui.ctx().data(|d| d.get_temp(bar_id)).unwrap_or(f32::INFINITY);
-        // room for the buttons, some of the header text and the version
-        let show_ver = fixed + 160.0 + ver_w <= ui.available_width();
+        // room for the buttons, a little of the header text (it truncates) and the version
+        let show_ver = fixed + 60.0 + ver_w <= ui.available_width();
         ui.horizontal(|ui| {
             if show_ver {
                 // version first (right edge), the rest gets what is left so long names truncate
