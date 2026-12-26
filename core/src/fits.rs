@@ -7,6 +7,8 @@ use std::path::Path;
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     pub cards: Vec<(String, String)>,
+    /// the comment of each card that has one (key, text after the '/')
+    pub notes: Vec<(String, String)>,
 }
 
 impl Header {
@@ -25,9 +27,32 @@ impl Header {
     pub fn get_str(&self, key: &str) -> Option<String> {
         self.get(key).map(|v| v.trim().to_string()).filter(|s| !s.is_empty())
     }
+    /// The comment of a card ("/ [ms] Total Exposure Time" gives "[ms] Total Exposure Time").
+    pub fn note(&self, key: &str) -> Option<&str> {
+        self.notes.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    }
+    /// Seconds per unit of a time card, from the unit its comment names: Vaonis (Stellina,
+    /// Vespera) writes "EXPOSURE= 10000 / [ms] Total Exposure Time", newer firmware "[s]".
+    pub fn time_unit(&self, key: &str) -> f64 {
+        let Some(c) = self.note(key) else { return 1.0 };
+        let c = c.to_lowercase();
+        let words: Vec<&str> = c.split(|ch: char| !(ch.is_alphanumeric() || ch == 'µ')).filter(|w| !w.is_empty()).collect();
+        if words.iter().any(|w| matches!(*w, "ms" | "msec" | "msecs" | "millisecond" | "milliseconds")) {
+            1e-3
+        } else if words.iter().any(|w| matches!(*w, "us" | "µs" | "usec" | "usecs" | "microsecond" | "microseconds")) {
+            1e-6
+        } else {
+            1.0
+        }
+    }
+    /// Exposure of one frame in seconds (EXPTIME, else EXPOSURE), in the unit the comment names.
+    pub fn exposure_s(&self) -> Option<f64> {
+        ["EXPTIME", "EXPOSURE"].iter().find_map(|k| self.get_f64(k).map(|v| v * self.time_unit(k)))
+    }
 }
 
-fn parse_card(card: &str) -> Option<(String, String)> {
+/// (key, value, comment)
+fn parse_card(card: &str) -> Option<(String, String, String)> {
     if card.len() < 8 {
         return None;
     }
@@ -38,31 +63,33 @@ fn parse_card(card: &str) -> Option<(String, String)> {
     let rest = &card[8..];
     let rest = rest.strip_prefix("= ").or_else(|| rest.strip_prefix('='))?;
     let rest = rest.trim_start();
-    let value = if let Some(s) = rest.strip_prefix('\'') {
+    let comment = |after: &str| after.find('/').map(|i| after[i + 1..].trim().to_string()).unwrap_or_default();
+    let (value, note) = if let Some(s) = rest.strip_prefix('\'') {
         // quoted string, '' is an escaped quote
         let mut out = String::new();
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
+        let mut end = s.len();
+        let mut chars = s.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
             if c == '\'' {
-                if chars.peek() == Some(&'\'') {
+                if chars.peek().map(|x| x.1) == Some('\'') {
                     out.push('\'');
                     chars.next();
                 } else {
+                    end = i + 1;
                     break;
                 }
             } else {
                 out.push(c);
             }
         }
-        out.trim_end().to_string()
+        (out.trim_end().to_string(), comment(&s[end.min(s.len())..]))
     } else {
-        let v = match rest.find('/') {
-            Some(i) => &rest[..i],
-            None => rest,
-        };
-        v.trim().to_string()
+        match rest.find('/') {
+            Some(i) => (rest[..i].trim().to_string(), rest[i + 1..].trim().to_string()),
+            None => (rest.trim().to_string(), String::new()),
+        }
     };
-    Some((key, value))
+    Some((key, value, note))
 }
 
 /// Read only the primary header.
@@ -87,8 +114,11 @@ fn read_header_from<R: Read>(f: &mut R) -> Result<(Header, usize), String> {
                 end = true;
                 break;
             }
-            if let Some(kv) = parse_card(&card) {
-                header.cards.push(kv);
+            if let Some((k, v, note)) = parse_card(&card) {
+                if !note.is_empty() {
+                    header.notes.push((k.clone(), note));
+                }
+                header.cards.push((k, v));
             }
         }
         if end {
@@ -287,6 +317,11 @@ pub fn carry_cards(h: &Header, pixel_scale: f64) -> Vec<(String, String, bool)> 
             if let Some(x) = num {
                 let y = x * pixel_scale;
                 out.push((k, format!("{}", (y * 1e6).round() / 1e6), false));
+            }
+        } else if k == "EXPOSURE" {
+            // in seconds, like EXPTIME (the comment that named ms is not carried)
+            if let Some(x) = num {
+                out.push((k.clone(), format!("{}", x * h.time_unit(&k)), false));
             }
         } else if NUM.contains(&k.as_str()) {
             // a number stays a number; some programs write e.g. SITELAT as text

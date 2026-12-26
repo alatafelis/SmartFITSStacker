@@ -117,6 +117,36 @@ impl<'a> LiveCanvas<'a> {
         }
     }
 
+    /// The preview rows a strip starting at canvas row `y0` with `sh` rows fills: (first canvas
+    /// row drawn, end row, first preview row, number of preview rows), None when none.
+    pub fn rows_for(&self, y0: usize, sh: usize) -> Option<(usize, usize, usize, usize)> {
+        let (k0, k1) = *self.keep.lock().unwrap();
+        let (a, b) = (y0.max(k0), (y0 + sh).min(k1).min(self.ch));
+        if a >= b {
+            return None;
+        }
+        let ly0 = a / self.f;
+        let ly1 = b.div_ceil(self.f).min(self.lh);
+        (ly1 > ly0).then_some((a, b, ly0, ly1 - ly0))
+    }
+
+    /// Preview width (pixels per preview row) and canvas height.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.lw, self.ch)
+    }
+
+    /// Put preview rows `ly0..ly0+n` made elsewhere (the GPU): planar, `n` rows of `lw` per plane.
+    pub fn set_rows(&self, ly0: usize, n: usize, data: &[f32]) {
+        let (lw, planes, ln) = (self.lw, self.planes, self.lw * self.lh);
+        let mut st = self.st.lock().unwrap();
+        for c in 0..planes {
+            for j in 0..n {
+                let src = &data[(c * n + j) * lw..(c * n + j + 1) * lw];
+                st.1[c * ln + (ly0 + j) * lw..c * ln + (ly0 + j + 1) * lw].copy_from_slice(src);
+            }
+        }
+    }
+
     /// Send the preview as it is now.
     pub fn send(&self, done: usize, total: usize, pass: usize, passes: usize) {
         let data = {

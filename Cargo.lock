@@ -626,7 +626,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "fitstack"
-version = "0.8.1"
+version = "0.8.2-pre3"
 dependencies = [
  "eframe",
  "fitstack_core",
@@ -634,12 +634,14 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "fitstack_core"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "miniz_oxide 0.8.9",
  "png",

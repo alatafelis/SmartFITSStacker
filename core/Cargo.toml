@@ -12,10 +12,12 @@ miniz_oxide = "0.8"
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
 pollster = { version = "1.0", optional = true }
 bytemuck = { version = "1.25", features = ["derive"], optional = true }
+# the Vulkan memory budget (free VRAM) through wgpu's hal: the version wgpu-hal uses
+ash = { version = "=0.38.0", optional = true, default-features = false }
 
 [features]
 default = ["gpu"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:ash"]
 
 [dev-dependencies]
 png = "0.18"

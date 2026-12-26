@@ -9,6 +9,7 @@ use crate::stars::{detect_stars, shape_stats, Star};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CfaChoice {
@@ -343,8 +344,30 @@ pub fn find_overlapping(
 pub fn header_cfa(h: &fits::Header) -> Option<Cfa> {
     let p = h.get_str("BAYERPAT").or_else(|| h.get_str("COLORTYP")).and_then(|s| Cfa::parse(&s))?;
     let dx = h.get_i64("XBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
-    let dy = h.get_i64("YBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
+    let mut dy = h.get_i64("YBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
+    // Vaonis (Stellina, Vespera) stores the rows bottom-up and gives the pattern of the top row
+    // as shown (Vespera II: GBRG in the header, RGGB from the first stored row). Read as stored,
+    // the colours came out swapped (green as red and blue: purple frames). With ROWORDER the
+    // writer says how it stored them, so this is only for files without it.
+    if is_vaonis(h) && h.get_str("ROWORDER").is_none() {
+        if let Some(n) = h.get_i64("NAXIS2").filter(|&n| n > 0) {
+            dy = (dy + ((n - 1) % 2) as usize) % 2;
+        }
+    }
     Some(p.shifted(dx, dy))
+}
+
+/// Vaonis smart telescope (Stellina, Vespera): INSTRUME 'vespera-60b545' / STELLINA by Vaonis.
+pub fn is_vaonis(h: &fits::Header) -> bool {
+    h.get_str("INSTRUME").is_some_and(|s| is_vaonis_name(&s))
+        || h.get_str("TELESCOP").is_some_and(|s| is_vaonis_name(&s))
+        || ["INSTRUME", "TELESCOP"].iter().any(|k| h.note(k).is_some_and(|c| c.to_ascii_lowercase().contains("vaonis")))
+}
+
+/// An INSTRUME / TELESCOP value of a Vaonis telescope.
+pub fn is_vaonis_name(s: &str) -> bool {
+    let s = s.trim().to_ascii_lowercase();
+    s.starts_with("vespera") || s.starts_with("stellina") || s.contains("vaonis")
 }
 
 /// Load a frame as processed pixels (raw CFA kept as 1 plane) and its CFA.
@@ -367,7 +390,9 @@ pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<Frame
     let (w, h) = (img.w, img.h);
     let hd = img.header.clone();
     let hd = &hd;
-    let exptime = hd.get_f64("EXPTIME").or_else(|| hd.get_f64("EXPOSURE")).unwrap_or(1.0).max(1e-6);
+    // in seconds: Vaonis gives EXPOSURE in ms ("/ [ms]"); read as seconds, 374 frames of 10 s
+    // came to 1038 hours
+    let exptime = hd.exposure_s().unwrap_or(1.0).max(1e-6);
     let n_sub = hd
         .get_i64("STACKCNT")
         .or_else(|| hd.get_i64("NCOMBINE"))
@@ -1738,7 +1763,9 @@ struct Prepared {
 /// pixels of `s` frame pixels (super-pixel: 2), held from (ox, oy) of the whole (fw x fh) image.
 #[derive(Clone)]
 pub struct PreFrame {
-    pub data: Vec<f32>,
+    /// shared: a frame held for the strictness comparison is stacked up to ten times (five
+    /// choices, two passes) without copying it
+    pub data: Arc<Vec<f32>>,
     pub w: usize,
     pub h: usize,
     pub s: f64,
@@ -1769,7 +1796,7 @@ impl PreFrame {
                 }
             }
         }
-        PreFrame { data, w, h, s: self.s * d as f64, planes: self.planes, ox: 0, oy: 0, fw: w, fh: h }
+        PreFrame { data: Arc::new(data), w, h, s: self.s * d as f64, planes: self.planes, ox: 0, oy: 0, fw: w, fh: h }
     }
 
     /// The part x0..x1, y0..y1 (image pixels).
@@ -1782,15 +1809,20 @@ impl PreFrame {
                 data.extend_from_slice(&self.data[r + x0..r + x1]);
             }
         }
-        PreFrame { data, w, h, s: self.s, planes: self.planes, ox: self.ox + x0, oy: self.oy + y0, fw: self.fw, fh: self.fh }
+        PreFrame { data: Arc::new(data), w, h, s: self.s, planes: self.planes, ox: self.ox + x0, oy: self.oy + y0, fw: self.fw, fh: self.fh }
     }
 }
 
 /// Read and pre-process a whole frame (the part of `prepare` that does not depend on levels, gain
 /// or the canvas).
 pub fn preload(sf: &StackFrame, o: &StackOpts) -> Result<PreFrame, String> {
-    let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
+    let (img, cfa) = load_raw(&sf.path, o.choice)?;
     let cfa = cfa.or(sf.cfa).filter(|_| img.planes == 1);
+    preload_from(o, img, cfa)
+}
+
+/// `preload` of an image already read (`cfa`: its Bayer pattern, None for colour or mono).
+pub fn preload_from(o: &StackOpts, mut img: fits::FitsImage, cfa: Option<Cfa>) -> Result<PreFrame, String> {
     let (w, h) = (img.w, img.h);
     // hot pixels (CFA or mono; the map is built from single-plane frames of the reference size)
     if !o.hot.is_empty() && w == o.ref_w && h == o.ref_h && (cfa.is_some() || img.planes == 1) {
@@ -1815,7 +1847,7 @@ pub fn preload(sf: &StackFrame, o: &StackOpts) -> Result<PreFrame, String> {
             flatten_plane(&mut data[p * n..(p + 1) * n], iw, ih);
         }
     }
-    Ok(PreFrame { data, w: iw, h: ih, s, planes: src_planes, ox: 0, oy: 0, fw: iw, fh: ih })
+    Ok(PreFrame { data: Arc::new(data), w: iw, h: ih, s, planes: src_planes, ox: 0, oy: 0, fw: iw, fh: ih })
 }
 
 fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine) -> Result<Prepared, String> {
@@ -3381,8 +3413,11 @@ pub fn crop(res: &StackResult, r: (usize, usize, usize, usize)) -> (Vec<f32>, us
 
 /// Seconds since 1970 from an ISO date-time (YYYY-MM-DDTHH:MM:SS[.fff]).
 pub fn parse_time_s(s: &str) -> Option<f64> {
+    // "2023-05-10T12:32:00.5", "...Z", and Vaonis' "2023-05-10 12:32:00 UTC"
     let s = s.trim();
-    let (date, time) = s.split_once('T').unwrap_or((s, "00:00:00"));
+    let s = s.strip_suffix("UTC").or_else(|| s.strip_suffix("UT")).or_else(|| s.strip_suffix("GMT")).unwrap_or(s).trim_end();
+    let (date, time) = s.split_once(['T', ' ']).unwrap_or((s, "00:00:00"));
+    let time = time.trim();
     let dp: Vec<i64> = date.split('-').filter_map(|x| x.parse().ok()).collect();
     if dp.len() < 3 {
         return None;
@@ -3845,6 +3880,63 @@ mod tests {
         let b = parse_time_s("2026-11-26T19:03:47.282838").unwrap();
         assert!((b - a - 60.0).abs() < 1e-6);
         assert!(parse_time_s("garbage").is_none());
+    }
+
+    /// Vaonis (Vespera II) headers: time with a space and "UTC", exposure in ms, rows bottom-up.
+    #[test]
+    fn vaonis_header() {
+        assert_eq!(parse_time_s("2023-05-10 12:32:00 UTC"), parse_time_s("2023-05-10T12:32:00"));
+        assert!(parse_time_s("2023-05-10 12:32:00 UTC").is_some());
+        let mut blocks = String::new();
+        let card = |k: &str, v: &str, c: &str| format!("{:<8}= {:>20} / {:<47}", k, v, c);
+        let cards = [
+            card("SIMPLE", "T", "file does conform to FITS standard"),
+            card("BITPIX", "16", ""),
+            card("NAXIS", "2", ""),
+            card("NAXIS1", "3840", ""),
+            card("NAXIS2", "2160", ""),
+            format!("{:<8}= {:<20} / {:<47}", "DATE-OBS", "'2023-05-10 12:32:00 UTC'", "Capture time"),
+            card("EXPOSURE", "10000", "[ms] Total Exposure Time"),
+            format!("{:<8}= {:<20} / {:<47}", "INSTRUME", "'vespera-60b545'", "VESPERA II by Vaonis"),
+            format!("{:<8}= {:<20} / {:<47}", "BAYERPAT", "'GBRG    '", "Bayer pattern"),
+        ];
+        for c in &cards {
+            blocks.push_str(&format!("{:<80}", &c[..c.len().min(80)]));
+        }
+        blocks.push_str(&format!("{:<80}", "END"));
+        while blocks.len() % 2880 != 0 {
+            blocks.push(' ');
+        }
+        let dir = std::env::temp_dir().join(format!("sfs_vaonis_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("img-0001.fits");
+        std::fs::write(&p, blocks.as_bytes()).unwrap();
+        let (h, _) = fits::read_header(&p).unwrap();
+        assert!(is_vaonis(&h));
+        assert_eq!(h.note("EXPOSURE"), Some("[ms] Total Exposure Time"));
+        assert!((h.exposure_s().unwrap() - 10.0).abs() < 1e-9);
+        // stored bottom-up: the first stored row is RGGB
+        assert_eq!(header_cfa(&h), Some(Cfa::RGGB));
+        // newer firmware: seconds; a writer that says how it stored the rows is taken as it is
+        let mut h2 = h.clone();
+        h2.notes.retain(|(k, _)| k != "EXPOSURE");
+        h2.notes.push(("EXPOSURE".into(), "[s] Total Exposure Time".into()));
+        h2.cards.iter_mut().filter(|(k, _)| k == "EXPOSURE").for_each(|(_, v)| *v = "10".into());
+        assert!((h2.exposure_s().unwrap() - 10.0).abs() < 1e-9);
+        h2.cards.push(("ROWORDER".into(), "BOTTOM-UP".into()));
+        assert_eq!(header_cfa(&h2), Some(Cfa::GBRG));
+        // other cameras: as the header says, EXPTIME in seconds
+        let mut h3 = h.clone();
+        h3.cards.retain(|(k, _)| k != "INSTRUME");
+        h3.notes.clear();
+        assert_eq!(header_cfa(&h3), Some(Cfa::GBRG));
+        h3.cards.push(("EXPTIME".into(), "30".into()));
+        h3.notes.push(("EXPTIME".into(), "Exposure time in seconds".into()));
+        assert!((h3.exposure_s().unwrap() - 30.0).abs() < 1e-9);
+        // carried into the result in seconds
+        let carried = fits::carry_cards(&h, 1.0);
+        assert!(carried.iter().any(|(k, v, _)| k == "EXPOSURE" && v == "10"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

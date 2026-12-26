@@ -172,6 +172,9 @@ impl App {
         let (cw, ch, c2r) = compare::region_canvas(rect, s);
         let hot = if self.hot_fix { (*self.hot_map).clone() } else { Vec::new() };
         let (kappa, sigma_clip, debayer, mosaic, choice, flatten) = (self.kappa, self.sigma_clip, self.debayer, self.mosaic, self.cfa_sel.choice(), self.flatten);
+        // the five stacks of the region and of the shrunk field on the GPU too, when it stacks
+        let gpu = self.use_gpu;
+        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
         let mk_opts = move |cache: Option<Arc<compare::RegionCache>>| StackOpts {
             kappa,
             sigma_clip,
@@ -184,7 +187,7 @@ impl App {
             choice,
             flatten_bg: flatten,
             low_memory: false,
-            gpu: false,
+            gpu,
             drizzle: false,
             canvas: Some((cw, ch, c2r)),
             live: None,
@@ -241,17 +244,16 @@ impl App {
                         lows.push(lows[j].clone());
                         continue;
                     }
-                    let low_job = StackJob { frames: compare::low_frames(&job.frames, compare::LOW), ..job.clone() };
-                    let low = run_stack_job(low_job, low_opts.clone(), do_levels, false, &|_, _| {}, &cancel)?;
+                    // levels and local background matching once for both stacks of this choice (the
+                    // same frames and inputs: they were solved twice before 0.8.2)
+                    let StackJob { mut frames, level_in, anchor, filt, filters, mixed } = job;
+                    let prog = |p: f32, m: String| send(0.5 + (k as f32 + p) / 5.0 * 0.48, format!("{name}: {m}"));
+                    apply_levels(&mut frames, &level_in, anchor, do_levels, &prog, &cancel)?;
+                    drop(level_in);
+                    let low_frames = compare::low_frames(&frames, compare::LOW);
+                    let low = stack_job_frames(low_frames, filt.clone(), filters.clone(), mixed, low_opts.clone(), false, &|_, _| {}, &cancel)?;
                     lows.push(Some(Arc::new(low)));
-                    let mut res = run_stack_job(
-                        job,
-                        mk_opts(Some(cache.clone())),
-                        do_levels,
-                        false,
-                        &|p, m| send(0.5 + (k as f32 + p) / 5.0 * 0.48, format!("{name}: {m}")),
-                        &cancel,
-                    )?;
+                    let mut res = stack_job_frames(frames, filt, filters, mixed, mk_opts(Some(cache.clone())), false, &prog, &cancel)?;
                     if let Some(sh) = shift.filter(|_| res.planes == 3) {
                         let n = res.w * res.h;
                         for (c, d) in sh.iter().enumerate() {

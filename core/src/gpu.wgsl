@@ -130,8 +130,9 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let fw = pu(73u);
     let fh = pu(74u);
     let s = P[75];
-    let fx = s * f32(x) + (s - 1.0) * 0.5;
-    let fy = s * f32(y) + (s - 1.0) * 0.5;
+    // P[124], P[125]: offset of a held part (strictness comparison), 0 for a whole frame
+    let fx = s * (f32(x) + P[124]) + (s - 1.0) * 0.5;
+    let fy = s * (f32(y) + P[125]) + (s - 1.0) * 0.5;
     let msk = masked(fx, fy);
     if (P[76] < -0.5) {
         // already colour (or mono): normalise each plane
@@ -221,13 +222,16 @@ fn sample(u: f32, v: f32, out: ptr<function, array<f32, 3>>) -> bool {
 // A sum, B sumsq, C min, D max (interleaved: pixel*planes + c), CNT count per pixel
 @compute @workgroup_size(16, 16)
 fn acc1(@builtin(global_invocation_id) id: vec3<u32>) {
+    // the dispatch covers only this frame's box on the canvas: P[126], P[127] = its corner
+    let gx = id.x + pu(126u);
+    let gy = id.y + pu(127u);
     let cw = pu(0u);
     let ch = pu(1u);
-    if (id.x >= cw || id.y >= ch) { return; }
+    if (gx >= cw || gy >= ch) { return; }
     var px = array<f32, 3>(0.0, 0.0, 0.0);
-    if (!sample(f32(id.x), f32(id.y), &px)) { return; }
+    if (!sample(f32(gx), f32(gy), &px)) { return; }
     let planes = pu(4u);
-    let pi = id.y * cw + id.x;
+    let pi = gy * cw + gx;
     CNT[pi] = CNT[pi] + 1u;
     for (var c = 0u; c < planes; c = c + 1u) {
         let k = pi * planes + c;
@@ -279,17 +283,20 @@ fn fin1(@builtin(global_invocation_id) id: vec3<u32>) {
 // pass 2: C += w v, D += w for samples within kappa sigma
 @compute @workgroup_size(16, 16)
 fn acc2(@builtin(global_invocation_id) id: vec3<u32>) {
+    // the dispatch covers only this frame's box on the canvas: P[126], P[127] = its corner
+    let gx = id.x + pu(126u);
+    let gy = id.y + pu(127u);
     let cw = pu(0u);
     let ch = pu(1u);
-    if (id.x >= cw || id.y >= ch) { return; }
+    if (gx >= cw || gy >= ch) { return; }
     var px = array<f32, 3>(0.0, 0.0, 0.0);
-    if (!sample(f32(id.x), f32(id.y), &px)) { return; }
+    if (!sample(f32(gx), f32(gy), &px)) { return; }
     let planes = pu(4u);
-    let pi = id.y * cw + id.x;
+    let pi = gy * cw + gx;
     // single-pass mode (no clipping, P[9] on): this pass also counts the coverage
     if (P[9] > 0.5) { CNT[pi] = CNT[pi] + 1u; }
     let kap = P[7];
-    let w = P[8] * feather(canvas_to_frame(f32(id.x), f32(id.y)));
+    let w = P[8] * feather(canvas_to_frame(f32(gx), f32(gy)));
     for (var c = 0u; c < planes; c = c + 1u) {
         let k = pi * planes + c;
         if (abs(px[c] - A[k]) <= kap * max(B[k], 1.0e-6)) {
@@ -383,14 +390,20 @@ fn drizzle_visit(u: u32, v: u32, pass2: bool) {
 
 @compute @workgroup_size(16, 16)
 fn dacc1(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= pu(0u) || id.y >= pu(1u)) { return; }
-    drizzle_visit(id.x, id.y, false);
+    // the dispatch covers only this frame's box on the canvas: P[126], P[127] = its corner
+    let gx = id.x + pu(126u);
+    let gy = id.y + pu(127u);
+    if (gx >= pu(0u) || gy >= pu(1u)) { return; }
+    drizzle_visit(gx, gy, false);
 }
 
 @compute @workgroup_size(16, 16)
 fn dacc2(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= pu(0u) || id.y >= pu(1u)) { return; }
-    drizzle_visit(id.x, id.y, true);
+    // the dispatch covers only this frame's box on the canvas: P[126], P[127] = its corner
+    let gx = id.x + pu(126u);
+    let gy = id.y + pu(127u);
+    if (gx >= pu(0u) || gy >= pu(1u)) { return; }
+    drizzle_visit(gx, gy, true);
 }
 
 // drizzle pass-1 -> D mean (robust), E sigma; F, G cleared. Holes -> D = MASKED
@@ -460,5 +473,63 @@ fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         C[k] = 3.0e38;
         D[k] = -3.0e38;
+    }
+}
+
+// The live image: means of the current estimate over blocks of f x f canvas pixels, straight from
+// the sums, so that only the small image is read back (the strip's sums were up to 1.2 GB per
+// image). The same formulas as the CPU version had. Params: 100 mode (0 acc1, 1 acc2, 2 dacc1,
+// 3 dacc2), 101 clip, 102 f, 103 preview width, 104 first preview row, 105 rows, 106/107 canvas
+// rows drawn a..b, 108 canvas row of strip row 0, 109 canvas height; 61..63 reference sky.
+@compute @workgroup_size(16, 16)
+fn live(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cw = pu(0u);
+    let planes = pu(4u);
+    let mode = pu(100u);
+    let clip = P[101u] > 0.5;
+    let f = pu(102u);
+    let lw = pu(103u);
+    let ly0 = pu(104u);
+    let nly = pu(105u);
+    let a = pu(106u);
+    let b = pu(107u);
+    let y0 = pu(108u);
+    let chh = pu(109u);
+    let lx = id.x;
+    let j = id.y;
+    if (lx >= lw || j >= nly) { return; }
+    let ly = ly0 + j;
+    let r0 = max(ly * f, a);
+    let r1 = min(min((ly + 1u) * f, b), chh);
+    let c0 = lx * f;
+    let c1 = min((lx + 1u) * f, cw);
+    for (var c = 0u; c < planes; c = c + 1u) {
+        var s = 0.0;
+        var n = 0u;
+        for (var y = r0; y < r1; y = y + 1u) {
+            for (var x = c0; x < c1; x = x + 1u) {
+                let pi = (y - y0) * cw + x;
+                let k = pi * planes + c;
+                var ok = false;
+                var v = 0.0;
+                if (mode == 0u) {
+                    let cn = CNT[pi];
+                    if (cn > 0u) { v = A[k] / f32(cn) + P[61u + c]; ok = true; }
+                } else if (mode == 1u) {
+                    if (CNT[pi] > 0u) {
+                        if (D[k] > 0.0) { v = C[k] / D[k]; ok = true; } else if (clip) { v = A[k]; ok = true; }
+                    }
+                } else if (mode == 2u) {
+                    if (A[k] > 0.0) { v = B[k] / A[k] + P[61u + c]; ok = true; }
+                } else {
+                    if (F[k] > 0.0) { v = G[k] / F[k]; ok = true; } else if (D[k] > -1.0e29) { v = D[k]; ok = true; }
+                }
+                // finite only (NaN fails v == v)
+                if (ok && v == v && abs(v) < 3.0e38) { s = s + v; n = n + 1u; }
+            }
+        }
+        var m = 0.0;
+        if (n > 0u) { m = s / f32(n); }
+        DEB[(c * nly + j) * lw + lx] = m;
     }
 }

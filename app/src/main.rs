@@ -3,6 +3,7 @@
 use eframe::egui;
 
 mod compare_ui;
+mod vram;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use fitstack_core::align::AlignResult;
 use fitstack_core::cache::FrameCache;
@@ -77,6 +78,34 @@ struct StackJob {
     mixed: bool,
 }
 
+/// Milliseconds spent in native dialogs (file pickers, message boxes). They run inside a UI frame
+/// while the user picks a file; the UI watchdog leaves that time out (Windows logged 5-19 s
+/// "stalls" that were the user choosing a folder).
+static DIALOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run a native dialog, counting its time (see `DIALOG_MS`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_dialog<T>(f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    DIALOG_MS.fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+    r
+}
+
+/// Before a job: what to do if the free VRAM is short of what a GPU stack needs (`vram::make_room`:
+/// the user's command, unloading local AI models when `unload_ai`, naming what holds VRAM).
+fn set_gpu_hook(use_gpu: bool, cmd: &str, unload_ai: bool) {
+    if use_gpu {
+        let cmd = cmd.to_string();
+        fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(&cmd, unload_ai))));
+        // the VRAM other programs hold (the driver's budget may not show it)
+        fitstack_core::gpu::set_vram_probe(Some(Arc::new(vram::others_dedicated)));
+    } else {
+        fitstack_core::gpu::set_vram_hook(None);
+        fitstack_core::gpu::set_vram_probe(None);
+    }
+}
+
 /// Level solve (mosaic), local background matching, the stack (per filter and merged when the
 /// filters are mixed) and background neutralization. `send`: progress (0..1, text).
 fn run_stack_job(
@@ -88,6 +117,20 @@ fn run_stack_job(
     cancel: &AtomicBool,
 ) -> Result<StackResult, String> {
     let StackJob { mut frames, level_in, anchor, filt, filters, mixed } = job;
+    apply_levels(&mut frames, &level_in, anchor, do_levels, send, cancel)?;
+    stack_job_frames(frames, filt, filters, mixed, opts, neutral, send, cancel)
+}
+
+/// Level solve (mosaic, `do_levels`) and local background matching of the frames (nothing when
+/// `level_in` is empty). The strictness comparison does this once per choice for its two stacks.
+fn apply_levels(
+    frames: &mut [StackFrame],
+    level_in: &[(Arc<FrameInfo>, fitstack_core::align::Affine, f32)],
+    anchor: usize,
+    do_levels: bool,
+    send: &(dyn Fn(f32, String) + Sync),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     if !level_in.is_empty() {
         // the level solve and local background matching run over all filters together:
         // tried per filter (0.6.19 review), the merged M42 IRCUT+LP sky came out less flat
@@ -139,6 +182,22 @@ fn run_stack_job(
             ));
         }
     }
+    Ok(())
+}
+
+/// The stack of frames whose levels are set (per filter and merged when the filters are mixed) and
+/// background neutralization.
+#[allow(clippy::too_many_arguments)]
+fn stack_job_frames(
+    frames: Vec<StackFrame>,
+    filt: Vec<Option<String>>,
+    filters: Vec<Option<String>>,
+    mixed: bool,
+    opts: StackOpts,
+    neutral: bool,
+    send: &(dyn Fn(f32, String) + Sync),
+    cancel: &AtomicBool,
+) -> Result<StackResult, String> {
     // mixed filters (IRCUT + LP): each filter is stacked on its own onto one canvas and the
     // stacks are combined (nebula from all, stars from the reference filter)
     let res = if mixed {
@@ -709,6 +768,10 @@ struct App {
     low_memory: bool,
     stack_geo: Vec<fitstack_core::pipeline::GeoFrame>,
     use_gpu: bool,
+    /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
+    /// whether to unload local AI models (Ollama, LM Studio) — `vram::make_room`
+    gpu_free_cmd: String,
+    unload_ai: bool,
     gpu_name: Arc<std::sync::OnceLock<Option<String>>>,
     /// zoom and pan both views had after the last sync in the side-by-side view
     split_last: (f32, Vec2),
@@ -743,6 +806,8 @@ struct App {
     cache_hits: usize,
     /// when the last frame was drawn (a long gap while working = the UI thread was blocked)
     last_frame: std::time::Instant,
+    /// `DIALOG_MS` when the last frame began
+    last_dialog_ms: u64,
     /// background re-evaluation: request number, one running, settings changed meanwhile
     eval_gen: u64,
     eval_running: bool,
@@ -834,6 +899,8 @@ struct Settings {
     distortion: Option<bool>,
     low_memory: Option<bool>,
     gpu: Option<bool>,
+    gpu_free_cmd: Option<String>,
+    unload_ai: Option<bool>,
     flatten: Option<bool>,
     normalize: Option<bool>,
     thumb_size: Option<f32>,
@@ -901,7 +968,11 @@ const CACHE_MAX_BYTES: u64 = 4 << 30;
 
 /// Entries are valid only for this build of the analysis code (version + hash of core/src).
 fn frame_cache() -> FrameCache {
-    FrameCache::new(cache_dir(), concat!(env!("CARGO_PKG_VERSION"), "-", env!("SFS_CORE_HASH")))
+    // the tag is the analysis version, not the app's: an update keeps the saved results unless the
+    // analysis itself changed. The tags of 0.8.1 and 0.8.2-pre (app version and core hash) hold the
+    // same analysis (checked byte for byte) and are read too.
+    FrameCache::new(cache_dir(), &format!("analysis-{}", fitstack_core::cache::ANALYSIS_VERSION))
+        .with_aliases(&["0.8.1-8c908c601ced0acb", "0.8.2-pre-31d5b0c0db060fd5"])
 }
 
 /// The app was called FitStack up to 0.6.26: carry its settings over once (the old folder is kept).
@@ -1202,6 +1273,8 @@ impl App {
             low_memory: true,
             stack_geo: Vec::new(),
             use_gpu: true,
+            gpu_free_cmd: String::new(),
+            unload_ai: false,
             gpu_name: Arc::new(std::sync::OnceLock::new()),
             split_last: (1.0, Vec2::ZERO),
             split_resets: 0,
@@ -1234,6 +1307,7 @@ impl App {
             analyzed: 0,
             cache_hits: 0,
             last_frame: std::time::Instant::now(),
+            last_dialog_ms: 0,
             eval_gen: 0,
             eval_running: false,
             eval_dirty: false,
@@ -1341,6 +1415,8 @@ impl App {
             distortion: Some(self.distortion_on),
             low_memory: Some(self.low_memory),
             gpu: Some(self.use_gpu),
+            gpu_free_cmd: Some(self.gpu_free_cmd.clone()),
+            unload_ai: Some(self.unload_ai),
             flatten: Some(self.flatten),
             normalize: Some(self.normalize),
             thumb_size: Some(self.thumb_size),
@@ -1475,6 +1551,12 @@ impl App {
 
         if let Some(v) = st.gpu {
             self.use_gpu = v;
+        }
+        if let Some(c) = st.gpu_free_cmd {
+            self.gpu_free_cmd = c;
+        }
+        if let Some(v) = st.unload_ai {
+            self.unload_ai = v;
         }
         if let Some(v) = st.flatten {
             self.flatten = v;
@@ -2460,6 +2542,7 @@ impl App {
         let frames = frames;
         if let Some((stars, cometf)) = comet {
             let ref_bg = opts.ref_bg;
+            set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
             std::thread::spawn(move || {
                 let r = (|| -> Result<[StackResult; 3], String> {
                     let s1 = stack(
@@ -2502,6 +2585,7 @@ impl App {
             return;
         }
         let job = StackJob { frames, level_in, anchor, filt, filters, mixed };
+        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
         std::thread::spawn(move || {
             let send = |p: f32, m: String| {
                 let _ = tx.send(Msg::Progress(p, m));
@@ -2600,7 +2684,7 @@ impl App {
                         extra.push(("HISTORY".into(), stack_note, true));
                     }
                     if let Some(d) = &rf.date_obs {
-                        extra.push(("DATE-OBS".into(), d.clone(), true));
+                        extra.push(("DATE-OBS".into(), iso_date(d), true));
                     }
                     // RA/DEC of the image centre when the frames tell the orientation (mosaic,
                     // crop), else the reference pointing as before
@@ -3332,11 +3416,11 @@ impl App {
                         Err(e) => {
                             #[cfg(windows)]
                             {
-                                let _ = rfd::MessageDialog::new()
+                                let _ = in_dialog(|| rfd::MessageDialog::new()
                                     .set_level(rfd::MessageLevel::Error)
                                     .set_title(tr("保存失敗", "Save failed"))
                                     .set_description(&e)
-                                    .show();
+                                    .show());
                             }
                             trf!("保存失敗: {e}", "Save failed: {e}")
                         }
@@ -3736,6 +3820,22 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // the language buttons go to the right end of this row when the buttons left room for
+        // them in the last frame, else to the row below (right-aligned on a narrow window they
+        // were drawn over "保存…" and "枚数・露出")
+        let end_id = egui::Id::unique("top_bar_end");
+        let right = ui.available_rect_before_wrap().right();
+        let end: f32 = ui.ctx().data(|d| d.get_temp(end_id)).unwrap_or(0.0);
+        let lang_here = end + 150.0 <= right;
+        let lang = |ui: &mut egui::Ui| {
+            let mut en = fitstack_core::i18n::english();
+            let before = en;
+            ui.selectable_value(&mut en, true, "English");
+            ui.selectable_value(&mut en, false, "日本語");
+            if en != before {
+                fitstack_core::i18n::set_english(en);
+            }
+        };
         ui.horizontal(|ui| {
             // opening another folder is possible while one is still being read (it is cancelled)
             let loading = matches!(self.job, Job::Analyze | Job::Align);
@@ -3747,7 +3847,7 @@ impl App {
                         if !self.folder_text.is_empty() {
                             dlg = dlg.set_directory(&self.folder_text);
                         }
-                        if let Some(d) = dlg.pick_folder() {
+                        if let Some(d) = in_dialog(|| dlg.pick_folder()) {
                             self.request_open(list_fits(&d), &ctx);
                         }
                     }
@@ -3770,7 +3870,7 @@ impl App {
                         let mut dlg = rfd::FileDialog::new();
                         let d = self.search_root_default();
                         dlg = dlg.set_directory(&d);
-                        if let Some(d) = dlg.pick_folder() {
+                        if let Some(d) = in_dialog(|| dlg.pick_folder()) {
                             self.add_paths(list_fits(&d), &ctx);
                         }
                     }
@@ -3789,7 +3889,7 @@ impl App {
                     #[cfg(windows)]
                     {
                         let dlg = rfd::FileDialog::new().set_directory(self.search_root_default()).set_title(tr("検索するフォルダ（この下を探します）", "Folder to search (including subfolders)"));
-                        if let Some(d) = dlg.pick_folder() {
+                        if let Some(d) = in_dialog(|| dlg.pick_folder()) {
                             self.start_search(d, &ctx);
                         }
                     }
@@ -3814,7 +3914,7 @@ impl App {
                         if !self.folder_text.is_empty() {
                             dlg = dlg.set_directory(&self.folder_text);
                         }
-                        if let Some(p) = dlg.save_file() {
+                        if let Some(p) = in_dialog(|| dlg.save_file()) {
                             self.start_save(p, &ctx);
                         }
                     }
@@ -3843,23 +3943,29 @@ impl App {
             if self.busy() && self.job != Job::Save && ui.button(tr("■ 中止", "■ Cancel")).clicked() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
+            let x = ui.cursor().min.x;
+            ui.ctx().data_mut(|d| d.insert_temp(end_id, x));
             // UI language at the right end (saved with the settings)
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut en = fitstack_core::i18n::english();
-                let before = en;
-                ui.selectable_value(&mut en, true, "English");
-                ui.selectable_value(&mut en, false, "日本語");
-                if en != before {
-                    fitstack_core::i18n::set_english(en);
-                }
-            });
+            if lang_here {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), lang);
+            }
         });
         ui.horizontal(|ui| {
-            let pb = egui::ProgressBar::new(self.progress)
-                .desired_width(220.0)
-                .show_percentage();
-            ui.add(pb);
-            ui.label(&self.status);
+            let status = |ui: &mut egui::Ui| {
+                let pb = egui::ProgressBar::new(self.progress)
+                    .desired_width(220.0)
+                    .show_percentage();
+                ui.add(pb);
+                ui.label(&self.status);
+            };
+            if lang_here {
+                status(ui);
+            } else {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    lang(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), status);
+                });
+            }
         });
     }
 
@@ -4004,6 +4110,21 @@ impl App {
                 };
                 ui.checkbox(&mut self.use_gpu, trf!("GPUでスタック（{gname}）", "Stack on the GPU ({gname})"))
                     .on_hover_text(tr("失敗した場合は自動でCPU処理に切り替えます。ログ: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log", "Falls back to the CPU automatically if it fails. Log: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log"));
+                ui.add_enabled_ui(self.use_gpu, |ui| {
+                    ui.checkbox(&mut self.unload_ai, tr("VRAMが足りないとき、ローカルAIのモデルを外す（Ollama・LM Studio）", "When VRAM is short, unload local AI models (Ollama, LM Studio)"))
+                        .on_hover_text(tr(
+                            "ほかのアプリがGPUのメモリ（VRAM）を持っていると、こちらは空いている分しか使えません（Windowsはほかのアプリの分を取り上げません）。足りないときだけ、動いているOllama・LM Studioに読み込み中のモデルを外させます（Ollamaは次に使うとき自動で読み込み直します）。それでも足りなければ、VRAMを使っているアプリをログと表示に出し、帯に分けるかCPUで処理します。こちらのVRAMは処理が終われば返します。",
+                            "If other programs hold GPU memory (VRAM), this one can use only what is free (Windows does not take it from them). Only when it is short, a running Ollama or LM Studio is asked to unload its models (Ollama loads one again when next used). If still short, the programs holding VRAM are named in the log and the message, and the stack runs in strips or on the CPU. This program gives its VRAM back when the job ends.",
+                        ));
+                    ui.horizontal(|ui| {
+                        ui.label(tr("足りないときに実行", "When short, run"));
+                        ui.add(egui::TextEdit::singleline(&mut self.gpu_free_cmd).desired_width(220.0).hint_text(tr("例: ollama stop モデル名", "e.g. ollama stop model-name")))
+                            .on_hover_text(tr(
+                                "VRAMが足りないとき、ほかのアプリにVRAMを手放させるコマンド（上で外せないアプリ用。例: ollama stop モデル名、lms unload --all）。最長60秒待ちます。",
+                                "A command that makes another program let go of VRAM, run when it is short (for programs the option above cannot unload; e.g. ollama stop model-name, lms unload --all). Waits up to 60 s.",
+                            ));
+                    });
+                });
                 ui.horizontal(|ui| {
                     ui.label(tr("ベイヤー配列", "Bayer pattern"));
                     egui::ComboBox::from_id_salt("cfa").selected_text(self.cfa_sel.label()).show_ui(ui, |ui| {
@@ -4601,14 +4722,16 @@ impl App {
             ui.separator();
         }
         if let Some(l) = &self.live_label {
-            ui.label(egui::RichText::new(l).color(pal::AMBER));
+            ui.add(egui::Label::new(egui::RichText::new(l).color(pal::AMBER)).truncate()).on_hover_text(l);
             return;
         }
-        ui.label(if self.stack.is_some() {
+        let text = if self.stack.is_some() {
             self.stack_info.clone()
         } else {
             tr("未スタック", "Not stacked").into()
-        });
+        };
+        // one line, cut with "…" at the edge (the whole text on hover)
+        ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
     }
 
     /// Header items of the selected frame (comet nucleus marks, name, rotation and shift).
@@ -4652,6 +4775,73 @@ impl App {
         }
     }
 
+    /// The row above the image: view, live view, which image, its header.
+    fn view_bar(&mut self, ui: &mut egui::Ui, split: bool, tall: bool, bar_id: egui::Id) {
+        let left = ui.max_rect().min.x;
+        // width of the buttons (the header after them truncates), for the next frame's layout
+        let fixed_w = |ui: &mut egui::Ui| {
+            let w = ui.cursor().min.x - left;
+            ui.ctx().data_mut(|d| d.insert_temp(bar_id, w));
+        };
+        ui.label(egui::RichText::new(tr("表示", "View")).color(pal::MUTED));
+        for (l, name) in [
+            (Layout::Auto, tr("自動", "Auto")),
+            (Layout::Split, tr("並べる", "Side by side")),
+            (Layout::Single, tr("1枚", "Single")),
+        ] {
+            ui.selectable_value(&mut self.layout, l, name);
+        }
+        if self.layout == Layout::Auto && self.stack.is_some() {
+            ui.label(
+                egui::RichText::new(if tall {
+                    tr("縦長 → 並べて表示", "tall → side by side")
+                } else {
+                    tr("横長 → 1枚ずつ", "wide → one at a time")
+                })
+                .small()
+                .color(pal::MUTED),
+            );
+        }
+        ui.separator();
+        // live view while stacking (takes effect from the next stack)
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.label(egui::RichText::new(tr("途中経過", "Live")).color(pal::MUTED))
+                .on_hover_text(tr(
+                    "スタック中に、足しているフレームとそこまでの結果を表示（オンにするとスタックが遅くなります）",
+                    "While stacking, show the frame being added and the result so far (slows stacking down)",
+                ));
+            for (m, name) in [
+                (LiveMode::Off, tr("オフ", "Off")),
+                (LiveMode::Sec1, tr("1秒", "1 s")),
+                (LiveMode::Every, tr("全部", "Every frame")),
+            ] {
+                ui.selectable_value(&mut self.live_mode, m, name);
+            }
+        });
+        ui.separator();
+        if !split {
+            ui.selectable_value(
+                &mut self.view,
+                View::Stack,
+                tr("スタック結果", "Stack"),
+            );
+            ui.selectable_value(
+                &mut self.view,
+                View::Frame,
+                tr("選択フレーム", "Frame"),
+            );
+            ui.separator();
+            fixed_w(ui);
+            match self.view {
+                View::Stack => self.stack_header(ui),
+                View::Frame => self.frame_header(ui),
+            }
+        }
+        if split {
+            fixed_w(ui);
+        }
+    }
+
     fn central(&mut self, ui: &mut egui::Ui) {
         // side by side for tall images (Seestar), one at a time for wide ones (DRACO, mosaics)
         let tall = {
@@ -4668,66 +4858,32 @@ impl App {
                 Layout::Single => false,
                 Layout::Auto => tall,
             };
+        // version at the right edge only when there is room for it: the buttons do not shrink,
+        // and on a narrow window they were drawn over it ("スタック結果 ma選択フレームacker").
+        // The window title carries the version too.
+        let ver = format!("{APP_NAME} v{VERSION}");
+        let ver_w = egui::WidgetText::from(egui::RichText::new(&ver).weak())
+            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+            .size()
+            .x
+            + ui.spacing().item_spacing.x;
+        let bar_id = egui::Id::unique("view_bar_fixed_w");
+        let fixed: f32 = ui.ctx().data(|d| d.get_temp(bar_id)).unwrap_or(f32::INFINITY);
+        // room for the buttons, some of the header text and the version
+        let show_ver = fixed + 160.0 + ver_w <= ui.available_width();
         ui.horizontal(|ui| {
-            // version first (right edge), the rest gets what is left so long names truncate
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{APP_NAME} v{VERSION}")).weak());
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(tr("表示", "View")).color(pal::MUTED));
-                    for (l, name) in [
-                        (Layout::Auto, tr("自動", "Auto")),
-                        (Layout::Split, tr("並べる", "Side by side")),
-                        (Layout::Single, tr("1枚", "Single")),
-                    ] {
-                        ui.selectable_value(&mut self.layout, l, name);
-                    }
-                    if self.layout == Layout::Auto && self.stack.is_some() {
-                        ui.label(
-                            egui::RichText::new(if tall {
-                                tr("縦長 → 並べて表示", "tall → side by side")
-                            } else {
-                                tr("横長 → 1枚ずつ", "wide → one at a time")
-                            })
-                            .small()
-                            .color(pal::MUTED),
-                        );
-                    }
-                    ui.separator();
-                    // live view while stacking (takes effect from the next stack)
-                    ui.add_enabled_ui(!self.busy(), |ui| {
-                        ui.label(egui::RichText::new(tr("途中経過", "Live")).color(pal::MUTED))
-                            .on_hover_text(tr(
-                                "スタック中に、足しているフレームとそこまでの結果を表示（オンにするとスタックが遅くなります）",
-                                "While stacking, show the frame being added and the result so far (slows stacking down)",
-                            ));
-                        for (m, name) in [
-                            (LiveMode::Off, tr("オフ", "Off")),
-                            (LiveMode::Sec1, tr("1秒", "1 s")),
-                            (LiveMode::Every, tr("全部", "Every frame")),
-                        ] {
-                            ui.selectable_value(&mut self.live_mode, m, name);
-                        }
+            if show_ver {
+                // version first (right edge), the rest gets what is left so long names truncate
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(&ver).weak());
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        self.view_bar(ui, split, tall, bar_id);
                     });
-                    ui.separator();
-                    if !split {
-                        ui.selectable_value(
-                            &mut self.view,
-                            View::Stack,
-                            tr("スタック結果", "Stack"),
-                        );
-                        ui.selectable_value(
-                            &mut self.view,
-                            View::Frame,
-                            tr("選択フレーム", "Frame"),
-                        );
-                        ui.separator();
-                        match self.view {
-                            View::Stack => self.stack_header(ui),
-                            View::Frame => self.frame_header(ui),
-                        }
-                    }
                 });
-            });
+            } else {
+                // a narrow window: the row wraps instead of running off the edge
+                ui.horizontal_wrapped(|ui| self.view_bar(ui, split, tall, bar_id));
+            }
         });
         if split || self.view == View::Stack {
             // (not over a live image: the crop belongs to the finished result)
@@ -4849,6 +5005,18 @@ fn exposure_tag(secs: f64) -> String {
         format!("{}h{:02}min", m / 60, m % 60)
     } else {
         format!("{m}min")
+    }
+}
+
+/// DATE-OBS in the usual form: Vaonis writes "2023-05-10 12:32:00 UTC", which other programs
+/// do not read as a time.
+fn iso_date(d: &str) -> String {
+    let t = d.trim();
+    let t = t.strip_suffix("UTC").or_else(|| t.strip_suffix("UT")).or_else(|| t.strip_suffix("GMT")).unwrap_or(t).trim_end();
+    if !t.contains('T') && t.contains(' ') && fitstack_core::pipeline::parse_time_s(t).is_some() {
+        t.replacen(' ', "T", 1)
+    } else {
+        d.to_string()
     }
 }
 
@@ -5035,22 +5203,31 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // any frame that takes half a second or more (work done on the UI thread itself, idle or
         // not) goes to the log when it ends
-        struct FrameTimer(std::time::Instant);
+        struct FrameTimer(std::time::Instant, u64);
         impl Drop for FrameTimer {
             fn drop(&mut self) {
-                let t = self.0.elapsed().as_secs_f64();
+                // without the time the user spent in a file dialog during this frame
+                let dialog = DIALOG_MS.load(Ordering::Relaxed).saturating_sub(self.1) as f64 / 1000.0;
+                let t = self.0.elapsed().as_secs_f64() - dialog;
                 if t >= 0.5 {
                     fitstack_core::gpu::log(&format!("UI frame took {t:.1} s"));
                 }
             }
         }
-        let _timer = FrameTimer(std::time::Instant::now());
+        let dialog_ms = DIALOG_MS.load(Ordering::Relaxed);
+        let _timer = FrameTimer(std::time::Instant::now(), dialog_ms);
         let ctx = ui.ctx().clone();
         // while working the window keeps redrawing (spinner, progress); a gap of a second or more
         // means the UI thread was busy itself, which leaves the window "not responding"
         let now = std::time::Instant::now();
-        let gap = now.duration_since(self.last_frame).as_secs_f64();
+        // (a file dialog of the previous frame is not a stall)
+        let gap = now.duration_since(self.last_frame).as_secs_f64() - dialog_ms.saturating_sub(self.last_dialog_ms) as f64 / 1000.0;
         self.last_frame = now;
+        self.last_dialog_ms = dialog_ms;
+        // the GPU's memory goes back when no job needs it (a local AI model shares the VRAM)
+        if !self.busy() && fitstack_core::gpu::held() {
+            std::thread::spawn(fitstack_core::gpu::release);
+        }
         if self.busy() {
             if gap >= 1.0 {
                 fitstack_core::gpu::log(&format!("UI blocked {gap:.1} s while working ({:?})", self.job));
@@ -5243,12 +5420,14 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1500.0, 950.0])
+            // narrower, the top row no longer fits (its buttons do not shrink)
+            .with_min_inner_size([1040.0, 600.0])
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
                 width: 64,
                 height: 64,
             }))
-            .with_title(APP_NAME),
+            .with_title(format!("{APP_NAME} v{VERSION}")),
         ..Default::default()
     };
     eframe::run_native(APP_DIR, opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

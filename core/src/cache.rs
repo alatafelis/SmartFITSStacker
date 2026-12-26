@@ -21,16 +21,52 @@ const MAGIC: &[u8; 4] = b"SFSC";
 const FORMAT: u32 = 1;
 const EXT: &str = "sfc";
 
+/// Version of what the analysis gives (the saved `FrameInfo`) and of the entry format. Raise it when
+/// `analyze_frame` gives different results or the format changes (the test `analysis_unchanged`
+/// fails then), and only then: saved results stay valid across app versions. Before 0.8.2 the
+/// cache tag was the app version and a hash of the core sources, so every update analysed again.
+pub const ANALYSIS_VERSION: u32 = 1;
+
+/// A Vaonis (Stellina, Vespera) entry analysed before 0.8.2 read the colours and the exposure
+/// wrongly (rows stored bottom-up, EXPOSURE in ms): checked against the header (only for these
+/// files, so the others keep their saved results).
+fn vaonis_stale(info: &FrameInfo, path: &Path, choice: CfaChoice) -> bool {
+    if !info.instrument.as_deref().is_some_and(crate::pipeline::is_vaonis_name) {
+        return false;
+    }
+    let Ok((h, _)) = crate::fits::read_header(path) else { return true };
+    let planes = if h.get_i64("NAXIS").unwrap_or(2) >= 3 { h.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
+    let cfa = if planes != 1 {
+        None
+    } else {
+        match choice {
+            CfaChoice::Auto => crate::pipeline::header_cfa(&h),
+            CfaChoice::Mono => None,
+            CfaChoice::Force(c) => Some(c),
+        }
+    };
+    let exp = h.exposure_s().unwrap_or(1.0).max(1e-6);
+    info.cfa != cfa || (info.exptime - exp).abs() > 1e-6 * exp
+}
+
 pub struct FrameCache {
     dir: PathBuf,
     tag: String,
+    aliases: Vec<String>,
 }
 
 impl FrameCache {
     /// `dir`: cache folder (created on first write). `tag`: program version; entries written by
     /// another version are ignored (and pruned eventually).
     pub fn new(dir: PathBuf, tag: &str) -> FrameCache {
-        FrameCache { dir, tag: tag.to_string() }
+        FrameCache { dir, tag: tag.to_string(), aliases: Vec::new() }
+    }
+
+    /// Older tags whose entries hold the same analysis (read, and moved to the current tag when
+    /// found): an app update does not throw the saved results away.
+    pub fn with_aliases(mut self, tags: &[&str]) -> FrameCache {
+        self.aliases = tags.iter().map(|t| t.to_string()).collect();
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -39,6 +75,10 @@ impl FrameCache {
 
     /// Full key text and the entry file it is stored in; None if the file cannot be stat'ed.
     fn key(&self, path: &Path, choice: CfaChoice, sigma: f32) -> Option<(String, PathBuf)> {
+        self.key_for(&self.tag, path, choice, sigma)
+    }
+
+    fn key_for(&self, tag: &str, path: &Path, choice: CfaChoice, sigma: f32) -> Option<(String, PathBuf)> {
         let md = std::fs::metadata(path).ok()?;
         let mtime = md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -47,7 +87,7 @@ impl FrameCache {
             CfaChoice::Mono => "mono",
             CfaChoice::Force(c) => c.name(),
         };
-        let key = format!("{}|{}|{}|{}|{}|{:08x}", self.tag, abs.display(), md.len(), mtime, ch, sigma.to_bits());
+        let key = format!("{}|{}|{}|{}|{}|{:08x}", tag, abs.display(), md.len(), mtime, ch, sigma.to_bits());
         let file = self.dir.join(format!("{:016x}.{EXT}", fnv1a(key.as_bytes())));
         Some((key, file))
     }
@@ -55,8 +95,28 @@ impl FrameCache {
     /// Cached analysis of `path`, if there is a valid entry for the file as it is now.
     pub fn get(&self, path: &Path, choice: CfaChoice, sigma: f32) -> Option<FrameInfo> {
         let (key, file) = self.key(path, choice, sigma)?;
-        let bytes = std::fs::read(&file).ok()?;
-        let mut info = decode(&bytes, &key)?;
+        let mut info = match std::fs::read(&file).ok().and_then(|b| decode(&b, &key)) {
+            Some(i) => i,
+            None => {
+                // an entry under an older tag with the same analysis: moved to the current tag
+                let (info, old) = self.aliases.iter().find_map(|t| {
+                    let (k, f) = self.key_for(t, path, choice, sigma)?;
+                    let i = decode(&std::fs::read(&f).ok()?, &k)?;
+                    Some((i, f))
+                })?;
+                if vaonis_stale(&info, path, choice) {
+                    let _ = std::fs::remove_file(old);
+                    return None;
+                }
+                self.put(path, choice, sigma, &info);
+                let _ = std::fs::remove_file(old);
+                return self.get_moved(path, info);
+            }
+        };
+        if vaonis_stale(&info, path, choice) {
+            let _ = std::fs::remove_file(&file);
+            return None;
+        }
         // the path the folder was opened with (the key uses the canonical one)
         info.path = path.to_path_buf();
         info.name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -64,6 +124,13 @@ impl FrameCache {
         if let Ok(f) = std::fs::File::options().write(true).open(&file) {
             let _ = f.set_modified(SystemTime::now());
         }
+        Some(info)
+    }
+
+    /// An entry just moved from an older tag: the opened path, as `get` gives it.
+    fn get_moved(&self, path: &Path, mut info: FrameInfo) -> Option<FrameInfo> {
+        info.path = path.to_path_buf();
+        info.name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         Some(info)
     }
 
@@ -488,4 +555,64 @@ fn decode(bytes: &[u8], key: &str) -> Option<FrameInfo> {
         is_dwarf,
         stack_kind,
     })
+}
+
+#[cfg(test)]
+mod analysis_tests {
+    use super::*;
+    use crate::pipeline::{analyze_frame, CfaChoice};
+
+    /// A small Bayer frame with stars and a sky gradient, as a 16-bit FITS.
+    fn synthetic_fits(path: &Path) {
+        let (w, h) = (320usize, 240usize);
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        let stars: Vec<(f64, f64, f64)> = (0..40).map(|_| (10.0 + rnd() * 300.0, 10.0 + rnd() * 220.0, 2000.0 + rnd() * 20000.0)).collect();
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut v = 1500.0 + 2.0 * x as f64 + 1.0 * y as f64 + (rnd() - 0.5) * 60.0;
+                for &(sx, sy, a) in &stars {
+                    let d2 = (x as f64 - sx).powi(2) + (y as f64 - sy).powi(2);
+                    v += a * (-d2 / (2.0 * 1.6 * 1.6)).exp();
+                }
+                px.push(v.clamp(0.0, 65535.0) as u16);
+            }
+        }
+        let mut hdr = String::new();
+        for c in ["SIMPLE  =                    T", "BITPIX  =                   16", "NAXIS   =                    2", &format!("NAXIS1  = {w:>20}"), &format!("NAXIS2  = {h:>20}"), "BZERO   =                32768", "BSCALE  =                    1", "BAYERPAT= 'RGGB    '", "EXPTIME =                 10.0", "END"] {
+            hdr.push_str(&format!("{c:<80}"));
+        }
+        while hdr.len() % 2880 != 0 {
+            hdr.push(' ');
+        }
+        let mut bytes = hdr.into_bytes();
+        for v in px {
+            bytes.extend_from_slice(&((v as i32 - 32768) as i16).to_be_bytes());
+        }
+        while bytes.len() % 2880 != 0 {
+            bytes.push(0);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The analysis of a fixed frame, bit for bit. When this fails the analysis gives other
+    /// results: raise `ANALYSIS_VERSION` (saved results of the old analysis are then not used) and
+    /// put the new value here.
+    #[test]
+    fn analysis_unchanged() {
+        let dir = std::env::temp_dir().join(format!("sfs_ana_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("synthetic.fits");
+        synthetic_fits(&p);
+        let info = analyze_frame(&p, CfaChoice::Auto, 5.0).unwrap();
+        let h = fnv1a(&encode(&info, "t"));
+        if std::env::var_os("SFS_KEEP_SYNTH").is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!((ANALYSIS_VERSION, format!("{h:016x}")), (1, "8f4e79ffc2fdda25".to_string()), "the analysis changed: raise ANALYSIS_VERSION");
+    }
 }

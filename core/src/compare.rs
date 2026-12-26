@@ -4,7 +4,8 @@
 
 use crate::align::Affine;
 use crate::trf;
-use crate::pipeline::{preload, FrameInfo, PreFrame, StackFrame, StackOpts, StackResult};
+use crate::pipeline::{load_raw, preload, preload_from, DebayerMode, FrameInfo, PreFrame, StackFrame, StackOpts, StackResult};
+use std::sync::Arc;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -80,28 +81,7 @@ pub fn build_cache(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(crate::i18n::cancelled());
                 }
-                let pre = preload(sf, o)?;
-                // region corners -> image pixels of this frame (affine; the margin covers distortion)
-                let f = Affine::scale_offset(pre.s, (pre.s - 1.0) / 2.0);
-                let m = f.inverse().compose(&sf.t.inverse()).compose(&c2r);
-                let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                for (u, v) in [(0.0, 0.0), (cw as f64, 0.0), (0.0, ch as f64), (cw as f64, ch as f64)] {
-                    let (x, y) = m.apply(u, v);
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
-                let clampi = |v: f64, hi: usize| -> usize { v.clamp(0.0, hi as f64) as usize };
-                // plus this frame's largest distortion shift (frame pixels: generous for super-pixel)
-                let mg = MARGIN + sf.dist.as_ref().map_or(0.0, |d| d.max_shift.ceil());
-                // at least 2x2 (a frame off the region keeps a corner that no canvas pixel reaches)
-                let xa = clampi((x0 - mg).floor(), pre.w - 2);
-                let ya = clampi((y0 - mg).floor(), pre.h - 2);
-                let xb = clampi((x1 + mg).ceil(), pre.w).max(xa + 2);
-                let yb = clampi((y1 + mg).ceil(), pre.h).max(ya + 2);
-                let cut = pre.cut(xa, ya, xb, yb);
-                let small = (low > 1 && pre.w >= low * 8 && pre.h >= low * 8).then(|| pre.shrink(low));
+                let (cut, small) = read_frame(sf, o, cw, ch, c2r, low)?;
                 let k = done.fetch_add(1, Ordering::Relaxed) + 1;
                 progress(k as f32 / n as f32, &trf!("比較用に読み込み {}/{}", "Reading for the comparison {}/{}", k, n));
                 Ok((sf.path.clone(), cut, small))
@@ -118,6 +98,110 @@ pub fn build_cache(
     }
     Ok((RegionCache { map }, RegionCache { map: lowmap }))
 }
+
+/// The part of the frame held for the region (image pixels x0, y0, x1, y1) for an image of w x h
+/// pixels of `s` frame pixels.
+fn region_rect(sf: &StackFrame, s: f64, w: usize, h: usize, cw: usize, ch: usize, c2r: Affine) -> (usize, usize, usize, usize) {
+    // region corners -> image pixels of this frame (affine; the margin covers distortion)
+    let f = Affine::scale_offset(s, (s - 1.0) / 2.0);
+    let m = f.inverse().compose(&sf.t.inverse()).compose(&c2r);
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (u, v) in [(0.0, 0.0), (cw as f64, 0.0), (0.0, ch as f64), (cw as f64, ch as f64)] {
+        let (x, y) = m.apply(u, v);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let clampi = |v: f64, hi: usize| -> usize { v.clamp(0.0, hi as f64) as usize };
+    // plus this frame's largest distortion shift (frame pixels: generous for super-pixel)
+    let mg = MARGIN + sf.dist.as_ref().map_or(0.0, |d| d.max_shift.ceil());
+    // at least 2x2 (a frame off the region keeps a corner that no canvas pixel reaches)
+    let xa = clampi((x0 - mg).floor(), w - 2);
+    let ya = clampi((y0 - mg).floor(), h - 2);
+    let xb = clampi((x1 + mg).ceil(), w).max(xa + 2);
+    let yb = clampi((y1 + mg).ceil(), h).max(ya + 2);
+    (xa, ya, xb, yb)
+}
+
+/// One frame for the comparison: the part on the region, and the whole frame shrunk by `low`
+/// (when `low` > 1 and the frame is large enough), the same bit for bit as `preload` followed by
+/// `PreFrame::cut` and `PreFrame::shrink`. With the bilinear debayer and no flattening the frame is
+/// debayered `low` rows at a time and never held whole in colour (100 MB for 2160x3840).
+fn read_frame(sf: &StackFrame, o: &StackOpts, cw: usize, ch: usize, c2r: Affine, low: usize) -> Result<(PreFrame, Option<PreFrame>), String> {
+    let whole = |pre: PreFrame| -> (PreFrame, Option<PreFrame>) {
+        let (xa, ya, xb, yb) = region_rect(sf, pre.s, pre.w, pre.h, cw, ch, c2r);
+        let cut = pre.cut(xa, ya, xb, yb);
+        let small = (low > 1 && pre.w >= low * 8 && pre.h >= low * 8).then(|| pre.shrink(low));
+        (cut, small)
+    };
+    if o.debayer != DebayerMode::Bilinear || o.flatten_bg {
+        return Ok(whole(preload(sf, o)?));
+    }
+    let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
+    let Some(cfa) = cfa.or(sf.cfa).filter(|_| img.planes == 1) else {
+        // no debayer: as preload
+        return Ok(whole(preload_from(o, img, None)?));
+    };
+    let (w, h) = (img.w, img.h);
+    if !o.hot.is_empty() && w == o.ref_w && h == o.ref_h {
+        crate::cfa::fix_pixels(&mut img.data, w, h, Some(cfa), &o.hot);
+    }
+    let rect = region_rect(sf, 1.0, w, h, cw, ch, c2r);
+    Ok(cut_and_shrink(&img.data, w, h, cfa, rect, low))
+}
+
+/// The region part (`rect` = x0, y0, x1, y1) and the frame shrunk by `low` of a Bayer frame,
+/// debayered `low` rows at a time.
+fn cut_and_shrink(raw: &[f32], w: usize, h: usize, cfa: crate::cfa::Cfa, rect: (usize, usize, usize, usize), low: usize) -> (PreFrame, Option<PreFrame>) {
+    let (xa, ya, xb, yb) = rect;
+    let (cwid, chgt) = (xb - xa, yb - ya);
+    let mut cut = vec![0f32; cwid * chgt * 3];
+    let small_on = low > 1 && w >= low * 8 && h >= low * 8;
+    let d = low.max(1);
+    let (sw, sh) = (w / d, h / d);
+    let mut small = if small_on { vec![0f32; sw * sh * 3] } else { Vec::new() };
+    let inv = 1.0 / (d * d) as f32;
+    let mut y = 0;
+    while y < h {
+        let y1 = (y + d).min(h);
+        let need_cut = y1 > ya && y < yb;
+        let need_small = small_on && y1 <= sh * d;
+        if need_cut || need_small {
+            let band = crate::cfa::debayer_bilinear_rows(raw, w, h, cfa, y, y1);
+            let m = w * (y1 - y);
+            if need_cut {
+                for yy in y.max(ya)..y1.min(yb) {
+                    for p in 0..3 {
+                        let src = &band[p * m + (yy - y) * w + xa..p * m + (yy - y) * w + xb];
+                        let at = p * cwid * chgt + (yy - ya) * cwid;
+                        cut[at..at + cwid].copy_from_slice(src);
+                    }
+                }
+            }
+            if need_small {
+                // box mean of d x d pixels, summed as `PreFrame::shrink` does
+                let by = y / d;
+                for p in 0..3 {
+                    let src = &band[p * m..(p + 1) * m];
+                    for bx in 0..sw {
+                        let mut acc = 0f32;
+                        for k in 0..d {
+                            let r = k * w + bx * d;
+                            acc += src[r..r + d].iter().sum::<f32>();
+                        }
+                        small[p * sw * sh + by * sw + bx] = acc * inv;
+                    }
+                }
+            }
+        }
+        y = y1;
+    }
+    let cut = PreFrame { data: Arc::new(cut), w: cwid, h: chgt, s: 1.0, planes: 3, ox: xa, oy: ya, fw: w, fh: h };
+    let small = small_on.then(|| PreFrame { data: Arc::new(small), w: sw, h: sh, s: d as f64, planes: 3, ox: 0, oy: 0, fw: sw, fh: sh });
+    (cut, small)
+}
+
 
 /// Canvas of the whole field shrunk by `low` (same placement as the real stack's canvas).
 pub fn low_canvas(frames: &[StackFrame], o: &StackOpts, low: usize) -> (usize, usize, Affine) {
@@ -584,5 +668,38 @@ mod tests {
         // without the unevenness: all
         let plain: Vec<Option<Metrics>> = all.iter().map(|x| x.map(|x| Metrics { uneven: None, ..x })).collect();
         assert_eq!(recommend(&plain), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::cfa::Cfa;
+
+    #[test]
+    fn banded_read_matches_whole_frame() {
+        let mut seed = 99u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for (w, h, low) in [(200, 150, 16), (257, 131, 16), (130, 129, 16), (64, 64, 4), (40, 30, 16)] {
+            let raw: Vec<f32> = (0..w * h).map(|_| rnd()).collect();
+            for cfa in [Cfa::RGGB, Cfa::GBRG] {
+                let full = PreFrame { data: Arc::new(crate::cfa::debayer_bilinear(&raw, w, h, cfa)), w, h, s: 1.0, planes: 3, ox: 0, oy: 0, fw: w, fh: h };
+                for rect in [(0, 0, w, h), (3, 5, w / 2, h / 2 + 7), (w - 9, h - 4, w, h), (17, 0, 40, 2)] {
+                    let (c, sm) = cut_and_shrink(&raw, w, h, cfa, rect, low);
+                    let rc = full.cut(rect.0, rect.1, rect.2, rect.3);
+                    assert_eq!((c.w, c.h, c.ox, c.oy, c.fw, c.fh, c.s, c.planes), (rc.w, rc.h, rc.ox, rc.oy, rc.fw, rc.fh, rc.s, rc.planes));
+                    assert!(c.data.iter().zip(rc.data.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "cut {w}x{h} {rect:?}");
+                    let want = (low > 1 && w >= low * 8 && h >= low * 8).then(|| full.shrink(low));
+                    assert_eq!(sm.is_some(), want.is_some());
+                    if let (Some(a), Some(b)) = (sm, want) {
+                        assert_eq!((a.w, a.h, a.s, a.fw, a.fh), (b.w, b.h, b.s, b.fw, b.fh));
+                        assert!(a.data.iter().zip(b.data.iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "shrink {w}x{h}");
+                    }
+                }
+            }
+        }
     }
 }
