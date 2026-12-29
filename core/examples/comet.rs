@@ -57,7 +57,10 @@ fn main() {
     let c = AtomicBool::new(false);
     let s1 = stack(&mk(false), &o, &|_, _| {}, &c).unwrap();
     let s2 = stack(&mk(true), &o, &|_, _| {}, &c).unwrap();
-    let s3 = comet_composite(&s1, &s2, rf.chan_bg);
+    let mut ts: Vec<f64> = (0..n).filter_map(|i| frames[i].as_ref().and_then(frame_time)).collect();
+    ts.sort_by(|a, b| a.total_cmp(b));
+    let shifts: Vec<(f64, f64)> = ts.iter().map(|&t| { let p = tr.at(t); (pref.0 - p.0, pref.1 - p.1) }).collect();
+    let s3 = comet_composite(&s1, &s2, &shifts);
     save_png(&format!("{}_stars.png", a[2]), &s1);
     save_png(&format!("{}_comet.png", a[2]), &s2);
     save_png(&format!("{}_both.png", a[2]), &s3);

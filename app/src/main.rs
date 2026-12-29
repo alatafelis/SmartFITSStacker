@@ -774,6 +774,14 @@ struct App {
     distortion_on: bool,
     low_memory: bool,
     stack_geo: Vec<fitstack_core::pipeline::GeoFrame>,
+    /// frames that shaped the current alignment (not excluded by hand when it was made)
+    align_used: Vec<bool>,
+    /// the reference was picked by hand (kept while its frame is used)
+    ref_manual: bool,
+    /// stack once the re-alignment for a changed frame selection is done
+    stack_after_align: bool,
+    /// nights switched during a job: align again after it
+    night_switched: bool,
     use_gpu: bool,
     /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
     /// whether to take RAM from idle programs when short (`vram::take_ram`)
@@ -1281,6 +1289,10 @@ impl App {
             distortion_on: true,
             low_memory: true,
             stack_geo: Vec::new(),
+            align_used: Vec::new(),
+            ref_manual: false,
+            stack_after_align: false,
+            night_switched: false,
             use_gpu: true,
             gpu_free_cmd: String::new(),
             unload_ai: true,
@@ -1691,7 +1703,10 @@ impl App {
         self.stack_view.full_w = res.w;
         self.stack_view.full_h = res.h;
         if self.stack_view.crop.is_none() {
-            self.stack_view.crop = Some(auto_crop(&res, false));
+            // one crop for all three (so they can be layered), from the composite: the star
+            // stack's own coverage has the band the moving nucleus mask leaves thin, and the crop
+            // went round it (cutting a third of the image off)
+            self.stack_view.crop = Some(auto_crop(&rs[2], false));
         }
         self.stack = Some(res);
     }
@@ -1878,6 +1893,9 @@ impl App {
             })
             .collect();
         self.ref_idx = None;
+        self.ref_manual = false;
+        self.stack_after_align = false;
+        self.night_switched = false;
         self.selected = None;
         self.thumb_stf = None;
         self.comet_marks.clear();
@@ -1999,6 +2017,9 @@ impl App {
         let mosaic = self.mosaic;
         let dist_on = self.distortion_on;
         let th = self.th.clone();
+        let used = self.used_mask();
+        self.align_used = used.clone();
+        let masked = used.iter().any(|&u| !u);
         // a re-evaluation still running would bring verdicts for the old alignment
         self.eval_gen += 1;
         self.eval_running = false;
@@ -2008,8 +2029,9 @@ impl App {
             let infos: Vec<Option<FrameInfo>> = shared.iter().map(|f| f.as_deref().cloned()).collect();
             drop(shared);
             let n = infos.len();
-            let res = align_all(
+            let res = align_used(
                 &infos,
+                masked.then_some(&used[..]),
                 r,
                 mosaic,
                 &|d, t| {
@@ -2024,6 +2046,16 @@ impl App {
             let mut dists = vec![None; n];
             let mut info = None;
             let mut res = res;
+            // the distortion model from the used frames only (the others keep their alignment)
+            let mut infos = infos;
+            let aside: Vec<(usize, FrameInfo)> = if masked {
+                (0..n)
+                    .filter(|&i| !used[i] && i != r)
+                    .filter_map(|i| infos[i].take().map(|f| (i, f)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if dist_on && !cancel.load(Ordering::Relaxed) {
                 if let Some(rf) =
                     fitstack_core::distortion::refine(&infos, &res, r, true, &|p, m| {
@@ -2041,6 +2073,9 @@ impl App {
                     res = rf.aligns;
                     dists = rf.per_frame;
                 }
+            }
+            for (i, f) in aside {
+                infos[i] = Some(f);
             }
             // the verdicts too: evaluating takes seconds for a thousand frames
             let verdicts = evaluate(&infos, &res, r, &th, mosaic);
@@ -2192,8 +2227,82 @@ impl App {
             return;
         }
         self.ref_idx = Some(i);
+        self.ref_manual = true;
         self.rebuild_thumbs(ctx);
         self.start_align(ctx);
+    }
+
+    /// Frames that shape the alignment: all but those excluded by hand (a whole night switched
+    /// off, or frame by frame). Frames dropped as duplicates of a stacked file still count, as
+    /// before. Nothing left -> all.
+    fn used_mask(&self) -> Vec<bool> {
+        let m: Vec<bool> = self
+            .frames
+            .iter()
+            .map(|f| f.manual != Manual::Exclude || f.dup)
+            .collect();
+        if m.iter().any(|&u| u) {
+            m
+        } else {
+            vec![true; m.len()]
+        }
+    }
+
+    /// Reference among the used frames (subs preferred, as at loading).
+    fn pick_ref(&self, used: &[bool]) -> Option<usize> {
+        let infos: Vec<Option<Arc<FrameInfo>>> = self
+            .frames
+            .iter()
+            .zip(used)
+            .map(|(f, &u)| f.info.clone().filter(|_| u))
+            .collect();
+        let has_sub = infos.iter().flatten().any(|i| i.n_sub == 1);
+        let pool: Vec<Option<Arc<FrameInfo>>> = if has_sub {
+            infos.into_iter().map(|i| i.filter(|x| x.n_sub == 1)).collect()
+        } else {
+            infos
+        };
+        choose_reference(&pool)
+    }
+
+    /// The selection of used frames changed: align again when it matters, so that a night (or
+    /// any set of frames) comes out as it would alone in its folder - the reference comes from the
+    /// used frames and, in a mosaic, only they are chained and adjusted together. Returns true when
+    /// an alignment was started.
+    fn used_changed(&mut self, ctx: &egui::Context) -> bool {
+        if self.busy() || self.ref_idx.is_none() {
+            return false;
+        }
+        let mask = self.used_mask();
+        if mask == self.align_used {
+            return false;
+        }
+        let r = self.ref_idx.unwrap();
+        let keep = self.ref_manual && mask.get(r).copied().unwrap_or(false);
+        let nr = if keep { Some(r) } else { self.pick_ref(&mask).or(Some(r)) };
+        if !self.mosaic && nr == Some(r) {
+            // direct alignment to the same reference: nothing changes
+            self.align_used = mask;
+            return false;
+        }
+        if nr != Some(r) {
+            self.ref_manual = false;
+            self.ref_idx = nr;
+            self.rebuild_thumbs(ctx);
+        }
+        fitstack_core::gpu::log(&format!(
+            "frame selection changed: aligning again ({} of {} frames used, reference #{})",
+            mask.iter().filter(|&&u| u).count(),
+            mask.len(),
+            nr.unwrap() + 1
+        ));
+        self.start_align(ctx);
+        self.status = tr(
+            "使うフレームが変わったので、位置合わせし直しています…",
+            "The frames in use changed: aligning again…",
+        )
+        .into();
+        true
     }
 
     /// Live view for the next stack (None when off): sends the frame being added and the
@@ -2295,7 +2404,11 @@ impl App {
 
     /// Default crop of a result (usual auto crop).
     fn crop_for(&self, res: &StackResult) -> [f32; 4] {
-        auto_crop(res, self.mosaic)
+        match &self.comet_results {
+            // comet mode: the composite's crop for all three (see show_comet_result)
+            Some(rs) => auto_crop(&rs[2], false),
+            None => auto_crop(res, self.mosaic),
+        }
     }
 
     /// Crop to the area every stacked frame covers.
@@ -2378,6 +2491,11 @@ impl App {
         // one job at a time (the buttons are disabled meanwhile; this guards other callers);
         // not on verdicts that are being worked out again
         if self.busy() || self.eval_running {
+            return;
+        }
+        // frames switched off since the alignment: align for the frames in use first
+        if self.used_changed(ctx) {
+            self.stack_after_align = true;
             return;
         }
         let Some(r) = self.ref_idx else { return };
@@ -2518,6 +2636,7 @@ impl App {
                     .collect();
                 let mut stars = frames.clone();
                 let mut cometf = frames.clone();
+                let mut shifts: Vec<(f64, (f64, f64))> = Vec::new();
                 for (k, &i) in inc.iter().enumerate() {
                     let t = self.frames[i]
                         .info
@@ -2531,8 +2650,10 @@ impl App {
                     cometf[k].t =
                         fitstack_core::align::Affine::translate(pref.0 - p.0, pref.1 - p.1)
                             .compose(&cometf[k].t);
+                    shifts.push((t, (pref.0 - p.0, pref.1 - p.1)));
                 }
-                (stars, cometf)
+                shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                (stars, cometf, shifts.into_iter().map(|s| s.1).collect::<Vec<_>>())
             })
         } else {
             None
@@ -2553,8 +2674,7 @@ impl App {
         let cancel = self.cancel.clone();
         let neutral = self.neutral_bg;
         let frames = frames;
-        if let Some((stars, cometf)) = comet {
-            let ref_bg = opts.ref_bg;
+        if let Some((stars, cometf, shifts)) = comet {
             set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
             std::thread::spawn(move || {
                 let r = (|| -> Result<[StackResult; 3], String> {
@@ -2582,13 +2702,13 @@ impl App {
                         },
                         &cancel,
                     )?;
-                    let _ = tx.send(Msg::Progress(0.97, tr("合成中…", "Compositing…").into()));
-                    let s3 = comet_composite(&s1, &s2, ref_bg);
+                    let _ = tx.send(Msg::Progress(0.97, tr("星と彗星を重ねています…", "Putting stars and comet together…").into()));
+                    let s3 = comet_composite(&s1, &s2, &shifts);
+                    let mut s1 = s1;
+                    fitstack_core::pipeline::fill_star_holes(&mut s1);
                     let mut out = [s1, s2, s3];
                     if neutral {
-                        for r in out.iter_mut() {
-                            fitstack_core::pipeline::neutralize_background(r);
-                        }
+                        fitstack_core::pipeline::neutralize_comet(&mut out);
                     }
                     Ok(out)
                 })();
@@ -3234,6 +3354,7 @@ impl App {
                     }
                     self.apply_verdicts(verdicts);
                     if cancelled {
+                        self.stack_after_align = false;
                         self.status = tr(
                             "位置合わせを中止しました（未処理のフレームは位置合わせ失敗の扱い）",
                             "Alignment cancelled (frames not reached count as not aligned)",
@@ -3256,6 +3377,21 @@ impl App {
                         self.status = format!("{}　{}", self.status, d);
                     }
                     self.progress = 1.0;
+                    // frames marked as duplicates of a stacked file just now: they took part
+                    // in this alignment, as before, and need no second one
+                    let now = self.used_mask();
+                    for (i, f) in self.frames.iter().enumerate() {
+                        if f.dup && i < self.align_used.len() {
+                            self.align_used[i] = now[i];
+                        }
+                    }
+                    if std::mem::take(&mut self.stack_after_align) {
+                        self.start_stack(ctx);
+                    } else if self.night_switched {
+                        // nights switched while this alignment ran
+                        self.night_switched = false;
+                        self.used_changed(ctx);
+                    }
                 }
                 Msg::StackDone(r) => {
                     self.job = Job::None;
@@ -4071,7 +4207,7 @@ impl App {
             }
         });
         egui::CollapsingHeader::new(tr("彗星モード", "Comet mode")).default_open(self.comet_mode).show(ui, |ui| {
-            if ui.checkbox(&mut self.comet_mode, tr("彗星モード（星基準＋彗星基準＋合成）", "Comet mode (star-aligned + comet-aligned + composite)")).changed() {
+            if ui.checkbox(&mut self.comet_mode, tr("彗星モード（星基準・彗星基準・星＋彗星）", "Comet mode (stars, comet, stars + comet)")).changed() {
                 self.update_frame_marks();
             }
             ui.add_enabled_ui(self.comet_mode, |ui| {
@@ -4450,6 +4586,12 @@ impl App {
                 self.frames[i].manual = to;
             }
         }
+        if toggle.is_some() || toggle_all {
+            // the nights in use shape the alignment (reference, mosaic chain): align again now,
+            // or once the running job is done
+            let ctx = self.ctx.clone();
+            self.night_switched = !self.used_changed(&ctx) && self.busy();
+        }
         if let Some(k) = jump {
             let shown = |i: usize| {
                 let f = &self.frames[i];
@@ -4768,7 +4910,7 @@ impl App {
             for (k, name) in [
                 tr("星基準", "Stars"),
                 tr("彗星基準", "Comet"),
-                tr("合成", "Composite"),
+                tr("星＋彗星", "Stars + comet"),
             ]
             .iter()
             .enumerate()

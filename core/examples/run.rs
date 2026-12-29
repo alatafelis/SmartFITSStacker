@@ -37,6 +37,14 @@ fn main() {
         .map(|p| analyze_frame(p, CfaChoice::Auto, 5.0).map_err(|e| eprintln!("{e}")).ok())
         .collect();
     eprintln!("analyze {:.2}s", t0.elapsed().as_secs_f64());
+    // USE=text: only frames whose name holds it are used (the rest stay in the folder, excluded),
+    // as the app with nights switched off
+    let used: Option<Vec<bool>> = std::env::var("USE").ok().map(|u| paths.iter().map(|p| p.to_string_lossy().contains(&u)).collect());
+    let all_frames = frames.clone();
+    let frames: Vec<Option<FrameInfo>> = match &used {
+        Some(u) => frames.into_iter().zip(u).map(|(f, &k)| f.filter(|_| k)).collect(),
+        None => frames,
+    };
     let has_sub = frames.iter().flatten().any(|i| i.n_sub == 1);
     let r = if let Ok(rn) = std::env::var("REF") { frames.iter().position(|f| f.as_ref().map(|i| i.name.contains(&rn)).unwrap_or(false)).unwrap() } else if has_sub {
         let subs_only: Vec<Option<fitstack_core::pipeline::FrameInfo>> = frames.iter().map(|f| f.clone().filter(|i| i.n_sub == 1)).collect();
@@ -47,7 +55,40 @@ fn main() {
     eprintln!("ref = {} ({})", r, frames[r].as_ref().unwrap().name);
     let cancel = AtomicBool::new(false);
     let t0 = Instant::now();
-    let al = align_all(&frames, r, mosaic, &|_, _| {}, &cancel);
+    let al = match &used {
+        // OLDALL: as before 0.8.5 (reference from all frames, all chained and adjusted together)
+        Some(_) if std::env::var("OLDALL").is_ok() => {
+            let r0 = choose_reference(&all_frames).unwrap();
+            let mut a = align_all(&all_frames, r0, mosaic, &|_, _| {}, &cancel);
+            // onto the used reference's canvas, as the comparison wants the same geometry
+            let back = a[r].unwrap().t.inverse();
+            for x in a.iter_mut().flatten() {
+                x.t = back.compose(&x.t);
+            }
+            eprintln!("OLDALL ref {} ({})", r0, all_frames[r0].as_ref().unwrap().name);
+            a
+        }
+        Some(u) => align_used(&all_frames, Some(u), r, mosaic, &|_, _| {}, &cancel),
+        None => align_all(&frames, r, mosaic, &|_, _| {}, &cancel),
+    };
+    eprintln!("aligned {} of {}", al.iter().filter(|a| a.is_some()).count(), al.len());
+    // FAKE=i,j,..: put these frames turned 180 degrees and shifted (a false match), then the check
+    if let Ok(q) = std::env::var("FAKE") {
+        let mut al2 = al.clone();
+        for i in q.split(',').map(|x| x.parse::<usize>().unwrap()) {
+            let f = frames[i].as_ref().unwrap();
+            let (cx, cy) = (f.w as f64 * 0.8, f.h as f64 * 0.75);
+            // rotate 180 about (cx, cy) after the true placement
+            let rot = fitstack_core::align::Affine { m: [-1.0, 0.0, 2.0 * cx, 0.0, -1.0, 2.0 * cy] };
+            if let Some(a) = al2[i].as_mut() {
+                a.t = rot.compose(&a.t);
+            }
+        }
+        let bad = verify_alignments(&frames, &mut al2, r);
+        eprintln!("FAKE dropped {bad:?}");
+    }
+    // the excluded frames are aligned too (the app shows them), but take no further part here
+    let al: Vec<_> = al.into_iter().zip(&frames).map(|(a, f)| a.filter(|_| f.is_some())).collect();
     eprintln!("align {:.2}s", t0.elapsed().as_secs_f64());
     let mut al = al;
     let mut per_dist: Vec<Option<std::sync::Arc<fitstack_core::distortion::Distortion>>> = Vec::new();
@@ -122,7 +163,7 @@ fn main() {
         return;
     }
     for (i, f) in frames.iter().enumerate() {
-        let f = f.as_ref().unwrap();
+        let Some(f) = f.as_ref() else { continue };
         let (rot, tx, ty, nm, rms) = al[i].map(|a| (a.t.rotation_deg(), a.t.m[2], a.t.m[5], a.n_match, a.rms)).unwrap_or_default();
         println!(
             "fx={:.2} fr={:.3} {:2} stars={:4} fwhm={:.2} ell={:.2} bg={:.4} | rot={:6.2} t=({:7.1},{:7.1}) n={:3} rms={:.2} | g{} sr={:.2} fr={:.2} tr={:.2} ltr={:.2} cl={:.2} hz={:.2} bgr={:5.1} nz={:.2} {} {:?}",
@@ -355,7 +396,15 @@ fn main() {
         fits::write_fits_f32(std::path::Path::new(&format!("{out}_comet.fits")), s2.w, s2.h, s2.planes, &s2.data, &[]).unwrap();
         let cov: Vec<f32> = s1.coverage.iter().map(|&c| c as f32).collect();
         fits::write_fits_f32(std::path::Path::new(&format!("{out}_starcov.fits")), s1.w, s1.h, 1, &cov, &[]).unwrap();
-        fitstack_core::pipeline::comet_composite(&s1, &s2, rf.chan_bg)
+        let p0 = at(0);
+        let shifts: Vec<(f64, f64)> = (0..sf.len()).map(|k| { let p = at(k); (p0.0 - p.0, p0.1 - p.1) }).collect();
+        let comp = fitstack_core::pipeline::comet_composite(&s1, &s2, &shifts);
+        let mut s1f = s1;
+        fitstack_core::pipeline::fill_star_holes(&mut s1f);
+        fits::write_fits_f32(std::path::Path::new(&format!("{out}_starsfilled.fits")), s1f.w, s1f.h, s1f.planes, &s1f.data, &[]).unwrap();
+        let (cx, cy, cw, ch) = crop_rect(&s1f.coverage, s1f.w, s1f.h, ((*s1f.coverage.iter().max().unwrap() as f32) * 0.5).ceil() as u16);
+        eprintln!("stars filled: auto crop {cx},{cy} {cw}x{ch} of {}x{}", s1f.w, s1f.h);
+        comp
     } else {
         stack(&sf, &o, &|p, m| { let q = (p * 20.0) as i32; let mut l = last.lock().unwrap(); if q != *l { *l = q; eprintln!("{p:.2} {m}"); } }, &cancel).unwrap()
     };

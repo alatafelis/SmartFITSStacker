@@ -578,7 +578,25 @@ pub fn valid_rect(data: &[f32], w: usize, h: usize, planes: usize) -> Option<[us
         return None;
     }
     let med = cfa::median_of(&mut ns).max(1e-12);
-    let bad: Vec<bool> = stats.iter().map(|&(zf, nz)| zf > 0.02 || !nz.is_finite() || nz > 1.8 * med).collect();
+    // a noisy rim is a band along an edge (few subs there): going inward from such a block, normal
+    // blocks follow soon. A bright nebula touching the edge (more photon noise, not fewer subs)
+    // stays noisy far inward; flooded as rim it cut the frame down to a sliver (0.8.4, M 42).
+    let zero: Vec<bool> = stats.iter().map(|&(zf, nz)| zf > 0.02 || !nz.is_finite()).collect();
+    let noisy: Vec<bool> = stats.iter().zip(&zero).map(|(&(_, nz), &z)| !z && nz > 1.8 * med).collect();
+    let band = |g: usize| ((g as f32 * 0.2).ceil() as usize).max(2);
+    let rim_like = |k: usize| -> bool {
+        let (x, y) = (k % gw, k / gw);
+        let good = |xx: usize, yy: usize| {
+            let kk = yy * gw + xx;
+            !zero[kk] && !noisy[kk]
+        };
+        let (bx, by) = (band(gw), band(gh));
+        (x < bx && (x + 1..(bx + 1).min(gw)).any(|xx| good(xx, y)))
+            || (gw - 1 - x < bx && (gw.saturating_sub(bx + 1)..x).any(|xx| good(xx, y)))
+            || (y < by && (y + 1..(by + 1).min(gh)).any(|yy| good(x, yy)))
+            || (gh - 1 - y < by && (gh.saturating_sub(by + 1)..y).any(|yy| good(x, yy)))
+    };
+    let bad: Vec<bool> = (0..gw * gh).map(|k| zero[k] || (noisy[k] && rim_like(k))).collect();
     // only bad blocks connected to the border count (bright nebula inside is fine)
     let mut rim = vec![false; gw * gh];
     let mut stack: Vec<usize> = Vec::new();
@@ -686,6 +704,22 @@ pub fn align_all(
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
 ) -> Vec<Option<AlignResult>> {
+    align_used(frames, None, ref_idx, mosaic, progress, cancel)
+}
+
+/// `align_all` where only the frames marked in `used` shape the mosaic: they alone chain to each
+/// other and are adjusted together; the others are placed afterwards on top of that result without
+/// moving it. So frames of other nights in the folder (excluded) no longer change where one
+/// night's panels go: before 0.8.5 they took part in the chain and the adjustment, and a single
+/// night came out different from the same night alone in its folder.
+pub fn align_used(
+    frames: &[Option<FrameInfo>],
+    used: Option<&[bool]>,
+    ref_idx: usize,
+    mosaic: bool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+) -> Vec<Option<AlignResult>> {
     let n = frames.len();
     let mut res: Vec<Option<AlignResult>> = vec![None; n];
     let Some(rf) = frames[ref_idx].as_ref() else { return res };
@@ -693,6 +727,7 @@ pub fn align_all(
     let opts = AlignOpts::default();
     let done = std::sync::atomic::AtomicUsize::new(1);
     let exp_norm = |f: &FrameInfo, g: &FrameInfo| f.exptime / g.exptime;
+    let is_used = |i: usize| used.is_none_or(|u| u.get(i).copied().unwrap_or(true)) || i == ref_idx;
 
     // Pass 1: direct to reference
     let direct: Vec<(usize, Option<AlignResult>)> = (0..n)
@@ -718,20 +753,250 @@ pub fn align_all(
         res[i] = r;
     }
     if !mosaic {
+        let bad = verify_alignments(frames, &mut res, ref_idx);
+        if !bad.is_empty() {
+            crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, dropped: {:?}", bad.len(), bad.iter().map(|&i| frames[i].as_ref().map(|f| f.name.as_str()).unwrap_or("")).collect::<Vec<_>>()));
+        }
         return res;
     }
+    // the used frames chain among themselves and are adjusted together; the others' direct
+    // results stay out of the adjustment
+    let mut aside: Vec<(usize, AlignResult)> = Vec::new();
+    for i in 0..n {
+        if !is_used(i) {
+            if let Some(a) = res[i].take() {
+                aside.push((i, a));
+            }
+        }
+    }
+    chain_pending(frames, &mut res, ref_idx, &|i| is_used(i), &|j| is_used(j), progress, cancel);
+    if !cancel.load(Ordering::Relaxed) {
+        crate::mosaic::adjust(frames, ref_idx, &mut res, cancel);
+    }
+    for (i, a) in aside {
+        res[i] = Some(a);
+    }
+    if used.is_some() {
+        // then the others, through any aligned frame
+        chain_pending(frames, &mut res, ref_idx, &|i| !is_used(i), &|_| true, progress, cancel);
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        let bad = verify_alignments(frames, &mut res, ref_idx);
+        if !bad.is_empty() {
+            crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, dropped: {:?}", bad.len(), bad.iter().map(|&i| frames[i].as_ref().map(|f| f.name.as_str()).unwrap_or("")).collect::<Vec<_>>()));
+        }
+    }
+    res
+}
 
-    // Pass 2..: chain via aligned anchors
+/// Cross-check of the alignment: a correctly placed frame has its stars where the other frames
+/// covering the same sky have theirs. A frame placed by a false match (rotated, shifted: e.g. a
+/// copy of the Horsehead turned 180 degrees in a corner of the stack) agrees with the reference
+/// it was matched to, by chance, but with hardly any of the frames around it. For each frame the
+/// share of its bright stars found again (2.5 px) in up to 12 frames that overlap it, spread over
+/// the sequence; a frame far below the usual share is not aligned. Returns the frames dropped.
+pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignResult>], ref_idx: usize) -> Vec<usize> {
+    let n = frames.len();
+    let placed: Vec<usize> = (0..n).filter(|&i| res[i].is_some() && frames[i].is_some()).collect();
+    if placed.len() < 6 {
+        return Vec::new();
+    }
+    let t0 = std::time::Instant::now();
+    const NS: usize = 120; // bright stars per frame
+    const TOL: f64 = 2.5;
+    const CELL: f64 = 4.0;
+    // stars on the reference, and a grid per frame for lookup
+    let mapped: Vec<Vec<(f64, f64)>> = (0..n)
+        .into_par_iter()
+        .map(|i| match (&frames[i], res[i]) {
+            (Some(f), Some(a)) => f.stars.iter().take(NS).map(|s| a.t.apply(s.x, s.y)).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let grids: Vec<std::collections::HashMap<(i64, i64), Vec<u16>>> = mapped
+        .par_iter()
+        .map(|st| {
+            let mut g: std::collections::HashMap<(i64, i64), Vec<u16>> = std::collections::HashMap::new();
+            for (k, &(x, y)) in st.iter().enumerate() {
+                g.entry(((x / CELL).floor() as i64, (y / CELL).floor() as i64)).or_default().push(k as u16);
+            }
+            g
+        })
+        .collect();
+    let centre = |i: usize| {
+        let f = frames[i].as_ref().unwrap();
+        res[i].unwrap().t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0)
+    };
+    let centres: Vec<(f64, f64)> = (0..n).map(|i| if res[i].is_some() && frames[i].is_some() { centre(i) } else { (f64::NAN, f64::NAN) }).collect();
+    let inv: Vec<Option<Affine>> = (0..n).map(|i| res[i].map(|a| a.t.inverse())).collect();
+    // share of i's stars inside j's frame that j has too
+    let share = |i: usize, j: usize| -> Option<f64> {
+        let fj = frames[j].as_ref().unwrap();
+        let ij = inv[j].unwrap();
+        let (mut inside, mut hit) = (0usize, 0usize);
+        for &(x, y) in &mapped[i] {
+            let (u, v) = ij.apply(x, y);
+            if u < 8.0 || v < 8.0 || u > fj.w as f64 - 8.0 || v > fj.h as f64 - 8.0 {
+                continue;
+            }
+            inside += 1;
+            let (cx, cy) = ((x / CELL).floor() as i64, (y / CELL).floor() as i64);
+            let found = (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| {
+                    grids[j].get(&(cx + dx, cy + dy)).is_some_and(|ks| {
+                        ks.iter().any(|&k| {
+                            let (a, b) = mapped[j][k as usize];
+                            (a - x).hypot(b - y) <= TOL
+                        })
+                    })
+                })
+            });
+            if found {
+                hit += 1;
+            }
+        }
+        (inside >= 10).then(|| hit as f64 / inside as f64)
+    };
+    // share of i's stars that lie inside j's frame (overlap), without matching
+    let inside_share = |i: usize, j: usize| -> f64 {
+        let fj = frames[j].as_ref().unwrap();
+        let ij = inv[j].unwrap();
+        let k = mapped[i]
+            .iter()
+            .filter(|&&(x, y)| {
+                let (u, v) = ij.apply(x, y);
+                u >= 8.0 && v >= 8.0 && u <= fj.w as f64 - 8.0 && v <= fj.h as f64 - 8.0
+            })
+            .count();
+        k as f64 / mapped[i].len().max(1) as f64
+    };
+    // for each frame up to 16 frames that overlap it well, spread over the sequence, and the
+    // share of its stars each of them has too
+    let edges: Vec<Vec<(usize, f64)>> = placed
+        .par_iter()
+        .map(|&i| {
+            let fi = frames[i].as_ref().unwrap();
+            let (cx, cy) = centres[i];
+            let ri = (fi.w as f64).hypot(fi.h as f64) / 2.0;
+            let near: Vec<usize> = placed
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    let fj = frames[j].as_ref().unwrap();
+                    j != i && (centres[j].0 - cx).hypot(centres[j].1 - cy) < ri + (fj.w as f64).hypot(fj.h as f64) / 2.0
+                })
+                .collect();
+            let mut out = Vec::new();
+            let step = (near.len() / 48).max(1);
+            for q in (0..near.len()).step_by(step) {
+                let j = near[q];
+                if inside_share(i, j) < 0.15 {
+                    continue;
+                }
+                if let Some(v) = share(i, j) {
+                    out.push((j, v));
+                }
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+            out
+        })
+        .collect();
+    // usual agreement: each frame's best partner (a wrongly placed group, even a large one, does
+    // not pull this down - its frames agree among themselves)
+    let mut all: Vec<f64> = edges.iter().filter_map(|e| e.iter().map(|x| x.1).reduce(f64::max)).collect();
+    if all.len() < 6 {
+        return Vec::new();
+    }
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let typical = all[all.len() / 2];
+    if typical < 0.3 {
+        return Vec::new(); // too few stars agree anywhere to judge
+    }
+    let limit = (0.4 * typical).max(0.15);
+    // frames that agree are joined; whatever is not joined to the reference's group, while it
+    // overlaps frames of that group, is placed wrongly (a falsely matched group agrees within
+    // itself, so a vote per frame is not enough)
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for (a, &i) in placed.iter().enumerate() {
+        for &(j, v) in &edges[a] {
+            if v >= limit {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let root = find(&mut parent, ref_idx);
+    let in_main: Vec<bool> = (0..n).map(|i| find(&mut parent, i) == root).collect();
+    if std::env::var("SFS_VERIFYDBG").is_ok() {
+        eprintln!(
+            "VERIFY typical {typical:.3} limit {limit:.3} edges {} main {} of {}  {:.2}s",
+            all.len(),
+            placed.iter().filter(|&&i| in_main[i]).count(),
+            placed.len(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    let mut dropped = Vec::new();
+    for (a, &i) in placed.iter().enumerate() {
+        if in_main[i] {
+            continue;
+        }
+        // judged only where it overlaps the main group enough to know
+        let with_main = edges[a].iter().filter(|e| in_main[e.0]).count();
+        if with_main >= 2 {
+            dropped.push(i);
+        }
+    }
+    // the rest of such a group goes too: its frames agree with the ones that clash with the main
+    // group, so they are placed by the same false match (much of the group may lie off the field)
+    let bad_roots: std::collections::HashSet<usize> = dropped.iter().map(|&i| find(&mut parent, i)).collect();
+    for &i in &placed {
+        if !in_main[i] && !dropped.contains(&i) && bad_roots.contains(&find(&mut parent, i)) {
+            dropped.push(i);
+        }
+    }
+    dropped.sort_unstable();
+    for &i in &dropped {
+        res[i] = None;
+    }
+    dropped
+}
+
+/// Chain the frames `pending(i)` that are not aligned yet through aligned frames `anchor(j)`
+/// (nearest on the sky first), round by round until none more can be placed.
+fn chain_pending(
+    frames: &[Option<FrameInfo>],
+    res: &mut [Option<AlignResult>],
+    ref_idx: usize,
+    pending_ok: &(dyn Fn(usize) -> bool + Sync),
+    anchor_ok: &(dyn Fn(usize) -> bool + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+) {
+    let n = frames.len();
+    let opts = AlignOpts::default();
+    let exp_norm = |f: &FrameInfo, g: &FrameInfo| f.exptime / g.exptime;
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let pending: Vec<usize> = (0..n).filter(|&i| res[i].is_none() && frames[i].is_some()).collect();
+        let pending: Vec<usize> = (0..n).filter(|&i| res[i].is_none() && frames[i].is_some() && pending_ok(i)).collect();
         if pending.is_empty() {
             break;
         }
-        let aligned: Vec<usize> = (0..n).filter(|&i| res[i].is_some()).collect();
-        let snapshot = res.clone();
+        let aligned: Vec<usize> = (0..n).filter(|&i| res[i].is_some() && anchor_ok(i)).collect();
+        let snapshot = res.to_vec();
         let found: Vec<(usize, AlignResult)> = pending
             .par_iter()
             .filter_map(|&i| {
@@ -789,11 +1054,6 @@ pub fn align_all(
         let d = res.iter().filter(|r| r.is_some()).count();
         progress(d, n);
     }
-    // chained frames: adjust all together so that overlapping panels agree
-    if !cancel.load(Ordering::Relaxed) {
-        crate::mosaic::adjust(frames, ref_idx, &mut res, cancel);
-    }
-    res
 }
 
 #[derive(Clone, Debug)]
@@ -3654,30 +3914,42 @@ fn stack_region(
     Ok((data, cnt))
 }
 
-/// Shrink the rectangle until every edge row/column is covered by >= min_cov frames.
+/// Largest-area rectangle whose cells are all covered by >= min_cov frames. (Shrinking edge by
+/// edge, as before 0.8.5, collapsed to a sliver when the covered area had a dent or a hole: every
+/// column through it stayed "bad", so the cut ran through the whole image.)
 pub fn crop_rect(cov: &[u16], w: usize, h: usize, min_cov: u16) -> (usize, usize, usize, usize) {
-    let (mut x0, mut y0, mut x1, mut y1) = (0usize, 0usize, w, h);
-    let bad_row = |y: usize, x0: usize, x1: usize| (x0..x1).filter(|&x| cov[y * w + x] < min_cov).count();
-    let bad_col = |x: usize, y0: usize, y1: usize| (y0..y1).filter(|&y| cov[y * w + x] < min_cov).count();
-    while x1 > x0 + 2 && y1 > y0 + 2 {
-        let c = [
-            bad_row(y0, x0, x1) as f64 / (x1 - x0) as f64,
-            bad_row(y1 - 1, x0, x1) as f64 / (x1 - x0) as f64,
-            bad_col(x0, y0, y1) as f64 / (y1 - y0) as f64,
-            bad_col(x1 - 1, y0, y1) as f64 / (y1 - y0) as f64,
-        ];
-        let (k, &mx) = c.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
-        if mx <= 0.0 {
-            break;
+    if w == 0 || h == 0 {
+        return (0, 0, 0, 0);
+    }
+    // histogram of covered run lengths per column, largest rectangle under it per row (stack)
+    let mut hist = vec![0usize; w];
+    let mut best = (0usize, 0usize, 0usize, 0usize, 0usize); // area, x, y, w, h
+    let mut st: Vec<(usize, usize)> = Vec::with_capacity(w + 1); // (start x, height)
+    for y in 0..h {
+        for x in 0..w {
+            hist[x] = if cov[y * w + x] >= min_cov { hist[x] + 1 } else { 0 };
         }
-        match k {
-            0 => y0 += 1,
-            1 => y1 -= 1,
-            2 => x0 += 1,
-            _ => x1 -= 1,
+        st.clear();
+        for x in 0..=w {
+            let hx = if x < w { hist[x] } else { 0 };
+            let mut start = x;
+            while let Some(&(sx, sh)) = st.last() {
+                if sh < hx {
+                    break;
+                }
+                st.pop();
+                let area = sh * (x - sx);
+                if area > best.0 {
+                    best = (area, sx, y + 1 - sh, x - sx, sh);
+                }
+                start = sx;
+            }
+            if hx > 0 {
+                st.push((start, hx));
+            }
         }
     }
-    (x0, y0, x1 - x0, y1 - y0)
+    (best.1, best.2, best.3, best.4)
 }
 
 /// Largest axis-aligned rectangle of the canvas that every frame covers (geometric footprints,
@@ -3921,7 +4193,217 @@ pub fn refine_nucleus(path: &Path, choice: CfaChoice, x: f64, y: f64) -> Option<
 /// Composite: the comet-aligned stack plus only the stars taken from the star-aligned stack
 /// (each detected star with its local background removed, soft-edged), so no comet light is
 /// counted twice and no seams appear.
-pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -> StackResult {
+/// Fill the pixels not `good` with a smooth local level of the good ones around them (normalised
+/// box mean, widened until it reaches; then smoothed once more), so that a gap inside bright light
+/// (the coma) takes that light's level instead of the global sky.
+fn fill_smooth(v: &mut [f32], good: &[bool], w: usize, h: usize) {
+    let n = w * h;
+    if good.iter().all(|&g| g) || !good.iter().any(|&g| g) {
+        return;
+    }
+    // integral images of value and weight
+    let integ = |val: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        let mut s = vec![0f64; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0f64;
+            for x in 0..w {
+                row += val(y * w + x);
+                s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row;
+            }
+        }
+        s
+    };
+    let boxsum = |s: &[f64], x: usize, y: usize, r: usize| -> f64 {
+        let (x0, y0, x1, y1) = (x.saturating_sub(r), y.saturating_sub(r), (x + r + 1).min(w), (y + r + 1).min(h));
+        s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0]
+    };
+    let sv = integ(&|i| if good[i] && v[i].is_finite() { v[i] as f64 } else { 0.0 });
+    let sw = integ(&|i| if good[i] && v[i].is_finite() { 1.0 } else { 0.0 });
+    let mut todo: Vec<usize> = (0..n).filter(|&i| !good[i]).collect();
+    let mut r = 8usize;
+    let mut out = v.to_vec();
+    while !todo.is_empty() && r < w.max(h) {
+        let rr = r;
+        let res: Vec<(usize, Option<f32>)> = todo
+            .par_iter()
+            .map(|&i| {
+                let (x, y) = (i % w, i / w);
+                let wt = boxsum(&sw, x, y, rr);
+                // enough good pixels in the box to be a level, not one noisy pixel
+                (i, (wt >= ((2 * rr + 1) * (2 * rr + 1)) as f64 * 0.15).then(|| (boxsum(&sv, x, y, rr) / wt) as f32))
+            })
+            .collect();
+        todo.clear();
+        for (i, val) in res {
+            match val {
+                Some(x) => out[i] = x,
+                None => todo.push(i),
+            }
+        }
+        r *= 2;
+    }
+    // smooth the filled values once (a box edge would show)
+    let so = integ(&|i| out[i] as f64);
+    let r2 = 6usize;
+    let area = |x: usize, y: usize| -> f64 {
+        let (x0, y0, x1, y1) = (x.saturating_sub(r2), y.saturating_sub(r2), (x + r2 + 1).min(w), (y + r2 + 1).min(h));
+        ((x1 - x0) * (y1 - y0)) as f64
+    };
+    let sm: Vec<(usize, f32)> = (0..n)
+        .into_par_iter()
+        .filter(|&i| !good[i])
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            (i, (boxsum(&so, x, y, r2) / area(x, y)) as f32)
+        })
+        .collect();
+    for (i, x) in sm {
+        v[i] = x;
+    }
+}
+
+/// The star-aligned stack has a hole where the nucleus mask covered every frame (a slow comet
+/// stays under its mask all night): no frame left a value there, and it came out black. Fill such
+/// holes inside the image with the sky around them (with its noise, so it does not show as a flat
+/// disc), and count them as covered, so cropping does not cut around them. Gaps reaching the edge
+/// of the canvas are left alone. Call after `comet_composite`, which wants the hole as it is.
+pub fn fill_star_holes(star: &mut StackResult) {
+    let (w, h, planes) = (star.w, star.h, star.planes);
+    let n = w * h;
+    let mut covs: Vec<u16> = star.coverage.iter().copied().filter(|&c| c > 0).collect();
+    if covs.is_empty() {
+        return;
+    }
+    let k = covs.len() / 2;
+    let full = *covs.select_nth_unstable(k).1;
+    let mut seen = vec![false; n];
+    let mut rng = 0x9E3779B97F4A7C15u64;
+    for start in 0..n {
+        if seen[start] || star.coverage[start] != 0 {
+            continue;
+        }
+        // one gap (4-connected zero coverage)
+        let mut comp = vec![start];
+        seen[start] = true;
+        let mut q = 0;
+        let mut edge = false;
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        while q < comp.len() {
+            let i = comp[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                edge = true;
+            }
+            let mut push = |j: usize| {
+                if !seen[j] && star.coverage[j] == 0 {
+                    seen[j] = true;
+                    comp.push(j);
+                }
+            };
+            if x > 0 {
+                push(i - 1);
+            }
+            if x + 1 < w {
+                push(i + 1);
+            }
+            if y > 0 {
+                push(i - w);
+            }
+            if y + 1 < h {
+                push(i + w);
+            }
+        }
+        if edge || comp.len() > n / 4 {
+            continue;
+        }
+        // the sky around it: well covered pixels in a frame 24 px out
+        let m = 24;
+        let (bx0, by0, bx1, by1) = (x0.saturating_sub(m), y0.saturating_sub(m), (x1 + m).min(w - 1), (y1 + m).min(h - 1));
+        // and the rim of the hole that only a few frames reach (noisy, darkened by the mask's
+        // edge) goes with it, or it shows as a ring
+        let thin = |c: u16| c > 0 && (c as u32) * 10 < full as u32 * 3;
+        let mut q = 0;
+        while q < comp.len() {
+            let i = comp[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                    if xx < bx0 as i64 || yy < by0 as i64 || xx > bx1 as i64 || yy > by1 as i64 {
+                        continue;
+                    }
+                    let j = yy as usize * w + xx as usize;
+                    if !seen[j] && thin(star.coverage[j]) {
+                        seen[j] = true;
+                        comp.push(j);
+                    }
+                }
+            }
+        }
+        let ring: Vec<usize> = (by0..=by1)
+            .flat_map(|y| (bx0..=bx1).map(move |x| y * w + x))
+            .filter(|&i| star.coverage[i] as u32 * 10 >= full as u32 * 6)
+            .collect();
+        if ring.len() < 50 {
+            continue;
+        }
+        // per plane: the smooth level of the surroundings (a gap in a bright coma takes the coma's
+        // level, not the sky's), plus noise as strong as the neighbours' pixel-to-pixel noise
+        let (bw, bh) = (bx1 - bx0 + 1, by1 - by0 + 1);
+        let mut inside = vec![false; bw * bh];
+        for &i in &comp {
+            inside[(i / w - by0) * bw + (i % w - bx0)] = true;
+        }
+        let good: Vec<bool> = (0..bw * bh)
+            .map(|k| {
+                let i = (by0 + k / bw) * w + bx0 + k % bw;
+                !inside[k] && star.coverage[i] > 0
+            })
+            .collect();
+        for c in 0..planes {
+            let mut v: Vec<f32> = (0..bw * bh).map(|k| star.data[c * n + (by0 + k / bw) * w + bx0 + k % bw]).collect();
+            let mut dif: Vec<f32> = ring
+                .iter()
+                .filter(|&&i| i % w + 1 < w && star.coverage[i + 1] as u32 * 10 >= full as u32 * 6)
+                .map(|&i| (star.data[c * n + i + 1] - star.data[c * n + i]).abs())
+                .filter(|d| d.is_finite())
+                .collect();
+            if dif.len() < 50 {
+                continue;
+            }
+            let sig = 1.4826 * crate::cfa::median_of(&mut dif) / std::f32::consts::SQRT_2;
+            fill_smooth(&mut v, &good, bw, bh);
+            for &i in &comp {
+                let k = (i / w - by0) * bw + (i % w - bx0);
+                // sum of 4 uniforms -> roughly normal, unit variance
+                let mut g = 0f32;
+                for _ in 0..4 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    g += (rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                }
+                star.data[c * n + i] = v[k] + sig * g * 1.732;
+            }
+        }
+        for &i in &comp {
+            star.coverage[i] = full;
+        }
+    }
+}
+
+/// Stars of the star-aligned stack put onto the comet-aligned one. `shifts`: per frame (in time
+/// order) the shift that frame got for the comet stack (reference position of the nucleus minus
+/// its position then): a star of the sky lies in the comet stack along `star + shifts`, a short
+/// trail when the comet is slow (sigma clipping only removes trails that are long against the
+/// star). Those trails are taken out (filled with the local level and noise) before the stars go in.
+pub fn comet_composite(star: &StackResult, comet: &StackResult, shifts: &[(f64, f64)]) -> StackResult {
     let (w, h, planes) = (star.w, star.h, star.planes);
     let n = w * h;
     // the stars come only from where the star stack has most of its frames: around the masked
@@ -3937,13 +4419,26 @@ pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -
     let need = (full as f32 * 0.6).ceil().max(1.0) as u32;
     // luminance of the star stack; where it is thin, its median (no edge there to be taken for stars)
     let lum0: Vec<f32> = (0..n).into_par_iter().map(|i| (0..planes).map(|c| star.data[c * n + i]).sum::<f32>() / planes as f32).collect();
-    let mut sky: Vec<f32> = (0..n).step_by(7).filter(|&i| star.coverage[i] as u32 >= need).map(|i| lum0[i]).filter(|v| v.is_finite()).collect();
-    let sky = if sky.is_empty() { 0.0 } else { crate::cfa::median_of(&mut sky) };
-    let lum: Vec<f32> = (0..n).into_par_iter().map(|i| if star.coverage[i] as u32 >= need { lum0[i] } else { sky }).collect();
+    // where it is thin, the local level around (inside a bright coma the global sky made a dark
+    // disc, and its rim was taken for stars and pasted as blotches: big comets)
+    let mut lum = lum0;
+    let good: Vec<bool> = star.coverage.iter().map(|&c| c as u32 >= need).collect();
+    fill_smooth(&mut lum, &good, w, h);
     let det = crate::stars::detect_stars(&lum, w, h, 4.0, 400_000);
+    // only star-like detections: structure in a coma or tail is broad
+    let mut fw: Vec<f32> = det.stars.iter().take(2000).map(|s| s.fwhm).filter(|f| f.is_finite() && *f > 0.0).collect();
+    let fw_med = if fw.len() >= 10 { crate::cfa::median_of(&mut fw) } else { f32::INFINITY };
+    let fw_lim = fw_med * 2.5;
+    // a broad one only when bright (big bright stars are broad; faint broad bumps are coma
+    // structure, found in packs of a dozen)
+    let star_like = |st: &crate::stars::Star| st.fwhm <= fw_lim && (st.fwhm <= fw_med * 1.6 || st.snr >= 50.0);
     let mut data = comet.data.clone();
     let mut layer = vec![0f32; n * planes];
+    let mut pasted: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     for st in &det.stars {
+        if !star_like(st) {
+            continue;
+        }
         let r = (st.fwhm as f64 * 1.8).clamp(3.0, 30.0);
         let (cx, cy) = (st.x, st.y);
         let (r_in, r_out) = (r * 1.3, r * 2.0);
@@ -3978,6 +4473,7 @@ pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -
         if !ring_ok {
             continue;
         }
+        pasted.push((cx, cy, r, st.flux as f64, st.fwhm as f64));
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let d = (x as f64 - cx).hypot(y as f64 - cy);
@@ -3995,8 +4491,167 @@ pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -
             }
         }
     }
+    remove_star_trails(&mut data, &comet.coverage, w, h, planes, &pasted, shifts);
     data.par_iter_mut().zip(layer.par_iter()).for_each(|(d, l)| *d += l);
     StackResult { w, h, planes, data, coverage: comet.coverage.clone(), n_frames: star.n_frames, canvas_to_ref: star.canvas_to_ref }
+}
+
+/// The trails the stars leave in the comet-aligned stack: for each star put in (x, y, r, flux,
+/// fwhm), the capsule along `star + shifts`; filled with the local level of the comet stack around
+/// it plus noise like its own. Only the trails that show (along the track clearly brighter than
+/// beside it): sigma clipping does not take out a short trail, nor a bright one, while a faint
+/// long one is under the noise, and filling all of those would wipe much of the tail.
+fn remove_star_trails(data: &mut [f32], cov: &[u16], w: usize, h: usize, planes: usize, stars: &[(f64, f64, f64, f64, f64)], shifts: &[(f64, f64)]) {
+    let n = w * h;
+    if shifts.len() < 2 || stars.is_empty() {
+        return;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &(x, y) in shifts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let span = (x1 - x0).hypot(y1 - y0);
+    if span < 1.5 {
+        return;
+    }
+    // pixel-to-pixel noise of the comet stack's luminance (as the stars were detected on)
+    let lum_sig = {
+        let mut dif: Vec<f32> = (0..n - 1)
+            .step_by(13)
+            .filter(|&i| cov[i] > 0 && cov[i + 1] > 0 && (i + 1) % w != 0)
+            .map(|i| ((0..planes).map(|c| data[c * n + i + 1] - data[c * n + i]).sum::<f32>() / planes as f32).abs())
+            .filter(|d| d.is_finite())
+            .collect();
+        if dif.len() < 100 {
+            return;
+        }
+        1.4826 * crate::cfa::median_of(&mut dif) as f64 / std::f64::consts::SQRT_2
+    };
+    // the track, thinned (a point every 2 px)
+    let mut pts: Vec<(f64, f64)> = vec![shifts[0]];
+    for &p in &shifts[1..] {
+        let l = pts.last().unwrap();
+        if (p.0 - l.0).hypot(p.1 - l.1) >= 2.0 {
+            pts.push(p);
+        }
+    }
+    if pts.last() != shifts.last() {
+        pts.push(*shifts.last().unwrap());
+    }
+    // which trails show: along the track, the comet stack's luminance against the same track
+    // shifted sideways off the trail, clearly above the pixel noise
+    let lum_at = |x: f64, y: f64| -> Option<f32> {
+        let (xi, yi) = (x.round(), y.round());
+        if xi < 0.0 || yi < 0.0 || xi >= w as f64 || yi >= h as f64 {
+            return None;
+        }
+        let i = yi as usize * w + xi as usize;
+        (cov[i] > 0).then(|| (0..planes).map(|c| data[c * n + i]).sum::<f32>() / planes as f32)
+    };
+    let (ex, ey) = {
+        let (a, b) = (pts[0], *pts.last().unwrap());
+        let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
+        ((b.0 - a.0) / l, (b.1 - a.1) / l)
+    };
+    let stars: Vec<(f64, f64, f64)> = stars
+        .par_iter()
+        .filter_map(|s| {
+            let off = s.2 + 4.0;
+            let (mut on, mut side) = (Vec::new(), Vec::new());
+            // the trail away from the star itself (its own spot is pasted over anyway)
+            let steps = (span / 1.0).ceil() as usize;
+            for k in 0..=steps {
+                let t = k as f64 / steps.max(1) as f64;
+                // along the straight line first -> last (good enough for the short tracks this is for)
+                let (dx, dy) = (pts[0].0 + t * (pts.last().unwrap().0 - pts[0].0), pts[0].1 + t * (pts.last().unwrap().1 - pts[0].1));
+                if dx.hypot(dy) < s.2 {
+                    continue;
+                }
+                let (x, y) = (s.0 + dx, s.1 + dy);
+                if let Some(v) = lum_at(x, y) {
+                    on.push(v);
+                }
+                for sg in [-1.0, 1.0] {
+                    if let Some(v) = lum_at(x - sg * ey * off, y + sg * ex * off) {
+                        side.push(v);
+                    }
+                }
+            }
+            if on.len() < 3 || side.len() < 6 {
+                return None;
+            }
+            let a = crate::cfa::median_of(&mut on) as f64;
+            let b = crate::cfa::median_of(&mut side) as f64;
+            (a - b >= 1.5 * lum_sig).then_some((s.0, s.1, s.2))
+        })
+        .collect();
+    if stars.is_empty() {
+        return;
+    }
+    let mut mask = vec![false; n];
+    for &(sx, sy, r) in &stars {
+        // the star's own spot (no shift) is covered too: the frame nearest the reference has ~0
+        let rr = r + 1.5;
+        for k in 0..pts.len() {
+            let (a, b) = (pts[k], pts[(k + 1).min(pts.len() - 1)]);
+            let (ax, ay, bx, by) = (sx + a.0, sy + a.1, sx + b.0, sy + b.1);
+            let (lx0, lx1) = ((ax.min(bx) - rr).floor().max(0.0) as usize, ((ax.max(bx) + rr).ceil() as usize).min(w - 1));
+            let (ly0, ly1) = ((ay.min(by) - rr).floor().max(0.0) as usize, ((ay.max(by) + rr).ceil() as usize).min(h - 1));
+            if lx0 > lx1 || ly0 > ly1 {
+                continue;
+            }
+            let (dx, dy) = (bx - ax, by - ay);
+            let l2 = dx * dx + dy * dy;
+            for y in ly0..=ly1 {
+                for x in lx0..=lx1 {
+                    let (px, py) = (x as f64 - ax, y as f64 - ay);
+                    let t = if l2 > 0.0 { ((px * dx + py * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    if (px - t * dx).hypot(py - t * dy) <= rr {
+                        mask[y * w + x] = true;
+                    }
+                }
+            }
+        }
+    }
+    let masked = mask.iter().filter(|&&m| m).count();
+    crate::gpu::log(&format!("comet: star trails taken out of the comet stack: {} stars, track {span:.0} px, {:.1}% of the image", stars.len(), 100.0 * masked as f64 / n as f64));
+    if std::env::var("SFS_VERIFYDBG").is_ok() {
+        eprintln!("TRAILS {} stars, track {span:.0} px, {:.1}% masked", stars.len(), 100.0 * masked as f64 / n as f64);
+    }
+    let good: Vec<bool> = (0..n).map(|i| !mask[i] && cov[i] > 0).collect();
+    let mut rng = 0x2545F4914F6CDD1Du64;
+    for c in 0..planes {
+        let pl = &mut data[c * n..(c + 1) * n];
+        // pixel-to-pixel noise of the comet stack (sky, away from the masks)
+        let mut dif: Vec<f32> = (0..n - 1)
+            .step_by(13)
+            .filter(|&i| good[i] && good[i + 1] && (i + 1) % w != 0)
+            .map(|i| (pl[i + 1] - pl[i]).abs())
+            .filter(|d| d.is_finite())
+            .collect();
+        let sig = if dif.len() > 100 { 1.4826 * crate::cfa::median_of(&mut dif) / std::f32::consts::SQRT_2 } else { 0.0 };
+        let orig: Vec<f32> = pl.to_vec();
+        fill_smooth(pl, &good, w, h);
+        for i in 0..n {
+            if mask[i] {
+                if cov[i] == 0 {
+                    pl[i] = orig[i];
+                    continue;
+                }
+                let mut g = 0f32;
+                for _ in 0..4 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    g += (rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                }
+                pl[i] += sig * g * 1.732;
+            }
+        }
+    }
 }
 
 /// Mixed-filter session (e.g. Seestar IRCUT + LP): each filter is stacked on its own onto the
@@ -4124,6 +4779,23 @@ fn fitstack_core_log(m: &str) {
 /// otherwise shows the whole frame red/orange in programs that stretch the channels linked.
 /// Returns the sky levels before the shift.
 pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
+    let sky = sky_levels(r, 0.2);
+    neutralize_with(r, &sky);
+    sky
+}
+
+/// Comet mode: one neutralisation for all three results (so they still match when layered), from
+/// the comet-aligned stack's darkest blocks: a comet whose tail fills much of the frame put the
+/// usual 20 % level inside the tail, and the tail's colour was taken away as a cast.
+pub fn neutralize_comet(rs: &mut [StackResult; 3]) {
+    let sky = sky_levels(&rs[1], 0.05);
+    for r in rs.iter_mut() {
+        neutralize_with(r, &sky);
+    }
+}
+
+/// Per channel the `frac` quantile of the 32-px block medians (NaN when there are none).
+fn sky_levels(r: &StackResult, frac: f32) -> Vec<f32> {
     let (w, h, pl) = (r.w, r.h, r.planes);
     if pl != 3 {
         return Vec::new();
@@ -4154,11 +4826,17 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
                 return f32::NAN;
             }
             meds.sort_by(|a, b| a.total_cmp(b));
-            meds[meds.len() / 5]
+            meds[((meds.len() as f32 * frac) as usize).min(meds.len() - 1)]
         })
         .collect();
-    if sky.iter().any(|v| !v.is_finite()) {
-        return sky;
+    sky
+}
+
+fn neutralize_with(r: &mut StackResult, sky: &[f32]) {
+    let (w, h, pl) = (r.w, r.h, r.planes);
+    let n = w * h;
+    if pl != 3 || sky.len() != 3 || sky.iter().any(|v| !v.is_finite()) {
+        return;
     }
     for c in [0usize, 2] {
         let off = sky[c] - sky[1];
@@ -4171,7 +4849,6 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
             }
         });
     }
-    sky
 }
 
 #[cfg(test)]
@@ -4394,6 +5071,42 @@ mod tests {
         assert!((4.0 * x[0] + 2.0 * x[1] - 2.0).abs() < 1e-12 && (2.0 * x[0] + 3.0 * x[1] - 1.0).abs() < 1e-12);
         let mut bad = vec![f64::NAN, 0.0, 0.0, 1.0];
         assert!(cholesky_solve(&mut bad, &[1.0, 1.0], 2).is_none());
+    }
+
+    #[test]
+    fn crop_rect_survives_a_hole() {
+        // a covered block with a gap inside one column: the old edge-by-edge shrink cut it to a sliver
+        let (w, h) = (40, 30);
+        let mut cov = vec![1u16; w * h];
+        for y in 10..20 {
+            cov[y * w + 25] = 0;
+        }
+        let (x0, y0, cw, ch) = crop_rect(&cov, w, h, 1);
+        assert_eq!((x0, y0, cw, ch), (0, 0, 25, 30));
+    }
+
+    #[test]
+    fn valid_rect_ignores_bright_nebula_at_edge() {
+        // stack: noisy 2-block rim on the left, a bright (noisier) nebula from the left edge to the
+        // middle - only the rim may be cut
+        let (w, h) = (640, 960);
+        let mut s = 12345u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+        };
+        let mut d = vec![0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let neb = (x as f32) < 400.0 && (y as f32 - 480.0).abs() < 200.0;
+                let sig = if x < 64 { 0.04 } else if neb { 0.05 } else { 0.01 };
+                d[y * w + x] = if neb { 0.5 } else { 0.1 } + sig * rnd();
+            }
+        }
+        let v = valid_rect(&d, w, h, 1).expect("rim found");
+        assert!(v[0] >= 64 && v[0] <= 128 && v[2] >= w - 32 && v[1] <= 32 && v[3] >= h - 32, "{v:?}");
     }
 
     #[test]
