@@ -141,7 +141,7 @@ pub fn info() -> Option<String> {
     get().and_then(|_| GPU_INFO.get().cloned().flatten())
 }
 
-const ENTRIES: &[&str] = &["prepare", "acc1", "fin1", "acc2", "fin2", "dacc1", "dacc2", "dfin1", "dfin2", "clear", "live"];
+const ENTRIES: &[&str] = &["prepare", "acc1", "fin1", "acc2", "fin2", "dacc1", "dacc2", "dfin1", "dfin2", "clear", "live", "lvpts", "chdiag", "chpanel", "chupd"];
 
 fn init() -> Result<Gpu, String> {
     let mut idesc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -692,7 +692,9 @@ fn stack_canvas_plan(
     let nbuf = if drizzle { 7 } else { 4 };
     // strip height from the per-buffer limit
     let per_row = (cw * planes * 4) as u64;
-    let cap = g.max_binding.min(if o.low_memory { 512 << 20 } else { 2u64 << 30 });
+    // ("low memory" is about RAM: on the GPU the plan below fits the strips to the free VRAM, and
+    // 512 MB strips and 128 MB batches left the GPU waiting)
+    let cap = g.max_binding.min(2u64 << 30);
     let mut rows = ((cap / per_row.max(1)) as usize).clamp(16, ch.max(16)).min(ch);
     // VRAM: what the stack needs is worked out and set aside before it starts. Over the free VRAM
     // (the driver's budget minus what this program uses) Windows moves buffers to system memory
@@ -709,7 +711,7 @@ fn stack_canvas_plan(
     // raw frame: one plane for Bayer data, up to three for colour or stacked inputs
     let raw_max = fmax * if frames.iter().all(|f| f.cfa.is_some()) { 4 } else { 12 };
     let deb_need = if drizzle { 16 } else { fmax * 12 };
-    let batch_cap = if o.low_memory { BATCH_BYTES / 4 } else { BATCH_BYTES };
+    let batch_cap = BATCH_BYTES;
     let mut batch_frames = BATCH_FRAMES;
     let slots_for = |bf: usize| bf.min((batch_cap / raw_max.max(1)) as usize + 1).max(1);
     let per_row_all = cw as u64 * (nbuf as u64 * planes as u64 * 4 + 4);
@@ -883,7 +885,7 @@ fn stack_canvas_plan(
         };
         let pmax = NP + sel.iter().map(|f| f.bgcorr.as_ref().map(|g| 3 * g.gw * g.gh).unwrap_or(0)).max().unwrap_or(0);
         let pbuf = storage(&g.device, "params", (pmax * 4) as u64);
-        let batch_bytes = if o.low_memory { BATCH_BYTES / 4 } else { BATCH_BYTES };
+        let batch_bytes = BATCH_BYTES;
         // per batch slot: parameters and raw frame (one buffer each, so no offset alignment)
         let slot_p: Vec<wgpu::Buffer> = (0..batch_frames).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
         // clear
@@ -1189,6 +1191,8 @@ fn stack_canvas_plan(
         t_live,
         t_back
     ));
+    let (nk, bk) = crate::fits::file_cache_size();
+    log(&format!("files kept in RAM: {nk} ({:.1} GB)", bk as f64 / 1e9));
     if cancel.load(Ordering::Relaxed) {
         return Err(crate::i18n::cancelled());
     }
@@ -1318,4 +1322,118 @@ fn dispatch(g: &Gpu, enc: &mut wgpu::CommandEncoder, name: &str, bg: &wgpu::Bind
     pass.set_pipeline(&g.pipes[name]);
     pass.set_bind_group(0, bg, &[]);
     pass.dispatch_workgroups(groups.0, groups.1, 1);
+}
+
+
+// ---------------------------------------------------------------- other work on the GPU
+
+/// Whether the user turned the GPU on (set when a stack or a comparison starts): the parts that
+/// are not stacking (background level solve) use it too then.
+static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_wanted(on: bool) {
+    WANTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn wanted() -> bool {
+    WANTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The observations of the background level solve (`lvpts` in the shader): `raw` all small
+/// images one after another, `frames` 16 floats per frame, `pairs` 8 per pair, `items` (pair,
+/// tx<<16 | ty). Returns 10 floats per item (count, then the medians of a - b, a, b).
+pub fn level_points(raw: &[f32], frames: &[f32], pairs: &[f32], items: &[[u32; 2]], tile: usize, cancel: &AtomicBool) -> Result<Vec<f32>, String> {
+    let g = get().ok_or("no GPU")?;
+    let raw_bytes = (raw.len() * 4) as u64;
+    if raw_bytes > g.max_binding {
+        return Err(format!("small images {} MB over the binding limit", raw_bytes >> 20));
+    }
+    take_err()?;
+    let rb = storage(&g.device, "lv small", raw_bytes);
+    g.queue.write_buffer(&rb, 0, bytemuck::cast_slice(raw));
+    let fb = storage(&g.device, "lv frames", (frames.len() * 4) as u64);
+    g.queue.write_buffer(&fb, 0, bytemuck::cast_slice(frames));
+    let pb_pairs = storage(&g.device, "lv pairs", (pairs.len() * 4) as u64);
+    g.queue.write_buffer(&pb_pairs, 0, bytemuck::cast_slice(pairs));
+    // batches: their items and results stay well inside the binding limit
+    let per = ((g.max_binding / 48).min(4_000_000) as usize).max(1024);
+    let mut out = Vec::with_capacity(items.len() * 10);
+    let dummies: Vec<wgpu::Buffer> = (0..5).map(|_| storage(&g.device, "dummy", 16)).collect();
+    for chunk in items.chunks(per) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::i18n::cancelled());
+        }
+        let ib = storage(&g.device, "lv items", (chunk.len() * 8) as u64);
+        g.queue.write_buffer(&ib, 0, bytemuck::cast_slice(chunk));
+        let ob = storage(&g.device, "lv out", (chunk.len() * 40) as u64);
+        let mut p = vec![0f32; NP];
+        p[0] = chunk.len() as f32;
+        p[1] = tile as f32;
+        let pb = storage(&g.device, "lv params", (NP * 4) as u64);
+        g.queue.write_buffer(&pb, 0, bytemuck::cast_slice(&p));
+        let bufs = Bufs {
+            acc: vec![ib, fb.clone(), pb_pairs.clone(), dummies[0].clone(), dummies[1].clone(), dummies[2].clone(), dummies[3].clone()],
+            cnt: dummies[4].clone(),
+        };
+        let bg = bind(&g, &pb, &rb, &ob, &bufs);
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        dispatch(&g, &mut enc, "lvpts", &bg, groups_1d(chunk.len()));
+        g.queue.submit([enc.finish()]);
+        let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ob, 0, (chunk.len() * 40) as u64)?);
+        take_err()?;
+        out.extend_from_slice(&v[..chunk.len() * 10]);
+    }
+    Ok(out)
+}
+
+/// Cholesky factor (f32) of a symmetric positive definite matrix (row-major `n` x `n`; only its
+/// lower triangle is read). The factor comes back in the lower triangle. Err when a pivot is not
+/// positive (f32 is not enough for it) or the GPU cannot.
+pub fn cholesky_f32(a: &[f32], n: usize) -> Result<Vec<f32>, String> {
+    let g = get().ok_or("no GPU")?;
+    let bytes = (n * n * 4) as u64;
+    if bytes > g.max_binding {
+        return Err(format!("matrix {} MB over the binding limit", bytes >> 20));
+    }
+    take_err()?;
+    let ab = storage(&g.device, "chol matrix", bytes);
+    g.queue.write_buffer(&ab, 0, bytemuck::cast_slice(a));
+    let flag = storage(&g.device, "chol flag", 16);
+    g.queue.write_buffer(&flag, 0, bytemuck::cast_slice(&[0f32; 4]));
+    let dummies: Vec<wgpu::Buffer> = (0..8).map(|_| storage(&g.device, "dummy", 16)).collect();
+    const NB: usize = 32;
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    let mut params = Vec::new();
+    let mut kb = 0;
+    while kb < n {
+        let ke = (kb + NB).min(n);
+        let mut p = vec![0f32; NP];
+        p[0] = n as f32;
+        p[1] = kb as f32;
+        p[2] = ke as f32;
+        let pb = storage(&g.device, "chol params", (NP * 4) as u64);
+        g.queue.write_buffer(&pb, 0, bytemuck::cast_slice(&p));
+        let bufs = Bufs {
+            acc: vec![ab.clone(), dummies[0].clone(), dummies[1].clone(), dummies[2].clone(), dummies[3].clone(), dummies[4].clone(), dummies[5].clone()],
+            cnt: dummies[6].clone(),
+        };
+        let bg = bind(&g, &pb, &dummies[7], &flag, &bufs);
+        dispatch(&g, &mut enc, "chdiag", &bg, (1, 1));
+        if ke < n {
+            let m = n - ke;
+            dispatch(&g, &mut enc, "chpanel", &bg, ((m as u32).div_ceil(256), 1));
+            let t = (m as u32).div_ceil(16);
+            dispatch(&g, &mut enc, "chupd", &bg, (t, t));
+        }
+        params.push((pb, bg));
+        kb = ke;
+    }
+    g.queue.submit([enc.finish()]);
+    let f: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &flag, 0, 16)?);
+    take_err()?;
+    if f[0] != 0.0 {
+        return Err("a pivot is not positive in f32".into());
+    }
+    let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ab, 0, bytes)?);
+    Ok(v)
 }

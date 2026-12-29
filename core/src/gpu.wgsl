@@ -533,3 +533,171 @@ fn live(@builtin(global_invocation_id) id: vec3<u32>) {
         DEB[(c * nly + j) * lw + lx] = m;
     }
 }
+
+// ---- background level solve: one observation per sampled tile of a frame pair (as the CPU
+// version in pipeline::solve_levels): the 8x8 small pixels of frame i that land in frame j, and
+// the upper medians of a - b, a and b per colour. A: items (pair, tx<<16|ty as u32 bits),
+// B: frames (16 each: offset bits, sw, sh, small px, bg0..2, gain, valid x0 y0 x1 y1, w, h),
+// C: pairs (8 each: i bits, j bits, affine i full -> j full), RAW: the small images, DEB: out
+// (10 each: count, d0..2, a0..2, b0..2). P[0] items, P[1] tile.
+fn rnd_away(v: f32) -> f32 {
+    // Rust's round: halves away from zero (WGSL round() goes to even)
+    return select(ceil(v - 0.5), floor(v + 0.5), v >= 0.0);
+}
+
+fn upper_median(v: ptr<function, array<f32, 64>>, n: u32) -> f32 {
+    // insertion sort of the first n, then the element at n/2
+    for (var i = 1u; i < n; i = i + 1u) {
+        let x = (*v)[i];
+        var j = i;
+        while (j > 0u && (*v)[j - 1u] > x) {
+            (*v)[j] = (*v)[j - 1u];
+            j = j - 1u;
+        }
+        (*v)[j] = x;
+    }
+    return (*v)[n / 2u];
+}
+
+@compute @workgroup_size(256)
+fn lvpts(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let k = id.x + id.y * nwg.x * 256u;
+    if (k >= pu(0u)) { return; }
+    let tile = pu(1u);
+    let pr = bitcast<u32>(A[2u * k]);
+    let txy = bitcast<u32>(A[2u * k + 1u]);
+    let tx = txy >> 16u;
+    let ty = txy & 0xffffu;
+    let fi = bitcast<u32>(C[8u * pr]);
+    let fj = bitcast<u32>(C[8u * pr + 1u]);
+    let m0 = C[8u * pr + 2u]; let m1 = C[8u * pr + 3u]; let m2 = C[8u * pr + 4u];
+    let m3 = C[8u * pr + 5u]; let m4 = C[8u * pr + 6u]; let m5 = C[8u * pr + 7u];
+    let bi = 16u * fi;
+    let bj = 16u * fj;
+    let offi = bitcast<u32>(B[bi]);
+    let swi = u32(B[bi + 1u]); let shi = u32(B[bi + 2u]); let spi = B[bi + 3u];
+    let offj = bitcast<u32>(B[bj]);
+    let swj = u32(B[bj + 1u]); let shj = u32(B[bj + 2u]); let spj = B[bj + 3u];
+    let ni = swi * shi;
+    let nj = swj * shj;
+    var d0: array<f32, 64>; var d1: array<f32, 64>; var d2: array<f32, 64>;
+    var a0: array<f32, 64>; var a1: array<f32, 64>; var a2: array<f32, 64>;
+    var b0: array<f32, 64>; var b1: array<f32, 64>; var b2: array<f32, 64>;
+    var n = 0u;
+    for (var y = ty; y < ty + tile; y = y + 1u) {
+        for (var x = tx; x < tx + tile; x = x + 1u) {
+            let xf = (f32(x) + 0.5) * spi - 0.5;
+            let yf = (f32(y) + 0.5) * spi - 0.5;
+            let xj = m0 * xf + m1 * yf + m2;
+            let yj = m3 * xf + m4 * yf + m5;
+            if (!(xf >= B[bi + 8u] && yf >= B[bi + 9u] && xf < B[bi + 10u] && yf < B[bi + 11u])) { continue; }
+            if (!(xj >= B[bj + 8u] && yj >= B[bj + 9u] && xj < B[bj + 10u] && yj < B[bj + 11u])) { continue; }
+            let uj = rnd_away((xj + 0.5) / spj - 0.5);
+            let vj = rnd_away((yj + 0.5) / spj - 0.5);
+            if (uj < 1.0 || vj < 1.0 || uj >= f32(swj - 1u) || vj >= f32(shj - 1u)) { continue; }
+            let kk = u32(vj) * swj + u32(uj);
+            let pi = y * swi + x;
+            let ra = (RAW[offi + pi] - B[bi + 4u]) * B[bi + 7u];
+            let ga = (RAW[offi + ni + pi] - B[bi + 5u]) * B[bi + 7u];
+            let ba = (RAW[offi + 2u * ni + pi] - B[bi + 6u]) * B[bi + 7u];
+            let rb = (RAW[offj + kk] - B[bj + 4u]) * B[bj + 7u];
+            let gb = (RAW[offj + nj + kk] - B[bj + 5u]) * B[bj + 7u];
+            let bb = (RAW[offj + 2u * nj + kk] - B[bj + 6u]) * B[bj + 7u];
+            d0[n] = ra - rb; d1[n] = ga - gb; d2[n] = ba - bb;
+            a0[n] = ra; a1[n] = ga; a2[n] = ba;
+            b0[n] = rb; b1[n] = gb; b2[n] = bb;
+            n = n + 1u;
+        }
+    }
+    let o = 10u * k;
+    DEB[o] = f32(n);
+    if (n * 4u < tile * tile * 3u) { return; }
+    DEB[o + 1u] = upper_median(&d0, n); DEB[o + 2u] = upper_median(&d1, n); DEB[o + 3u] = upper_median(&d2, n);
+    DEB[o + 4u] = upper_median(&a0, n); DEB[o + 5u] = upper_median(&a1, n); DEB[o + 6u] = upper_median(&a2, n);
+    DEB[o + 7u] = upper_median(&b0, n); DEB[o + 8u] = upper_median(&b1, n); DEB[o + 9u] = upper_median(&b2, n);
+}
+
+// ---- dense Cholesky factorisation (f32, blocks of 32 columns; the background level solve).
+// A: the matrix (row-major, lower triangle used), P[0] n, P[1] first column of the block,
+// P[2] its end. DEB[0] set to 1 when a pivot is not positive.
+var<workgroup> CB: array<f32, 1024>;
+
+@compute @workgroup_size(32)
+fn chdiag(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = pu(0u);
+    let kb = pu(1u);
+    let w = pu(2u) - kb;
+    let t = lid.x;
+    if (t < w) {
+        for (var k = 0u; k < w; k = k + 1u) { CB[t * 32u + k] = A[(kb + t) * n + kb + k]; }
+    }
+    workgroupBarrier();
+    for (var j = 0u; j < w; j = j + 1u) {
+        if (t == 0u) {
+            let d = CB[j * 32u + j];
+            if (!(d > 0.0)) { DEB[0] = 1.0; CB[j * 32u + j] = 1.0; } else { CB[j * 32u + j] = sqrt(d); }
+        }
+        workgroupBarrier();
+        if (t > j && t < w) { CB[t * 32u + j] = CB[t * 32u + j] / CB[j * 32u + j]; }
+        workgroupBarrier();
+        if (t > j && t < w) {
+            for (var k = j + 1u; k <= t; k = k + 1u) { CB[t * 32u + k] = CB[t * 32u + k] - CB[t * 32u + j] * CB[k * 32u + j]; }
+        }
+        workgroupBarrier();
+    }
+    if (t < w) {
+        for (var k = 0u; k <= t; k = k + 1u) { A[(kb + t) * n + kb + k] = CB[t * 32u + k]; }
+    }
+}
+
+@compute @workgroup_size(256)
+fn chpanel(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = pu(0u);
+    let kb = pu(1u);
+    let ke = pu(2u);
+    let w = ke - kb;
+    let i = ke + id.x;
+    if (i >= n) { return; }
+    var r: array<f32, 32>;
+    for (var k = 0u; k < w; k = k + 1u) { r[k] = A[i * n + kb + k]; }
+    for (var j = 0u; j < w; j = j + 1u) {
+        var s = r[j];
+        for (var k = 0u; k < j; k = k + 1u) { s = s - r[k] * A[(kb + j) * n + kb + k]; }
+        r[j] = s / A[(kb + j) * n + kb + j];
+    }
+    for (var k = 0u; k < w; k = k + 1u) { A[i * n + kb + k] = r[k]; }
+}
+
+var<workgroup> TI: array<f32, 512>;
+var<workgroup> TJ: array<f32, 512>;
+
+@compute @workgroup_size(16, 16)
+fn chupd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = pu(0u);
+    let kb = pu(1u);
+    let ke = pu(2u);
+    let w = ke - kb;
+    let i0 = ke + wg.y * 16u;
+    let j0 = ke + wg.x * 16u;
+    if (j0 > i0 + 15u) { return; }
+    let lin = lid.y * 16u + lid.x;
+    // the panel rows of this tile: 16 x w each, loaded by the 256 threads
+    for (var q = lin; q < 16u * 32u; q = q + 256u) {
+        let rr = q / 32u;
+        let k = q % 32u;
+        var vi = 0.0;
+        var vj = 0.0;
+        if (k < w && i0 + rr < n) { vi = A[(i0 + rr) * n + kb + k]; }
+        if (k < w && j0 + rr < n) { vj = A[(j0 + rr) * n + kb + k]; }
+        TI[q] = vi;
+        TJ[q] = vj;
+    }
+    workgroupBarrier();
+    let i = i0 + lid.y;
+    let j = j0 + lid.x;
+    if (i < n && j < n && j <= i) {
+        var s = 0.0;
+        for (var k = 0u; k < w; k = k + 1u) { s = s + TI[lid.y * 32u + k] * TJ[lid.x * 32u + k]; }
+        A[i * n + j] = A[i * n + j] - s;
+    }
+}

@@ -17,6 +17,8 @@ fn save_png(path: &str, data: &[f32], w: usize, h: usize, planes: usize) {
 
 fn main() {
     fitstack_core::gpu::set_log_file(std::path::Path::new("/tmp/gpu.log"));
+    // LVGPU: the background level solve on the GPU (as the app with the GPU on)
+    fitstack_core::gpu::set_wanted(std::env::var_os("LVGPU").is_some());
     let a: Vec<String> = std::env::args().collect();
     let dir = &a[1];
     let out = &a[2];
@@ -185,7 +187,8 @@ fn main() {
                 w: f.w,
                 h: f.h,
                 group: v[i].group,
-                weight: ((rf.noise / (f.noise * gain_of(f, &v[i])).max(1e-9)).powi(2)).clamp(0.02, 500.0),
+                // EQUALW: every frame the same weight (to compare with the SNR weighting)
+                weight: if std::env::var("EQUALW").is_ok() { 1.0 } else { ((rf.noise / (f.noise * gain_of(f, &v[i])).max(1e-9)).powi(2)).clamp(0.02, 500.0) },
                 level: [[0.0; 7]; 3],
                 dist: per_dist.get(i).cloned().flatten(),
                 mask: None,
@@ -331,6 +334,28 @@ fn main() {
             eprintln!("weights {} {}", wp, others[0].1);
         }
         fitstack_core::pipeline::merge_filter_stacks(p, wp, others)
+    } else if let Ok(cq) = std::env::var("COMET") {
+        // COMET=x0,y0,x1,y1,r: a nucleus moving linearly (reference px) from the first frame to
+        // the last, masked with radius r in the star stack; the comet composite is written
+        let v: Vec<f64> = cq.split(',').map(|x| x.parse().unwrap()).collect();
+        let nf = sf.len().max(2) as f64 - 1.0;
+        let at = |k: usize| (v[0] + (v[2] - v[0]) * k as f64 / nf, v[1] + (v[3] - v[1]) * k as f64 / nf);
+        let mut stars = sf.clone();
+        let mut cometf = sf.clone();
+        for k in 0..sf.len() {
+            let p = at(k);
+            let (fx, fy) = sf[k].t.inverse().apply(p.0, p.1);
+            stars[k].mask = Some((fx, fy, v[4]));
+            let p0 = at(0);
+            cometf[k].t = fitstack_core::align::Affine::translate(p0.0 - p.0, p0.1 - p.1).compose(&sf[k].t);
+        }
+        let s1 = stack(&stars, &o, &|_, _| {}, &cancel).unwrap();
+        let s2 = stack(&cometf, &o, &|_, _| {}, &cancel).unwrap();
+        fits::write_fits_f32(std::path::Path::new(&format!("{out}_stars.fits")), s1.w, s1.h, s1.planes, &s1.data, &[]).unwrap();
+        fits::write_fits_f32(std::path::Path::new(&format!("{out}_comet.fits")), s2.w, s2.h, s2.planes, &s2.data, &[]).unwrap();
+        let cov: Vec<f32> = s1.coverage.iter().map(|&c| c as f32).collect();
+        fits::write_fits_f32(std::path::Path::new(&format!("{out}_starcov.fits")), s1.w, s1.h, 1, &cov, &[]).unwrap();
+        fitstack_core::pipeline::comet_composite(&s1, &s2, rf.chan_bg)
     } else {
         stack(&sf, &o, &|p, m| { let q = (p * 20.0) as i32; let mut l = last.lock().unwrap(); if q != *l { *l = q; eprintln!("{p:.2} {m}"); } }, &cancel).unwrap()
     };

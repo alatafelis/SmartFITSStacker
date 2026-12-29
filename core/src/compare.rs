@@ -234,10 +234,13 @@ pub fn low_frames(frames: &[StackFrame], low: usize) -> Vec<StackFrame> {
 
 /// Background unevenness of each shrunk whole-field stack: what it has that the reference frame
 /// alone (`refmap`, shrunk and stacked the same way) does not. The difference cancels the object and
-/// the stars; a smooth quadratic is removed (overall gradients are matched in any stack anyway) and the
-/// RMS of the rest is taken over 3x3 tile medians: bands, seams at frame edges and patchy residuals.
-/// Where the reference is bright (object core, bright stars) is left out. Only pixels covered by every
-/// result (2 px inside) count. Smaller is flatter.
+/// the stars; only the offset is removed, and the RMS of the rest is taken over 3x3 tile
+/// medians averaged over 5x5 tiles, per colour plane (the worst plane counts): glows, bands, seams at frame edges and patchy
+/// residuals. Where the reference is bright (object core, bright stars) is left out. Each result is
+/// measured where it and the reference are covered (2 px inside). Smaller is flatter.
+/// (Before 0.8.3 a quadratic was removed, the planes were averaged and only the area every result
+/// covered counted: a coloured twilight glow over a third of the field came out 1.1x and "All" was
+/// recommended.)
 pub fn unevenness(results: &[Option<&StackResult>], refmap: Option<&StackResult>) -> Vec<Option<f32>> {
     let none = vec![None; results.len()];
     let Some(rm) = refmap else { return none };
@@ -246,19 +249,17 @@ pub fn unevenness(results: &[Option<&StackResult>], refmap: Option<&StackResult>
         return none;
     }
     let lr = lum(rm);
-    // common area, 2 px inside
-    let mut cov: Vec<bool> = rm.coverage.iter().map(|&n| n > 0).collect();
-    for r in results.iter().flatten() {
-        for (c, &n) in cov.iter_mut().zip(&r.coverage) {
-            *c &= n > 0;
+    // covered, 2 px inside
+    let inside = |cov: &[bool]| -> Vec<bool> {
+        let mut a = vec![false; w * h];
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                a[y * w + x] = (y - 2..=y + 2).all(|yy| (x - 2..=x + 2).all(|xx| cov[yy * w + xx]));
+            }
         }
-    }
-    let mut area = vec![false; w * h];
-    for y in 2..h - 2 {
-        for x in 2..w - 2 {
-            area[y * w + x] = (y - 2..=y + 2).all(|yy| (x - 2..=x + 2).all(|xx| cov[yy * w + xx]));
-        }
-    }
+        a
+    };
+    let area = inside(&rm.coverage.iter().map(|&n| n > 0).collect::<Vec<_>>());
     // bright in the reference: left out (dilated by 2)
     let mut sky: Vec<f32> = (0..w * h).filter(|&i| area[i] && lr[i].is_finite()).map(|i| lr[i]).collect();
     let med = median(&mut sky);
@@ -277,69 +278,113 @@ pub fn unevenness(results: &[Option<&StackResult>], refmap: Option<&StackResult>
         }
     }
     // 3x3 tiles
-    let (tw, th) = (w / 3, h / 3);
     results
         .iter()
         .map(|r| {
             let r = (*r)?;
-            let l = lum(r);
+            let mine = inside(&r.coverage.iter().map(|&n| n > 0).collect::<Vec<_>>());
+            let n = w * h;
+            let mut worst: Option<f32> = None;
+            for c in 0..r.planes.min(rm.planes) {
+                let l = &r.data[c * n..(c + 1) * n];
+                let lr = &rm.data[c * n..(c + 1) * n];
+                if let Some(v) = plane_unevenness(l, lr, &use_, &mine, (w, h)) {
+                    worst = Some(worst.map_or(v, |x: f32| x.max(v)));
+                }
+            }
+            worst
+        })
+        .collect()
+}
+
+/// RMS of the 3x3 tile medians of `l - lr` after an offset and a tilt are taken out (fitted without
+/// the tiles that stand far out), over the pixels in `use_` and `mine`.
+fn plane_unevenness(l: &[f32], lr: &[f32], use_: &[bool], mine: &[bool], (w, h): (usize, usize)) -> Option<f32> {
+    let (tw, th) = (w / 3, h / 3);
+    {
+        {
             let mut tv: Vec<(f64, f64, f64)> = Vec::new(); // (u, v, median difference)
             let mut buf = Vec::with_capacity(9);
+            let mut grid: Vec<Option<f64>> = vec![None; tw * th];
             for ty in 0..th {
                 for tx in 0..tw {
                     buf.clear();
                     for y in ty * 3..ty * 3 + 3 {
                         for x in tx * 3..tx * 3 + 3 {
                             let i = y * w + x;
-                            if use_[i] && l[i].is_finite() && lr[i].is_finite() {
+                            if use_[i] && mine[i] && l[i].is_finite() && lr[i].is_finite() {
                                 buf.push(l[i] - lr[i]);
                             }
                         }
                     }
                     if buf.len() >= 6 {
-                        tv.push(((tx as f64 + 0.5) / tw as f64 - 0.5, (ty as f64 + 0.5) / th as f64 - 0.5, median(&mut buf) as f64));
+                        grid[ty * tw + tx] = Some(median(&mut buf) as f64);
                     }
+                }
+            }
+            // mean over 5x5 tiles (15 px of the small image): the difference carries the noise of
+            // the single reference frame, which hid a glow under it (a twilight glow over half the
+            // field came out 1.4x); a glow, a seam or a band wider than a tile stays
+            for ty in 0..th {
+                for tx in 0..tw {
+                    if grid[ty * tw + tx].is_none() {
+                        continue;
+                    }
+                    let (mut s, mut n) = (0f64, 0usize);
+                    for yy in ty.saturating_sub(2)..(ty + 3).min(th) {
+                        for xx in tx.saturating_sub(2)..(tx + 3).min(tw) {
+                            if let Some(v) = grid[yy * tw + xx] {
+                                s += v;
+                                n += 1;
+                            }
+                        }
+                    }
+                    tv.push(((tx as f64 + 0.5) / tw as f64 - 0.5, (ty as f64 + 0.5) / th as f64 - 0.5, s / n as f64));
                 }
             }
             if tv.len() < 40 {
                 return None;
             }
-            let basis = |u: f64, v: f64| [1.0, u, v, u * u, u * v, v * v];
+            // only the offset: each frame's background is matched to the reference's, so a tilt or
+            // a curve left in the difference is a glow the frames brought in (taking out a tilt
+            // hid a twilight glow over half the field)
+            const NB: usize = 1;
+            let basis = |_u: f64, _v: f64| [1.0];
             let mut keep = vec![true; tv.len()];
-            let mut coef = [0f64; 6];
+            let mut coef = [0f64; NB];
             for _ in 0..3 {
-                let mut a = vec![0f64; 36];
-                let mut b = vec![0f64; 6];
+                let mut a = vec![0f64; NB * NB];
+                let mut b = vec![0f64; NB];
                 for (t, &k) in tv.iter().zip(&keep) {
                     if !k {
                         continue;
                     }
                     let q = basis(t.0, t.1);
-                    for p in 0..6 {
-                        for c in 0..6 {
-                            a[p * 6 + c] += q[p] * q[c];
+                    for p in 0..NB {
+                        for c in 0..NB {
+                            a[p * NB + c] += q[p] * q[c];
                         }
                         b[p] += q[p] * t.2;
                     }
                 }
-                for p in 0..6 {
-                    a[p * 6 + p] += 1e-18;
+                for p in 0..NB {
+                    a[p * NB + p] += 1e-18;
                 }
-                let c = crate::pipeline::cholesky_solve(&mut a, &b, 6)?;
+                let c = crate::pipeline::cholesky_solve(&mut a, &b, NB)?;
                 coef.copy_from_slice(&c);
                 // the fit leaves out what stands far out (bands must not bend the sky model);
                 // the RMS below still counts everything
-                let res: Vec<f64> = tv.iter().map(|t| t.2 - (0..6).map(|p| coef[p] * basis(t.0, t.1)[p]).sum::<f64>()).collect();
+                let res: Vec<f64> = tv.iter().map(|t| t.2 - (0..NB).map(|p| coef[p] * basis(t.0, t.1)[p]).sum::<f64>()).collect();
                 let mut ad: Vec<f32> = res.iter().map(|x| x.abs() as f32).collect();
                 let s = median(&mut ad) as f64 * 1.4826 + 1e-15;
                 for (k, x) in keep.iter_mut().zip(&res) {
                     *k = x.abs() < 3.0 * s;
                 }
             }
-            let rms = (tv.iter().map(|t| (t.2 - (0..6).map(|p| coef[p] * basis(t.0, t.1)[p]).sum::<f64>()).powi(2)).sum::<f64>() / tv.len() as f64).sqrt();
+            let rms = (tv.iter().map(|t| (t.2 - (0..NB).map(|p| coef[p] * basis(t.0, t.1)[p]).sum::<f64>()).powi(2)).sum::<f64>() / tv.len() as f64).sqrt();
             Some(rms as f32)
-        })
-        .collect()
+        }
+    }
 }
 
 /// Region side (reference px) for a comparison centred at (cx, cy): the largest of 512 ... 256 whose
@@ -389,7 +434,9 @@ pub struct Metrics {
 
 /// A choice whose background is more than this many times as uneven as the flattest one is not
 /// recommended (bands, seams from frames the stricter choices leave out).
-pub const UNEVEN_LIMIT: f32 = 2.0;
+/// 1.5 since 0.8.3: normal sets came out 1.0-1.13x, a twilight glow over half the field 2.3x
+/// (with the old measure 1.8x, and "All" was recommended).
+pub const UNEVEN_LIMIT: f32 = 1.5;
 
 const BLOCK: usize = 16;
 

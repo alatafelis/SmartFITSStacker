@@ -9,8 +9,8 @@ pub(crate) const CHOICES: [(&str, &str); 5] = [("全部", "All"), ("ゆるい", 
 
 /// Explanation of the axes (Japanese, English).
 const HELP: (&str, &str) = (
-    "対象÷ノイズ：明るい所（対象）と暗い所（空）の差を、空のノイズで割った値\n星の鋭さ：飽和していない星の FWHM の中央値（小さいほど鋭い）\nコントラスト：対象と空の差（透明度でそろえた後）\n背景のむら：画面全体を縮小してスタックし、リファレンス1枚との差から滑らかな傾きを除いた残り（帯・段差。最小との比）\nおすすめ：背景のむらが最小の2倍以下のものの中で、対象÷ノイズが最大のもの。より厳しい設定で星の鋭さかコントラストが5%以上良く、対象÷ノイズの悪化が1割以内ならそちら",
-    "Object/noise: bright part (object) minus dark part (sky), over the sky noise\nStar sharpness: median FWHM of unsaturated stars (smaller is sharper)\nContrast: object minus sky (after matching the transparency)\nBackground unevenness: the whole field stacked small, minus the reference frame alone, smooth gradient removed (bands, seams; ratio to the flattest)\nRecommended: among those at most twice as uneven as the flattest, the best object/noise, or a stricter choice whose star sharpness or contrast is 5%+ better with object/noise at most 10% worse",
+    "対象÷ノイズ：明るい所（対象）と暗い所（空）の差を、空のノイズで割った値\n星の鋭さ：飽和していない星の FWHM の中央値（小さいほど鋭い）\nコントラスト：対象と空の差（透明度でそろえた後）\n背景のむら：画面全体を縮小してスタックし、リファレンス1枚と比べた差（かぶり・帯・段差。色ごとに見て最も悪い色。最小との比）\nおすすめ：背景のむらが最小の1.5倍以下のものの中で、対象÷ノイズが最大のもの。より厳しい設定で星の鋭さかコントラストが5%以上良く、対象÷ノイズの悪化が1割以内ならそちら",
+    "Object/noise: bright part (object) minus dark part (sky), over the sky noise\nStar sharpness: median FWHM of unsaturated stars (smaller is sharper)\nContrast: object minus sky (after matching the transparency)\nBackground unevenness: the whole field stacked small, compared with the reference frame alone (glows, bands, seams; the worst colour; ratio to the flattest)\nRecommended: among those at most 1.5x as uneven as the flattest, the best object/noise, or a stricter choice whose star sharpness or contrast is 5%+ better with object/noise at most 10% worse",
 );
 
 /// Height of the whole-field views.
@@ -82,21 +82,29 @@ impl App {
         let ctx = ctx.clone();
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
-            let mut out = Vec::with_capacity(5);
-            for (k, th) in ths.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(Msg::CompareVerdicts(None));
+            // the five at once (one after another they took 25 s for 667 frames on 2 cores)
+            use rayon::prelude::*;
+            let t0 = std::time::Instant::now();
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let out: Vec<Option<Vec<Verdict>>> = ths
+                .par_iter()
+                .map(|th| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let v = evaluate(&infos, &aligns, r, th, mosaic);
+                    let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(Msg::Progress(
+                        k as f32 / 5.0 * 0.05,
+                        trf!("比較の準備中（判定 {}/5）…", "Preparing the comparison (verdict {}/5)…", k),
+                    ));
                     ctx.request_repaint();
-                    return;
-                }
-                out.push(evaluate(&infos, &aligns, r, th, mosaic));
-                let _ = tx.send(Msg::Progress(
-                    (k + 1) as f32 / 5.0 * 0.05,
-                    trf!("比較の準備中（判定 {}/5）…", "Preparing the comparison (verdict {}/5)…", k + 1),
-                ));
-                ctx.request_repaint();
-            }
-            let _ = tx.send(Msg::CompareVerdicts(Some(out)));
+                    Some(v)
+                })
+                .collect();
+            fitstack_core::gpu::log(&format!("compare: five verdicts in {:.1}s", t0.elapsed().as_secs_f64()));
+            let out: Option<Vec<Vec<Verdict>>> = if cancel.load(Ordering::Relaxed) { None } else { out.into_iter().collect() };
+            let _ = tx.send(Msg::CompareVerdicts(out));
             ctx.request_repaint();
         });
     }
@@ -209,11 +217,18 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let cancel = self.cancel.clone();
+        let take = self.unload_ai;
         std::thread::spawn(move || {
             let send = |p: f32, m: String| {
                 let _ = tx.send(Msg::Progress(p, m));
                 ctx.request_repaint();
             };
+            // RAM for the files (kept for all five) taken from idle programs when short
+            if take {
+                if let Some(m) = crate::vram::take_ram(crate::files_bytes(all.iter().map(|f| f.path.as_path()))) {
+                    send(0.0, m);
+                }
+            }
             let r = (|| -> Result<CmpOut, String> {
                 let t0 = std::time::Instant::now();
                 let (cache, lowc) = compare::build_cache(&all, &mk_opts(None), cw, ch, c2r, compare::LOW, &|p, m| send(p * 0.5, m.to_string()), &cancel)?;

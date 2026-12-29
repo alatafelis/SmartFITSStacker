@@ -2,13 +2,11 @@
 //!
 //! Windows does not let one program take the VRAM another holds: past this program's budget it
 //! moves this program's own buffers to system memory, where a stack crawls. So when the free VRAM
-//! is short of what a stack needs (`fitstack_core::gpu::set_vram_hook`), other programs are asked
-//! to let go: the user's command, then the local AI servers that can unload a model on request
-//! (Ollama, LM Studio). What still holds VRAM afterwards is named in the log and the message.
+//! is short of what a stack needs (`fitstack_core::gpu::set_vram_hook`), the user's command runs
+//! and what still holds VRAM is named in the log and the message. RAM: idle programs give up what
+//! they hold (`take_ram`). No program is assumed to be running.
 
 use fitstack_core::gpu::log;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 /// Run the user's command (cmd /C on Windows, no window; sh -c elsewhere), up to a minute.
@@ -50,106 +48,6 @@ pub fn run_cmd(cmd: &str) {
     log(&format!("VRAM: ran `{cmd}`: {how}, {:.1} s", t.elapsed().as_secs_f64()));
 }
 
-/// One HTTP request to a local server; the response body, or None (not running, error).
-/// `wait`: how long to wait for the answer (unloading a model takes a few seconds).
-fn http(port: u16, method: &str, path: &str, body: &str, wait: Duration) -> Option<String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    s.set_read_timeout(Some(wait)).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    s.write_all(req.as_bytes()).ok()?;
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let (head, rest) = text.split_once("\r\n\r\n")?;
-    if !head.starts_with("HTTP/1.1 2") && !head.starts_with("HTTP/1.0 2") {
-        return None;
-    }
-    // chunked replies: drop the chunk sizes (the JSON lines are what matters)
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new();
-        let mut r = rest;
-        while let Some((size, after)) = r.split_once("\r\n") {
-            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-            if n == 0 || after.len() < n {
-                break;
-            }
-            out.push_str(&after[..n]);
-            r = after[n..].trim_start_matches("\r\n");
-        }
-        return Some(out);
-    }
-    Some(rest.to_string())
-}
-
-/// Ollama (port 11434): unload every model it holds (`keep_alive: 0`). It loads one again by itself
-/// when it is next asked. Returns the models unloaded.
-fn unload_ollama() -> Vec<String> {
-    let Some(ps) = http(11434, "GET", "/api/ps", "", Duration::from_secs(5)) else { return Vec::new() };
-    let names: Vec<String> = serde_json::from_str::<serde_json::Value>(&ps)
-        .ok()
-        .and_then(|v| v.get("models").and_then(|m| m.as_array()).cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|m| m.get("model").or_else(|| m.get("name")).and_then(|n| n.as_str()).map(str::to_string))
-        .collect();
-    let mut done = Vec::new();
-    for n in names {
-        let body = serde_json::json!({ "model": n, "keep_alive": 0, "stream": false }).to_string();
-        let ok = http(11434, "POST", "/api/generate", &body, Duration::from_secs(60)).is_some();
-        log(&format!("VRAM: Ollama unload {n}: {}", if ok { "done" } else { "failed" }));
-        if ok {
-            done.push(n);
-        }
-    }
-    done
-}
-
-/// LM Studio: `lms unload --all` when LM Studio is running (its CLI would start it otherwise).
-#[cfg(windows)]
-fn unload_lmstudio() -> bool {
-    let running = std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq LM Studio.exe", "/NH"])
-        .creation_flags_no_window()
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("LM Studio.exe"))
-        .unwrap_or(false);
-    if !running {
-        return false;
-    }
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default();
-    let Some(lms) = [home.join(".lmstudio").join("bin").join("lms.exe"), home.join(".cache").join("lm-studio").join("bin").join("lms.exe")]
-        .into_iter()
-        .find(|p| p.is_file())
-    else {
-        log("VRAM: LM Studio is running but its lms.exe was not found");
-        return false;
-    };
-    let ok = std::process::Command::new(&lms)
-        .args(["unload", "--all"])
-        .creation_flags_no_window()
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    log(&format!("VRAM: LM Studio unload --all: {}", if ok { "done" } else { "failed" }));
-    ok
-}
-
-#[cfg(windows)]
-trait NoWindow {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-#[cfg(windows)]
-impl NoWindow for std::process::Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
-    }
-}
 
 /// Dedicated VRAM per process now (Windows: the "GPU Process Memory / Dedicated Usage" counters),
 /// only for the adapter with this LUID when it is given. None when the counters cannot be read.
@@ -260,20 +158,13 @@ pub fn holders() -> Vec<(String, u64)> {
     Vec::new()
 }
 
-/// The hook: make room (command, then Ollama and LM Studio when `unload_ai`) and name what still
-/// holds VRAM (for the log and the message when the stack has to go to the CPU).
-pub fn make_room(cmd: &str, unload_ai: bool) -> Option<String> {
-    run_cmd(cmd);
-    if unload_ai {
-        let n = unload_ollama();
-        #[cfg(windows)]
-        let lm = unload_lmstudio();
-        #[cfg(not(windows))]
-        let lm = false;
-        if !n.is_empty() || lm {
-            // the driver takes a moment to give the memory back
-            std::thread::sleep(Duration::from_millis(800));
-        }
+/// The hook: the user's command when VRAM is short, then the programs still holding VRAM are named
+/// (log and message). No program is assumed: which ones run here is not known.
+pub fn make_room(cmd: &str, _take: bool) -> Option<String> {
+    if !cmd.trim().is_empty() {
+        run_cmd(cmd);
+        // the driver takes a moment to give the memory back
+        std::thread::sleep(Duration::from_millis(800));
     }
     let h = holders();
     if h.is_empty() {
@@ -282,4 +173,128 @@ pub fn make_room(cmd: &str, unload_ai: bool) -> Option<String> {
     let list = h.iter().take(5).map(|(n, b)| format!("{n} {:.1} GB", *b as f64 / (1u64 << 30) as f64)).collect::<Vec<_>>().join(", ");
     log(&format!("VRAM held by: {list}"));
     Some(fitstack_core::trf!("VRAMを使っているアプリ: {}", "VRAM held by: {}", list))
+}
+
+// ---------------------------------------------------------------- RAM held by idle programs
+
+/// Idle programs holding a lot of RAM give it up: their working set is emptied (the pages go to
+/// the standby list or the page file and come back when the program uses them again, so an idle
+/// local AI answers its next question a little slower and nothing is lost). Programs with 1 GB or
+/// more in RAM that used under 2 % of a core in the last half second; this program left out.
+/// Returns (program, bytes given up).
+#[cfg(windows)]
+pub fn trim_idle() -> Vec<(String, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows_sys::Win32::System::ProcessStatus::{K32EmptyWorkingSet, K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
+    const MIN_WS: usize = 1 << 30;
+    let me = std::process::id();
+    let mut pids = vec![0u32; 4096];
+    let mut got = 0u32;
+    // SAFETY: the buffer is as long as said; handles are closed below
+    unsafe {
+        if K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut got) == 0 {
+            return Vec::new();
+        }
+    }
+    pids.truncate(got as usize / 4);
+    let ws = |h: HANDLE| -> usize {
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: c is a PROCESS_MEMORY_COUNTERS of the size given
+        if unsafe { K32GetProcessMemoryInfo(h, &mut c, c.cb) } != 0 { c.WorkingSetSize } else { 0 }
+    };
+    let cpu = |h: HANDLE| -> u64 {
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut a, mut b, mut k, mut u) = (z, z, z, z);
+        // SAFETY: four FILETIMEs to fill
+        if unsafe { GetProcessTimes(h, &mut a, &mut b, &mut k, &mut u) } == 0 {
+            return u64::MAX;
+        }
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        t(k) + t(u)
+    };
+    let name = |h: HANDLE, pid: u32| -> String {
+        let mut w = [0u16; 520];
+        let mut n = w.len() as u32;
+        // SAFETY: the buffer is as long as said
+        if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, w.as_mut_ptr(), &mut n) } != 0 {
+            let full = String::from_utf16_lossy(&w[..n as usize]);
+            full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+        } else {
+            format!("pid {pid}")
+        }
+    };
+    // the large ones, and their CPU time now
+    let mut big: Vec<(HANDLE, u32, usize, u64)> = Vec::new();
+    for &pid in &pids {
+        if pid <= 4 || pid == me {
+            continue;
+        }
+        // SAFETY: a handle for reading its numbers and emptying its working set, closed below
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, 0, pid) };
+        if h.is_null() {
+            continue;
+        }
+        let w = ws(h);
+        if w >= MIN_WS {
+            big.push((h, pid, w, cpu(h)));
+        } else {
+            // SAFETY: opened above
+            unsafe { CloseHandle(h) };
+        }
+    }
+    if big.is_empty() {
+        return Vec::new();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let mut out = Vec::new();
+    for (h, pid, w0, c0) in big {
+        let c1 = cpu(h);
+        // 100 ns units: 2 % of a core over 0.5 s = 0.01 s = 100 000
+        let idle = c0 != u64::MAX && c1 != u64::MAX && c1.saturating_sub(c0) < 100_000;
+        if idle {
+            // SAFETY: the handle has PROCESS_SET_QUOTA
+            unsafe { K32EmptyWorkingSet(h) };
+            let w1 = ws(h);
+            out.push((name(h, pid), w0.saturating_sub(w1) as u64));
+        }
+        // SAFETY: opened above
+        unsafe { CloseHandle(h) };
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+#[cfg(not(windows))]
+pub fn trim_idle() -> Vec<(String, u64)> {
+    Vec::new()
+}
+
+/// Before a job that will read `need` bytes of files (kept in RAM) and more: if the free RAM is
+/// short, idle programs give up their RAM (whatever they are).
+/// Returns a line for the status, None when nothing was needed.
+pub fn take_ram(need: u64) -> Option<String> {
+    let free0 = fitstack_core::sysmem::available()?.0;
+    // the files, room for the stack, and the 8 GB left free
+    if free0 >= need + (12u64 << 30) {
+        return None;
+    }
+    log(&format!("RAM: {:.1} GB free, about {:.1} GB wanted: asking other programs to let go", free0 as f64 / 1e9, (need + (12u64 << 30)) as f64 / 1e9));
+    let mut what: Vec<String> = Vec::new();
+    let t = trim_idle();
+    for (n, b) in t.iter().filter(|(_, b)| *b >= 256 << 20).take(6) {
+        what.push(format!("{n} {:.1} GB", *b as f64 / 1e9));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let free1 = fitstack_core::sysmem::available().map_or(free0, |a| a.0);
+    let line = format!("RAM: {:.1} -> {:.1} GB free ({})", free0 as f64 / 1e9, free1 as f64 / 1e9, if what.is_empty() { "nothing to take".into() } else { what.join(", ") });
+    log(&line);
+    Some(fitstack_core::trf!(
+        "メモリを空けました：空き {:.1} → {:.1} GB（{}）",
+        "Freed memory: {:.1} -> {:.1} GB free ({})",
+        free0 as f64 / 1e9,
+        free1 as f64 / 1e9,
+        if what.is_empty() { fitstack_core::i18n::tr("取れるものなし", "nothing to take").to_string() } else { what.join("、") }
+    ))
 }

@@ -2579,6 +2579,7 @@ pub fn solve_levels(
         return out;
     }
     progress(0.0, tr("背景レベルを解いています（重なりの比較）…", "Solving background levels (comparing overlaps)…"));
+    let t_start = std::time::Instant::now();
     const TILE: usize = 8;
     // footprints in reference coordinates
     let boxes: Vec<(f64, f64, f64, f64)> = items
@@ -2719,7 +2720,140 @@ pub fn solve_levels(
         / 10;
     let stride = est.div_ceil(budget.max(1)).max(1);
     let sample_stride = if tile_par.is_some() { 2 } else { stride };
-    let obs: Vec<Obs> = pairs
+    // on the GPU when it is on (the same tiles, the same medians; the CPU when it cannot)
+    // (a small set: the CPU is quicker than sending the images)
+    #[cfg(feature = "gpu")]
+    let gpu_obs: Option<Vec<Obs>> = if crate::gpu::wanted() && tile_par.is_none() && est / stride >= 200_000 {
+        let t_g = std::time::Instant::now();
+        let mut offs = Vec::with_capacity(n);
+        let mut raw: Vec<f32> = Vec::new();
+        let mut ftab = vec![0f32; 16 * n];
+        let mut ok = true;
+        for (k, it) in items.iter().enumerate() {
+            let f = it.info;
+            if f.small_rgb.len() < 3 * f.sw * f.sh || raw.len() > u32::MAX as usize / 2 {
+                ok = false;
+                break;
+            }
+            offs.push(raw.len());
+            let t = &mut ftab[16 * k..16 * k + 16];
+            t[0] = f32::from_bits(raw.len() as u32);
+            raw.extend_from_slice(&f.small_rgb[..3 * f.sw * f.sh]);
+            t[1] = f.sw as f32;
+            t[2] = f.sh as f32;
+            t[3] = f.small_px as f32;
+            t[4..7].copy_from_slice(&f.chan_bg);
+            t[7] = it.gain;
+            match f.valid {
+                Some([x0, y0, x1, y1]) => {
+                    t[8] = x0 as f32;
+                    t[9] = y0 as f32;
+                    t[10] = x1 as f32;
+                    t[11] = y1 as f32;
+                }
+                None => {
+                    t[8] = -1e30;
+                    t[9] = -1e30;
+                    t[10] = 1e30;
+                    t[11] = 1e30;
+                }
+            }
+            t[12] = f.w as f32;
+            t[13] = f.h as f32;
+        }
+        let mut ptab = vec![0f32; 8 * pairs.len()];
+        let mut work: Vec<[u32; 2]> = Vec::new();
+        if ok {
+            for (pk, &(i, j)) in pairs.iter().enumerate() {
+                let (fi, fj) = (items[i].info, items[j].info);
+                let m = items[j].t.inverse().compose(&items[i].t);
+                let pt = &mut ptab[8 * pk..8 * pk + 8];
+                pt[0] = f32::from_bits(i as u32);
+                pt[1] = f32::from_bits(j as u32);
+                let mc = m.m;
+                for q in 0..6 {
+                    pt[2 + q] = mc[q] as f32;
+                }
+                let (lo_x, lo_y, hi_x, hi_y) = {
+                    let (x0, y0, x1, y1) = match fj.valid {
+                        Some([x0, y0, x1, y1]) => (x0 as f64, y0 as f64, x1 as f64, y1 as f64),
+                        None => (0.0, 0.0, fj.w as f64, fj.h as f64),
+                    };
+                    let mg = 2.0 * fj.small_px;
+                    (x0.max(0.0) - mg, y0.max(0.0) - mg, x1.min(fj.w as f64) + mg, y1.min(fj.h as f64) + mg)
+                };
+                let (sw, sh) = (fi.sw, fi.sh);
+                let mut ty = 1;
+                while ty + TILE < sh {
+                    let mut tx = 1;
+                    while tx + TILE < sw {
+                        let (gx, gy) = (tx / TILE, ty / TILE);
+                        let skip = stride > 1 && (gx * 7 + gy * 13 + i * 31 + j * 17) % stride != 0;
+                        if !skip {
+                            let corner = |x: usize, y: usize| m.apply((x as f64 + 0.5) * fi.small_px - 0.5, (y as f64 + 0.5) * fi.small_px - 0.5);
+                            let cs = [corner(tx, ty), corner(tx + TILE - 1, ty), corner(tx, ty + TILE - 1), corner(tx + TILE - 1, ty + TILE - 1)];
+                            let out = cs.iter().all(|c| c.0 < lo_x) || cs.iter().all(|c| c.0 > hi_x) || cs.iter().all(|c| c.1 < lo_y) || cs.iter().all(|c| c.1 > hi_y);
+                            if !out {
+                                work.push([pk as u32, ((tx as u32) << 16) | ty as u32]);
+                            }
+                        }
+                        tx += TILE;
+                    }
+                    ty += TILE;
+                }
+            }
+        }
+        let never = AtomicBool::new(false);
+        match ok.then(|| crate::gpu::level_points(&raw, &ftab, &ptab, &work, TILE, &never)) {
+            Some(Ok(v)) => {
+                let mut o = Vec::with_capacity(work.len() / 2);
+                for (w, r) in work.iter().zip(v.chunks(10)) {
+                    if (r[0] as usize) * 4 < TILE * TILE * 3 {
+                        continue;
+                    }
+                    let (i, j) = pairs[w[0] as usize];
+                    let (fi, fj) = (items[i].info, items[j].info);
+                    let m = items[j].t.inverse().compose(&items[i].t);
+                    let (tx, ty) = ((w[1] >> 16) as usize, (w[1] & 0xffff) as usize);
+                    let cxs = (tx as f64 + TILE as f64 / 2.0) * fi.small_px;
+                    let cys = (ty as f64 + TILE as f64 / 2.0) * fi.small_px;
+                    let (xj, yj) = m.apply(cxs, cys);
+                    let mut ob = Obs {
+                        i,
+                        ui: (cxs / fi.w as f64 - 0.5) as f32,
+                        vi: (cys / fi.h as f64 - 0.5) as f32,
+                        j,
+                        uj: (xj / fj.w as f64 - 0.5) as f32,
+                        vj: (yj / fj.h as f64 - 0.5) as f32,
+                        d: [r[1], r[2], r[3]],
+                        a: [r[4], r[5], r[6]],
+                        b: [r[7], r[8], r[9]],
+                        ahp: [0.0; 3],
+                        bhp: [0.0; 3],
+                    };
+                    for c in 0..3 {
+                        ob.ahp[c] = ob.a[c] - bg_at(i, cxs, cys, c);
+                        ob.bhp[c] = ob.b[c] - bg_at(j, xj, yj, c);
+                    }
+                    o.push(ob);
+                }
+                crate::gpu::log(&format!("level solve: points on the GPU, {} tiles in {:.1}s", work.len(), t_g.elapsed().as_secs_f64()));
+                Some(o)
+            }
+            Some(Err(e)) => {
+                crate::gpu::log(&format!("level solve: points on the GPU failed ({e}), on the CPU"));
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let gpu_obs: Option<Vec<Obs>> = None;
+    let check = std::env::var_os("LVCHECK").is_some();
+    let (gpu_obs2, gpu_obs) = if check { (None, gpu_obs) } else { (gpu_obs, None) };
+    let obs: Vec<Obs> = if let Some(o) = gpu_obs2 { o } else { pairs
         .par_iter()
         .flat_map_iter(|&(i, j)| {
             if stop() {
@@ -2733,6 +2867,21 @@ pub fn solve_levels(
             let nj = fj.sw * fj.sh;
             let tile = TILE;
             let mut res: Vec<Obs> = Vec::new();
+            // buffers reused for every tile (nine new vectors per tile were ~100 million
+            // allocations for 1085 frames)
+            let mut d: [Vec<f32>; 3] = [Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64)];
+            let mut va: [Vec<f32>; 3] = [Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64)];
+            let mut vb: [Vec<f32>; 3] = [Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64)];
+            // frame j's usable area in its full pixels, 2 small pixels wider (a tile whose corners
+            // all fall beyond one side of it has no pixel there: skipped without testing each)
+            let (lo_x, lo_y, hi_x, hi_y) = {
+                let (x0, y0, x1, y1) = match fj.valid {
+                    Some([x0, y0, x1, y1]) => (x0 as f64, y0 as f64, x1 as f64, y1 as f64),
+                    None => (0.0, 0.0, fj.w as f64, fj.h as f64),
+                };
+                let mg = 2.0 * fj.small_px;
+                (x0.max(0.0) - mg, y0.max(0.0) - mg, x1.min(fj.w as f64) + mg, y1.min(fj.h as f64) + mg)
+            };
             let mut ty = 1;
             while ty + tile < sh {
                 let mut tx = 1;
@@ -2747,9 +2896,17 @@ pub fn solve_levels(
                         tx += tile;
                         continue;
                     }
-                    let mut d: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                    let mut va: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                    let mut vb: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    {
+                        let corner = |x: usize, y: usize| m.apply((x as f64 + 0.5) * fi.small_px - 0.5, (y as f64 + 0.5) * fi.small_px - 0.5);
+                        let cs = [corner(tx, ty), corner(tx + tile - 1, ty), corner(tx, ty + tile - 1), corner(tx + tile - 1, ty + tile - 1)];
+                        if cs.iter().all(|c| c.0 < lo_x) || cs.iter().all(|c| c.0 > hi_x) || cs.iter().all(|c| c.1 < lo_y) || cs.iter().all(|c| c.1 > hi_y) {
+                            tx += tile;
+                            continue;
+                        }
+                    }
+                    for v in d.iter_mut().chain(va.iter_mut()).chain(vb.iter_mut()) {
+                        v.clear();
+                    }
                     for y in ty..ty + tile {
                         for x in tx..tx + tile {
                             let xf = (x as f64 + 0.5) * fi.small_px - 0.5;
@@ -2809,8 +2966,19 @@ pub fn solve_levels(
             }
             res.into_iter()
         })
-        .collect();
-    crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points (every {stride}. tile)", pairs.len(), obs.len()));
+        .collect() };
+    #[cfg(feature = "gpu")]
+    if check {
+        if let Some(g) = &gpu_obs {
+            let (mut same, mut diff, mut md) = (0usize, 0usize, 0f32);
+            for (x, y) in g.iter().zip(&obs) {
+                let e = (0..3).map(|c| (x.d[c] - y.d[c]).abs().max((x.a[c] - y.a[c]).abs()).max((x.b[c] - y.b[c]).abs())).fold(0f32, f32::max);
+                if e == 0.0 && x.i == y.i && x.j == y.j { same += 1 } else { diff += 1; md = md.max(e) }
+            }
+            crate::gpu::log(&format!("LVCHECK gpu {} cpu {} same {same} differ {diff} max {md:.3e}", g.len(), obs.len()));
+        }
+    }
+    crate::gpu::log(&format!("level solve: {n} frames, {} pairs (pair search {t_pairs:.2}s), {} points (every {stride}. tile), grids and points {:.1}s", pairs.len(), obs.len(), t_start.elapsed().as_secs_f64()));
     progress(0.4, &trf!("背景レベルを解いています（{}組・{}点）…", "Solving background levels ({} pairs, {} points)…", pairs.len(), obs.len()));
     if obs.is_empty() || stop() {
         return out;
@@ -2876,6 +3044,7 @@ pub fn solve_levels(
     let dim = nt * n;
     let basis = |u: f64, v: f64| -> [f64; 6] { [1.0, u, v, u * u, u * v, v * v] };
     let mut resid = [0f64; 3];
+    let (mut t_acc, mut t_chol, mut t_rw) = (0f64, 0f64, 0f64);
     for c in 0..3 {
         let dc: Vec<f64> = obs.iter().map(|o| o.d[c] as f64 + gains[o.i][c] * o.a[c] as f64 - gains[o.j][c] * o.b[c] as f64).collect();
         let mut w = vec![1f64; obs.len()];
@@ -2887,6 +3056,7 @@ pub fn solve_levels(
             // accumulate the normal equations in a few large chunks (one dense matrix per chunk);
             // the number of chunks is limited so that the partial matrices stay within ~1 GB
             // (700 frames: one matrix is ~140 MB)
+            let ta = std::time::Instant::now();
             let mat_bytes = (dim * dim * 8).max(1);
             let nchunk = rayon::current_num_threads().clamp(1, 16).min(((1usize << 30) / mat_bytes).max(1));
             let csz = obs.len().div_ceil(nchunk).max(1);
@@ -2897,24 +3067,53 @@ pub fn solve_levels(
                 .map(|((oc, wc), dcc)| {
                     let mut a = vec![0f64; dim * dim];
                     let mut b = vec![0f64; dim];
-                    for ((o, &wk), &dk) in oc.iter().zip(wc).zip(dcc) {
-                        let bi = basis(o.ui as f64, o.vi as f64);
-                        let bj = basis(o.uj as f64, o.vj as f64);
+                    // the observations come pair by pair: summed in a small 12x12 block per pair
+                    // and added to the large matrix once per pair (added per observation, the
+                    // scattered writes into the large matrix took most of the solve)
+                    let m = 2 * nt;
+                    let mut la = [0f64; 144];
+                    let mut lb = [0f64; 12];
+                    let mut cur: Option<(usize, usize)> = None;
+                    let flush = |a: &mut [f64], b: &mut [f64], (i, j): (usize, usize), la: &mut [f64; 144], lb: &mut [f64; 12]| {
                         let mut idx = [0usize; 12];
-                        let mut val = [0f64; 12];
                         for t in 0..nt {
-                            idx[t] = nt * o.i + t;
-                            val[t] = bi[t];
-                            idx[nt + t] = nt * o.j + t;
-                            val[nt + t] = -bj[t];
+                            idx[t] = nt * i + t;
+                            idx[nt + t] = nt * j + t;
                         }
-                        for p in 0..2 * nt {
-                            b[idx[p]] += wk * val[p] * dk;
+                        for p in 0..m {
+                            b[idx[p]] += lb[p];
                             let row = idx[p] * dim;
-                            for q in 0..2 * nt {
-                                a[row + idx[q]] += wk * val[p] * val[q];
+                            for q in 0..m {
+                                a[row + idx[q]] += la[p * 12 + q];
                             }
                         }
+                        *la = [0f64; 144];
+                        *lb = [0f64; 12];
+                    };
+                    for ((o, &wk), &dk) in oc.iter().zip(wc).zip(dcc) {
+                        if cur != Some((o.i, o.j)) {
+                            if let Some(pq) = cur {
+                                flush(&mut a, &mut b, pq, &mut la, &mut lb);
+                            }
+                            cur = Some((o.i, o.j));
+                        }
+                        let bi = basis(o.ui as f64, o.vi as f64);
+                        let bj = basis(o.uj as f64, o.vj as f64);
+                        let mut val = [0f64; 12];
+                        for t in 0..nt {
+                            val[t] = bi[t];
+                            val[nt + t] = -bj[t];
+                        }
+                        for p in 0..m {
+                            lb[p] += wk * val[p] * dk;
+                            let wp = wk * val[p];
+                            for q in 0..m {
+                                la[p * 12 + q] += wp * val[q];
+                            }
+                        }
+                    }
+                    if let Some(pq) = cur {
+                        flush(&mut a, &mut b, pq, &mut la, &mut lb);
                     }
                     (a, b)
                 })
@@ -2945,8 +3144,12 @@ pub fn solve_levels(
             for q in 0..nt {
                 a[(nt * anchor + q) * dim + nt * anchor + q] += 1e9;
             }
-            let Some(sol) = cholesky_solve(&mut a, &b, dim) else { break };
+            t_acc += ta.elapsed().as_secs_f64();
+            let tc = std::time::Instant::now();
+            let Some(sol) = solve_spd(&mut a, &b, dim) else { break };
             x = sol;
+            t_chol += tc.elapsed().as_secs_f64();
+            let tr = std::time::Instant::now();
             // robust reweighting (Huber)
             let surf = |i: usize, u: f32, v: f32| -> f64 {
                 let bs = basis(u as f64, v as f64);
@@ -2960,6 +3163,7 @@ pub fn solve_levels(
                 let z = r.abs() / (1.5 * sg);
                 w[k] = if z <= 1.0 { 1.0 } else { 1.0 / z };
             }
+            t_rw += tr.elapsed().as_secs_f64();
         }
         for i in 0..n {
             for t in 0..nt {
@@ -2968,6 +3172,7 @@ pub fn solve_levels(
             out[i][c][6] = gains[i][c] as f32;
         }
     }
+    crate::gpu::log(&format!("level solve: {nt} terms, normal equations {t_acc:.1}s, factorisation {t_chol:.1}s, reweighting {t_rw:.1}s"));
     let kr: Vec<f64> = (0..3).map(|c| gains.iter().map(|g| g[c].abs()).fold(0.0, f64::max)).collect();
     progress(
         1.0,
@@ -2985,27 +3190,174 @@ pub fn solve_levels(
     out
 }
 
+/// Solve A x = b for symmetric positive definite A (full, row-major; overwritten on the CPU path).
+/// With the GPU on and a large system: factored on the GPU in f32 (diagonal scaled to 1), then
+/// refined in f64 against A until the residual is that of the f64 solve; the CPU when the f32
+/// factor is not good enough or there is no GPU.
+pub fn solve_spd(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    #[cfg(feature = "gpu")]
+    if crate::gpu::wanted() && n >= 512 {
+        let t0 = std::time::Instant::now();
+        let sc: Vec<f64> = (0..n).map(|i| 1.0 / a[i * n + i].max(1e-300).sqrt()).collect();
+        let mut af = vec![0f32; n * n];
+        af.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
+            for j in 0..=i {
+                row[j] = (a[i * n + j] * sc[i] * sc[j]) as f32;
+            }
+        });
+        match crate::gpu::cholesky_f32(&af, n) {
+            Ok(l) => {
+                let tf = t0.elapsed().as_secs_f64();
+                // (S L L^T S)^-1 r
+                let solve = |r: &[f64]| -> Vec<f64> {
+                    let mut y: Vec<f64> = (0..n).map(|i| r[i] * sc[i]).collect();
+                    for i in 0..n {
+                        let row = &l[i * n..i * n + i];
+                        let mut s = y[i];
+                        for k in 0..i {
+                            s -= row[k] as f64 * y[k];
+                        }
+                        y[i] = s / l[i * n + i] as f64;
+                    }
+                    for i in (0..n).rev() {
+                        y[i] /= l[i * n + i] as f64;
+                        let yi = y[i];
+                        let row = &l[i * n..i * n + i];
+                        for k in 0..i {
+                            y[k] -= row[k] as f64 * yi;
+                        }
+                    }
+                    y.iter().zip(&sc).map(|(v, s)| v * s).collect()
+                };
+                let bn = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+                let mut x = solve(b);
+                let mut ok = false;
+                let mut it = 0;
+                while it < 40 {
+                    let r: Vec<f64> = a.par_chunks(n).zip(b.par_iter()).map(|(row, &bi)| bi - row.iter().zip(&x).map(|(p, q)| p * q).sum::<f64>()).collect();
+                    let rn = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if !rn.is_finite() {
+                        break;
+                    }
+                    if rn <= 1e-13 * bn {
+                        ok = true;
+                        break;
+                    }
+                    let d = solve(&r);
+                    for (xi, di) in x.iter_mut().zip(&d) {
+                        *xi += di;
+                    }
+                    it += 1;
+                }
+                crate::gpu::log(&format!("solve {n}: GPU factor {tf:.2}s, {it} refinements, {}", if ok { "converged" } else { "not converged: on the CPU" }));
+                if ok {
+                    return Some(x);
+                }
+            }
+            Err(e) => crate::gpu::log(&format!("solve {n}: GPU factor failed ({e}): on the CPU")),
+        }
+    }
+    cholesky_solve(a, b, n)
+}
+
 /// Solve A x = b for symmetric positive definite A (row-major, overwritten).
 pub fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
-    for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= a[j * n + k] * a[j * n + k];
-        }
-        if !(d > 0.0 && d.is_finite()) {
-            return None;
-        }
-        let d = d.sqrt();
-        a[j * n + j] = d;
-        let (head, tail) = a.split_at_mut((j + 1) * n);
-        let rowj = &head[j * n..j * n + j];
-        tail.par_chunks_mut(n).for_each(|row| {
-            let mut s = row[j];
-            for k in 0..j {
-                s -= row[k] * rowj[k];
+    // blocked, right-looking: each block of columns is factored, then the rest of the matrix is
+    // updated once from it with short dot products over data in cache. Column by column every
+    // step read all rows from memory again (3255 unknowns: 56 s of a 1085-frame level solve)
+    const NB: usize = 64;
+    let mut kb = 0;
+    while kb < n {
+        let ke = (kb + NB).min(n);
+        // the diagonal block (its earlier blocks are already subtracted)
+        for j in kb..ke {
+            let mut d = a[j * n + j];
+            for k in kb..j {
+                d -= a[j * n + k] * a[j * n + k];
             }
-            row[j] = s / d;
-        });
+            if !(d > 0.0 && d.is_finite()) {
+                return None;
+            }
+            let d = d.sqrt();
+            a[j * n + j] = d;
+            for i in j + 1..ke {
+                let mut s = a[i * n + j];
+                for k in kb..j {
+                    s -= a[i * n + k] * a[j * n + k];
+                }
+                a[i * n + j] = s / d;
+            }
+        }
+        if ke < n {
+            let (head, tail) = a.split_at_mut(ke * n);
+            let diag = &head[kb * n..ke * n];
+            // the panel below the block
+            tail.par_chunks_mut(n).for_each(|row| {
+                for j in kb..ke {
+                    let rj = &diag[(j - kb) * n..(j - kb) * n + n];
+                    let mut s = row[j];
+                    for k in kb..j {
+                        s -= row[k] * rj[k];
+                    }
+                    row[j] = s / rj[j];
+                }
+            });
+            // the rest of the lower triangle, from the panel
+            let panel: Vec<f64> = (ke..n).flat_map(|i| tail[(i - ke) * n + kb..(i - ke) * n + ke].iter().copied().collect::<Vec<_>>()).collect();
+            let w = ke - kb;
+            tail.par_chunks_mut(n).enumerate().for_each(|(ii, row)| {
+                let i = ke + ii;
+                let pi = &panel[ii * w..ii * w + w];
+                let _ = i;
+                // four rows of the panel at a time, four partial sums each (in strict order the
+                // sum cannot use SIMD)
+                let mut jj = 0;
+                while jj + 4 <= ii + 1 {
+                    let p0 = &panel[jj * w..jj * w + w];
+                    let p1 = &panel[(jj + 1) * w..(jj + 1) * w + w];
+                    let p2 = &panel[(jj + 2) * w..(jj + 2) * w + w];
+                    let p3 = &panel[(jj + 3) * w..(jj + 3) * w + w];
+                    let mut acc = [[0f64; 4]; 4];
+                    let mut k = 0;
+                    while k + 4 <= w {
+                        for l in 0..4 {
+                            let x = pi[k + l];
+                            acc[0][l] += x * p0[k + l];
+                            acc[1][l] += x * p1[k + l];
+                            acc[2][l] += x * p2[k + l];
+                            acc[3][l] += x * p3[k + l];
+                        }
+                        k += 4;
+                    }
+                    let mut sums = [0f64; 4];
+                    for (r, a4) in acc.iter().enumerate() {
+                        sums[r] = (a4[0] + a4[1]) + (a4[2] + a4[3]);
+                    }
+                    while k < w {
+                        let x = pi[k];
+                        sums[0] += x * p0[k];
+                        sums[1] += x * p1[k];
+                        sums[2] += x * p2[k];
+                        sums[3] += x * p3[k];
+                        k += 1;
+                    }
+                    for r in 0..4 {
+                        row[ke + jj + r] -= sums[r];
+                    }
+                    jj += 4;
+                }
+                while jj <= ii {
+                    let pj = &panel[jj * w..jj * w + w];
+                    let mut s = 0.0;
+                    for k in 0..w {
+                        s += pi[k] * pj[k];
+                    }
+                    row[ke + jj] -= s;
+                    jj += 1;
+                }
+            });
+        }
+        kb = ke;
     }
     let mut y = vec![0f64; n];
     for i in 0..n {
@@ -3578,14 +3930,22 @@ pub fn refine_nucleus(path: &Path, choice: CfaChoice, x: f64, y: f64) -> Option<
 pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -> StackResult {
     let (w, h, planes) = (star.w, star.h, star.planes);
     let n = w * h;
-    // luminance of the star stack; holes (comet mask everywhere) taken from the comet stack
-    let lum: Vec<f32> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let src = if star.coverage[i] > 0 { &star.data } else { &comet.data };
-            (0..planes).map(|c| src[c * n + i]).sum::<f32>() / planes as f32
-        })
-        .collect();
+    // the stars come only from where the star stack has most of its frames: around the masked
+    // nucleus fewer frames reach each pixel (the mask moves with the comet), and that band's noise
+    // was taken for stars and copied in as a coloured ring (a user's comet, radius 60 and 400)
+    let mut covs: Vec<u32> = star.coverage.iter().copied().filter(|&c| c > 0).map(|c| c as u32).collect();
+    let full = if covs.is_empty() {
+        1
+    } else {
+        let k = covs.len() / 2;
+        *covs.select_nth_unstable(k).1
+    };
+    let need = (full as f32 * 0.6).ceil().max(1.0) as u32;
+    // luminance of the star stack; where it is thin, its median (no edge there to be taken for stars)
+    let lum0: Vec<f32> = (0..n).into_par_iter().map(|i| (0..planes).map(|c| star.data[c * n + i]).sum::<f32>() / planes as f32).collect();
+    let mut sky: Vec<f32> = (0..n).step_by(7).filter(|&i| star.coverage[i] as u32 >= need).map(|i| lum0[i]).filter(|v| v.is_finite()).collect();
+    let sky = if sky.is_empty() { 0.0 } else { crate::cfa::median_of(&mut sky) };
+    let lum: Vec<f32> = (0..n).into_par_iter().map(|i| if star.coverage[i] as u32 >= need { lum0[i] } else { sky }).collect();
     let det = crate::stars::detect_stars(&lum, w, h, 4.0, 400_000);
     let mut data = comet.data.clone();
     let mut layer = vec![0f32; n * planes];
@@ -3595,6 +3955,11 @@ pub fn comet_composite(star: &StackResult, comet: &StackResult, _bg: [f32; 3]) -
         let (r_in, r_out) = (r * 1.3, r * 2.0);
         let (x0, x1) = ((cx - r_out).floor().max(0.0) as usize, ((cx + r_out).ceil() as usize).min(w.saturating_sub(1)));
         let (y0, y1) = ((cy - r_out).floor().max(0.0) as usize, ((cy + r_out).ceil() as usize).min(h.saturating_sub(1)));
+        // the star and its ring wholly where the star stack has most of its frames
+        let thin = (y0..=y1).any(|y| (x0..=x1).any(|x| (x as f64 - cx).hypot(y as f64 - cy) <= r_out && (star.coverage[y * w + x] as u32) < need));
+        if thin {
+            continue;
+        }
         // local background per channel from the annulus
         let mut bgc = [0f32; 3];
         let mut ring_ok = true;
@@ -3880,6 +4245,95 @@ mod tests {
         let b = parse_time_s("2026-11-26T19:03:47.282838").unwrap();
         assert!((b - a - 60.0).abs() < 1e-6);
         assert!(parse_time_s("garbage").is_none());
+    }
+
+    /// Timing of the factorisation (cargo test --release cholesky_speed -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn cholesky_speed() {
+        let n = 3255;
+        let mut a = vec![0f64; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let v = if i == j { n as f64 } else { (((i * 31 + j * 17) % 97) as f64 - 48.0) * 1e-3 };
+                a[i * n + j] = v;
+                a[j * n + i] = v;
+            }
+        }
+        let b = vec![1f64; n];
+        let t = std::time::Instant::now();
+        let _ = cholesky_solve(&mut a, &b, n).unwrap();
+        eprintln!("cholesky {n}: {:.2}s", t.elapsed().as_secs_f64());
+    }
+
+    /// The GPU factor with refinement solves like the f64 factor (needs a GPU; skipped without).
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn solve_spd_gpu_matches() {
+        if crate::gpu::get().is_none() {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        crate::gpu::set_log_file(&std::env::temp_dir().join("sfs_solve_test.log"));
+        crate::gpu::set_wanted(true);
+        for &n in &[512usize, 700] {
+            let mut st = 777u64;
+            let mut rnd = || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+            };
+            // a weighted graph Laplacian (overlaps) with an anchor, like the level solve
+            let mut a = vec![0f64; n * n];
+            for i in 0..n {
+                for _ in 0..8 {
+                    let j = ((rnd() + 0.5) * n as f64) as usize % n;
+                    if j == i {
+                        continue;
+                    }
+                    let w = 1.0 + rnd();
+                    a[i * n + i] += w;
+                    a[j * n + j] += w;
+                    a[i * n + j] -= w;
+                    a[j * n + i] -= w;
+                }
+                a[i * n + i] += 1e-6;
+            }
+            a[0] += 1e9;
+            let b: Vec<f64> = (0..n).map(|_| rnd()).collect();
+            let xg = solve_spd(&mut a.clone(), &b, n).unwrap();
+            crate::gpu::set_wanted(false);
+            let xc = cholesky_solve(&mut a.clone(), &b, n).unwrap();
+            crate::gpu::set_wanted(true);
+            let sc = xc.iter().map(|v| v.abs()).fold(0.0, f64::max);
+            let err = xg.iter().zip(&xc).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+            assert!(err <= 1e-8 * sc.max(1.0), "n {n}: {err} of {sc}");
+        }
+        crate::gpu::set_wanted(false);
+    }
+
+    /// The blocked factorisation solves like plain elimination (sizes around the block size).
+    #[test]
+    fn cholesky_blocked_solves() {
+        for &n in &[1usize, 5, 63, 64, 65, 130, 200] {
+            // SPD: M^T M + n I from a fixed pseudo-random M
+            let mut st = 12345u64;
+            let mut rnd = || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+            };
+            let m: Vec<f64> = (0..n * n).map(|_| rnd()).collect();
+            let mut a = vec![0f64; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    a[i * n + j] = (0..n).map(|k| m[k * n + i] * m[k * n + j]).sum::<f64>() + if i == j { n as f64 } else { 0.0 };
+                }
+            }
+            let x0: Vec<f64> = (0..n).map(|_| rnd()).collect();
+            let b: Vec<f64> = (0..n).map(|i| (0..n).map(|j| a[i * n + j] * x0[j]).sum()).collect();
+            let x = cholesky_solve(&mut a.clone(), &b, n).unwrap();
+            let err = x.iter().zip(&x0).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+            assert!(err < 1e-9, "n {n}: error {err}");
+        }
     }
 
     /// Vaonis (Vespera II) headers: time with a space and "UTC", exposure in ms, rows bottom-up.

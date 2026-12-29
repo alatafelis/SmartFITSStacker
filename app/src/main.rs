@@ -92,9 +92,16 @@ fn in_dialog<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Bytes of these files on the disk (what keeping them in RAM takes).
+pub fn files_bytes<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> u64 {
+    paths.filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
 /// Before a job: what to do if the free VRAM is short of what a GPU stack needs (`vram::make_room`:
 /// the user's command, unloading local AI models when `unload_ai`, naming what holds VRAM).
 fn set_gpu_hook(use_gpu: bool, cmd: &str, unload_ai: bool) {
+    // the other GPU work (background level solve) follows the same setting
+    fitstack_core::gpu::set_wanted(use_gpu);
     if use_gpu {
         let cmd = cmd.to_string();
         fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(&cmd, unload_ai))));
@@ -769,7 +776,7 @@ struct App {
     stack_geo: Vec<fitstack_core::pipeline::GeoFrame>,
     use_gpu: bool,
     /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
-    /// whether to unload local AI models (Ollama, LM Studio) — `vram::make_room`
+    /// whether to take RAM from idle programs when short (`vram::take_ram`)
     gpu_free_cmd: String,
     unload_ai: bool,
     gpu_name: Arc<std::sync::OnceLock<Option<String>>>,
@@ -901,6 +908,8 @@ struct Settings {
     gpu: Option<bool>,
     gpu_free_cmd: Option<String>,
     unload_ai: Option<bool>,
+    /// since 0.8.3 (on by default): take RAM and VRAM from idle programs when short
+    take_memory: Option<bool>,
     flatten: Option<bool>,
     normalize: Option<bool>,
     thumb_size: Option<f32>,
@@ -1274,7 +1283,7 @@ impl App {
             stack_geo: Vec::new(),
             use_gpu: true,
             gpu_free_cmd: String::new(),
-            unload_ai: false,
+            unload_ai: true,
             gpu_name: Arc::new(std::sync::OnceLock::new()),
             split_last: (1.0, Vec2::ZERO),
             split_resets: 0,
@@ -1417,6 +1426,7 @@ impl App {
             gpu: Some(self.use_gpu),
             gpu_free_cmd: Some(self.gpu_free_cmd.clone()),
             unload_ai: Some(self.unload_ai),
+            take_memory: Some(self.unload_ai),
             flatten: Some(self.flatten),
             normalize: Some(self.normalize),
             thumb_size: Some(self.thumb_size),
@@ -1555,7 +1565,8 @@ impl App {
         if let Some(c) = st.gpu_free_cmd {
             self.gpu_free_cmd = c;
         }
-        if let Some(v) = st.unload_ai {
+        // the old setting (off by default) is not carried over: on until turned off here
+        if let Some(v) = st.take_memory {
             self.unload_ai = v;
         }
         if let Some(v) = st.flatten {
@@ -1835,6 +1846,8 @@ impl App {
             self.folder_text = d.display().to_string();
             self.save_name = d.join("SFStacker_result.fits").display().to_string();
         }
+        // files of other folders kept in RAM are let go
+        fitstack_core::fits::retain_file_cache(&paths);
         // verdicts and thumbnails still being worked out belong to the old set
         self.thumbs_gen += 1;
         self.eval_gen += 1;
@@ -2586,11 +2599,17 @@ impl App {
         }
         let job = StackJob { frames, level_in, anchor, filt, filters, mixed };
         set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
+        let take = self.unload_ai;
         std::thread::spawn(move || {
             let send = |p: f32, m: String| {
                 let _ = tx.send(Msg::Progress(p, m));
                 ctx.request_repaint();
             };
+            if take {
+                if let Some(m) = vram::take_ram(files_bytes(job.frames.iter().map(|f| f.path.as_path()))) {
+                    send(0.0, m);
+                }
+            }
             let res = run_stack_job(job, opts, do_levels, neutral, &send, &cancel);
             // the preview is made here, not on the UI thread
             let res = res.map(|r| {
@@ -4111,10 +4130,10 @@ impl App {
                 ui.checkbox(&mut self.use_gpu, trf!("GPUでスタック（{gname}）", "Stack on the GPU ({gname})"))
                     .on_hover_text(tr("失敗した場合は自動でCPU処理に切り替えます。ログ: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log", "Falls back to the CPU automatically if it fails. Log: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log"));
                 ui.add_enabled_ui(self.use_gpu, |ui| {
-                    ui.checkbox(&mut self.unload_ai, tr("VRAMが足りないとき、ローカルAIのモデルを外す（Ollama・LM Studio）", "When VRAM is short, unload local AI models (Ollama, LM Studio)"))
+                    ui.checkbox(&mut self.unload_ai, tr("RAMが足りないとき、動いていないアプリのメモリを追い出す", "When RAM is short, push out the memory of idle programs"))
                         .on_hover_text(tr(
-                            "ほかのアプリがGPUのメモリ（VRAM）を持っていると、こちらは空いている分しか使えません（Windowsはほかのアプリの分を取り上げません）。足りないときだけ、動いているOllama・LM Studioに読み込み中のモデルを外させます（Ollamaは次に使うとき自動で読み込み直します）。それでも足りなければ、VRAMを使っているアプリをログと表示に出し、帯に分けるかCPUで処理します。こちらのVRAMは処理が終われば返します。",
-                            "If other programs hold GPU memory (VRAM), this one can use only what is free (Windows does not take it from them). Only when it is short, a running Ollama or LM Studio is asked to unload its models (Ollama loads one again when next used). If still short, the programs holding VRAM are named in the log and the message, and the stack runs in strips or on the CPU. This program gives its VRAM back when the job ends.",
+                            "読み込むファイルを置く分のRAMが足りないときだけ、1GB以上持っていて動いていないアプリ（どのアプリでも）のメモリを追い出します。消えるのではなくページファイルなどに移るだけで、そのアプリが次に使うとき戻ります。VRAMはWindowsがほかのアプリから取り上げないので、足りないときはVRAMを使っているアプリをログに出します。",
+                            "Only when there is not enough RAM for the files read: idle programs (any) holding 1 GB or more have their memory pushed out. It is not lost, only moved to the page file and the like, and comes back when they use it. Windows does not take VRAM from other programs; when VRAM is short, the programs holding it are named in the log.",
                         ));
                     ui.horizontal(|ui| {
                         ui.label(tr("足りないときに実行", "When short, run"));
@@ -4228,7 +4247,41 @@ impl App {
             return;
         }
         ui.add_space(2.0);
+        // in a frame, with one box in the header that switches every night at once
+        egui::Frame::group(ui.style())
+            .stroke(Stroke::new(1.0, pal::LINE2))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| self.night_rows(ui, &nights));
+    }
+
+    fn night_rows(&mut self, ui: &mut egui::Ui, nights: &[Night]) {
+        // the frames each night can switch (not duplicates)
+        let own_of = |nt: &Night| -> Vec<usize> { nt.members.iter().copied().filter(|&i| !self.frames[i].dup).collect() };
+        let all_own: Vec<usize> = nights.iter().flat_map(own_of).collect();
+        let all_off = all_own.iter().all(|&i| self.frames[i].manual == Manual::Exclude);
+        let all_auto = all_own.iter().all(|&i| self.frames[i].manual == Manual::Auto);
+        let mut toggle_all = false;
         ui.horizontal(|ui| {
+            let (cb, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+            let cb = Rect::from_center_size(cb.center(), egui::vec2(16.0, 16.0));
+            let p = ui.painter();
+            if all_off {
+                p.rect_stroke(cb, 4.0, Stroke::new(1.5, if resp.hovered() { pal::FG } else { pal::LINE2 }), StrokeKind::Inside);
+            } else {
+                p.rect_filled(cb, 4.0, if resp.hovered() { pal::FG } else { pal::SKY });
+                p.text(cb.center(), Align2::CENTER_CENTER, if all_auto { "✓" } else { "−" }, FontId::proportional(13.0), pal::BG);
+            }
+            if resp
+                .on_hover_text(if all_off {
+                    tr("すべての夜を自動判定に戻す", "Put every night back to automatic")
+                } else {
+                    tr("すべての夜を除外", "Exclude every night")
+                })
+                .clicked()
+            {
+                toggle_all = true;
+            }
             ui.label(egui::RichText::new(tr("夜", "Nights")).strong());
             let used: usize = nights.iter().map(|n| n.inc).sum();
             ui.label(
@@ -4387,6 +4440,13 @@ impl App {
             // between two partly marked states, so the click seemed to do nothing.)
             let to = if off { Manual::Auto } else { Manual::Exclude };
             for i in own {
+                self.frames[i].manual = to;
+            }
+        }
+        if toggle_all {
+            // something used -> every night excluded; all excluded -> every night automatic
+            let to = if all_off { Manual::Auto } else { Manual::Exclude };
+            for i in all_own {
                 self.frames[i].manual = to;
             }
         }

@@ -144,11 +144,112 @@ pub struct FitsImage {
     pub data: Vec<f32>,
 }
 
+// ---------------------------------------------------------------- files kept in RAM
+//
+// Every FITS file read is kept in RAM while there is room, so a file is read from the disk once:
+// the analysis, the comparison and both passes of the stack read the same files (from a USB disk
+// that was three reads of 22 GB for 1353 frames, the disk at 100 % and the GPU at 5 %). Room:
+// the files kept stay under 60 % of the RAM that was free with them, and at least 8 GB stays
+// free; the files used longest ago go first.
+
+struct Kept {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    data: std::sync::Arc<Vec<u8>>,
+    used: u64,
+}
+
+struct FileCache {
+    map: std::collections::HashMap<std::path::PathBuf, Kept>,
+    bytes: u64,
+    tick: u64,
+}
+
+static FILES: std::sync::Mutex<Option<FileCache>> = std::sync::Mutex::new(None);
+static FILES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+const KEEP_FREE: u64 = 8 << 30;
+
+/// Keep files in RAM (on by default).
+pub fn set_file_cache(on: bool) {
+    FILES_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        clear_file_cache();
+    }
+}
+
+/// Let go of every file kept (another folder opened).
+pub fn clear_file_cache() {
+    *FILES.lock().unwrap() = None;
+}
+
+/// Keep only the files of the folder now open.
+pub fn retain_file_cache(paths: &[std::path::PathBuf]) {
+    let keep: std::collections::HashSet<&std::path::PathBuf> = paths.iter().collect();
+    if let Some(c) = FILES.lock().unwrap().as_mut() {
+        c.map.retain(|p, _| keep.contains(p));
+        c.bytes = c.map.values().map(|k| k.data.len() as u64).sum();
+    }
+}
+
+/// (files kept, bytes)
+pub fn file_cache_size() -> (usize, u64) {
+    FILES.lock().unwrap().as_ref().map_or((0, 0), |c| (c.map.len(), c.bytes))
+}
+
+fn file_bytes(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (len, mtime) = (meta.len(), meta.modified().ok());
+    let on = FILES_ON.load(std::sync::atomic::Ordering::Relaxed);
+    if on {
+        let mut g = FILES.lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            c.tick += 1;
+            let t = c.tick;
+            if let Some(k) = c.map.get_mut(path) {
+                if k.len == len && k.mtime == mtime {
+                    k.used = t;
+                    return Ok(k.data.clone());
+                }
+            }
+        }
+    }
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(len as usize).map_err(|_| crate::trf!("メモリが足りません（{:.1} GB を確保できませんでした）", "Out of memory (could not allocate {:.1} GB)", len as f64 / 1e9))?;
+    File::open(path).and_then(|mut f| f.read_to_end(&mut v)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let data = std::sync::Arc::new(v);
+    if on {
+        let free = crate::sysmem::available().map(|a| a.0);
+        let mut g = FILES.lock().unwrap();
+        let c = g.get_or_insert_with(|| FileCache { map: Default::default(), bytes: 0, tick: 0 });
+        if let Some(free) = free {
+            // room with this file: free RAM counts what is kept already
+            let pool = free + c.bytes;
+            // (test: env SFS_KEEP_FREE_MB in place of the 8 GB)
+            let keep_free = std::env::var("SFS_KEEP_FREE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(KEEP_FREE, |mb| mb << 20);
+            let room = ((pool as f64 * 0.6) as u64).min(pool.saturating_sub(keep_free));
+            let need = data.len() as u64;
+            while c.bytes + need > room && !c.map.is_empty() {
+                let oldest = c.map.iter().min_by_key(|(_, k)| k.used).map(|(p, _)| p.clone()).unwrap();
+                if let Some(k) = c.map.remove(&oldest) {
+                    c.bytes -= k.data.len() as u64;
+                }
+            }
+            if c.bytes + need <= room {
+                c.tick += 1;
+                let used = c.tick;
+                c.bytes += need;
+                if let Some(old) = c.map.insert(path.to_path_buf(), Kept { len, mtime, data: data.clone(), used }) {
+                    c.bytes -= old.data.len() as u64;
+                }
+            }
+        }
+    }
+    Ok(data)
+}
+
 pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
-    let mut f = std::io::BufReader::with_capacity(
-        1 << 20,
-        File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
+    let file = file_bytes(path)?;
+    let mut f = std::io::Cursor::new(&file[..]);
     let (header, _) = read_header_from(&mut f)?;
     let bitpix = header.get_i64("BITPIX").ok_or(crate::i18n::tr("BITPIXがありません", "BITPIX is missing"))?;
     let naxis = header.get_i64("NAXIS").unwrap_or(0);
@@ -176,15 +277,15 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     };
     let n = w.checked_mul(h).and_then(|x| x.checked_mul(planes)).ok_or(crate::i18n::tr("画像サイズが大きすぎます", "Image too large"))?;
     let bytes = n.checked_mul(bpp).ok_or(crate::i18n::tr("画像サイズが大きすぎます", "Image too large"))?;
-    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    let start = f.position() as usize;
+    let file_len = (file.len() - start.min(file.len())) as u64;
     if (bytes as u64) > file_len {
         return Err(crate::trf!("ファイルが短すぎます（画像データ {} MB、ファイル {} MB）", "File too short (image data {} MB, file {} MB)", bytes >> 20, file_len >> 20));
     }
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
-    // a huge (but complete) file must end in an error, not an aborting allocation
-    let mut raw = crate::sysmem::try_vec(bytes, 0u8)?;
-    f.read_exact(&mut raw).map_err(|e| crate::trf!("画像データ読込失敗: {}", "Could not read the image data: {}", e))?;
+    // the data straight from the file in RAM (no copy)
+    let raw = &file[start..start + bytes];
 
     // Normalization to ~[0,1]
     let mut data: Vec<f32> = Vec::new();
@@ -209,7 +310,6 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
         -64 => data.extend(raw.chunks_exact(8).map(|c| (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32)),
         _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
     }
-    drop(raw);
     if bitpix < 0 {
         // Float data: if it looks like 0..65535 ADU, rescale.
         let mut mx = 0f32;
