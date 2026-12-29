@@ -27,9 +27,9 @@ const EXT: &str = "sfc";
 /// cache tag was the app version and a hash of the core sources, so every update analysed again.
 pub const ANALYSIS_VERSION: u32 = 1;
 
-/// A Vaonis (Stellina, Vespera) entry analysed before 0.8.2 read the colours and the exposure
-/// wrongly (rows stored bottom-up, EXPOSURE in ms): checked against the header (only for these
-/// files, so the others keep their saved results).
+/// A Vaonis (Stellina, Vespera) entry made by an older version may hold the wrong exposure (ms,
+/// before 0.8.2) or colours (0.8.3 shifted the pattern a row): checked against the header (only
+/// for these files, so the others keep their saved results).
 fn vaonis_stale(info: &FrameInfo, path: &Path, choice: CfaChoice) -> bool {
     if !info.instrument.as_deref().is_some_and(crate::pipeline::is_vaonis_name) {
         return false;

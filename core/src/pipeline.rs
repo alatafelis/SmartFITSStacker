@@ -344,16 +344,10 @@ pub fn find_overlapping(
 pub fn header_cfa(h: &fits::Header) -> Option<Cfa> {
     let p = h.get_str("BAYERPAT").or_else(|| h.get_str("COLORTYP")).and_then(|s| Cfa::parse(&s))?;
     let dx = h.get_i64("XBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
-    let mut dy = h.get_i64("YBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
-    // Vaonis (Stellina, Vespera) stores the rows bottom-up and gives the pattern of the top row
-    // as shown (Vespera II: GBRG in the header, RGGB from the first stored row). Read as stored,
-    // the colours came out swapped (green as red and blue: purple frames). With ROWORDER the
-    // writer says how it stored them, so this is only for files without it.
-    if is_vaonis(h) && h.get_str("ROWORDER").is_none() {
-        if let Some(n) = h.get_i64("NAXIS2").filter(|&n| n > 0) {
-            dy = (dy + ((n - 1) % 2) as usize) % 2;
-        }
-    }
+    let dy = h.get_i64("YBAYROFF").unwrap_or(0).rem_euclid(2) as usize;
+    // Vaonis (Stellina, Vespera): the header's pattern is right as the rows are stored (GBRG for
+    // the Vespera II). 0.8.3 shifted it a row (RGGB) and red came out green: the "RGGB" heard
+    // of is for programs that read the rows bottom-up, and the purple frames are the raw colour.
     Some(p.shifted(dx, dy))
 }
 
@@ -4369,8 +4363,8 @@ mod tests {
         assert!(is_vaonis(&h));
         assert_eq!(h.note("EXPOSURE"), Some("[ms] Total Exposure Time"));
         assert!((h.exposure_s().unwrap() - 10.0).abs() < 1e-9);
-        // stored bottom-up: the first stored row is RGGB
-        assert_eq!(header_cfa(&h), Some(Cfa::RGGB));
+        // as the header says (0.8.3 shifted it a row and red came out green)
+        assert_eq!(header_cfa(&h), Some(Cfa::GBRG));
         // newer firmware: seconds; a writer that says how it stored the rows is taken as it is
         let mut h2 = h.clone();
         h2.notes.retain(|(k, _)| k != "EXPOSURE");
