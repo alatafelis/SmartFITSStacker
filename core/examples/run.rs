@@ -86,7 +86,12 @@ fn main() {
             let f = frames[i].as_ref().unwrap();
             let (cx, cy) = (f.w as f64 * 0.8, f.h as f64 * 0.75);
             // rotate 180 about (cx, cy) after the true placement
-            let rot = fitstack_core::align::Affine { m: [-1.0, 0.0, 2.0 * cx, 0.0, -1.0, 2.0 * cy] };
+            let rot = if std::env::var("FAKEFAR").is_ok() {
+                // far off, where no frame is
+                fitstack_core::align::Affine { m: [-1.0, 0.0, 2.0 * cx + 4.0 * f.w as f64, 0.0, -1.0, 2.0 * cy] }
+            } else {
+                fitstack_core::align::Affine { m: [-1.0, 0.0, 2.0 * cx, 0.0, -1.0, 2.0 * cy] }
+            };
             if let Some(a) = al2[i].as_mut() {
                 a.t = rot.compose(&a.t);
             }

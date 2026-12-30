@@ -25,7 +25,16 @@ const EXT: &str = "sfc";
 /// `analyze_frame` gives different results or the format changes (the test `analysis_unchanged`
 /// fails then), and only then: saved results stay valid across app versions. Before 0.8.2 the
 /// cache tag was the app version and a hash of the core sources, so every update analysed again.
-pub const ANALYSIS_VERSION: u32 = 1;
+pub const ANALYSIS_VERSION: u32 = 2;
+
+/// Version 2 (0.8.7): the valid area of stacked inputs (`valid_rect`) changed in 0.8.5, and the
+/// entries kept the old one (a bright nebula at the edge cut it to a strip, and that stayed after
+/// the update). Entries of version 1 (and older tags) are still good for frames with a colour
+/// filter pattern (raw subs: their analysis did not change); stacked or mono frames are analysed
+/// again.
+fn older_entry_stale(info: &FrameInfo) -> bool {
+    info.cfa.is_none()
+}
 
 /// A Vaonis (Stellina, Vespera) entry made by an older version may hold the wrong exposure (ms,
 /// before 0.8.2) or colours (0.8.3 shifted the pattern a row): checked against the header (only
@@ -104,7 +113,7 @@ impl FrameCache {
                     let i = decode(&std::fs::read(&f).ok()?, &k)?;
                     Some((i, f))
                 })?;
-                if vaonis_stale(&info, path, choice) {
+                if vaonis_stale(&info, path, choice) || older_entry_stale(&info) {
                     let _ = std::fs::remove_file(old);
                     return None;
                 }
@@ -599,6 +608,28 @@ mod analysis_tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// Entries under the previous tag: a raw (colour filter) frame's is moved and used; a mono or
+    /// stacked frame's is dropped (its valid area changed).
+    #[test]
+    fn older_entries_raw_kept_stacked_redone() {
+        let dir = std::env::temp_dir().join(format!("sfs_old_{}", std::process::id()));
+        let cdir = dir.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("synthetic.fits");
+        synthetic_fits(&p);
+        let info = analyze_frame(&p, CfaChoice::Auto, 5.0).unwrap();
+        assert!(info.cfa.is_some());
+        let old = FrameCache::new(cdir.clone(), "analysis-1");
+        old.put(&p, CfaChoice::Auto, 5.0, &info);
+        let new = FrameCache::new(cdir.clone(), "analysis-2").with_aliases(&["analysis-1"]);
+        assert!(new.get(&p, CfaChoice::Auto, 5.0).is_some(), "raw entry kept");
+        let mut mono = info.clone();
+        mono.cfa = None;
+        old.put(&p, CfaChoice::Mono, 5.0, &mono);
+        assert!(new.get(&p, CfaChoice::Mono, 5.0).is_none(), "mono or stacked entry redone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The analysis of a fixed frame, bit for bit. When this fails the analysis gives other
     /// results: raise `ANALYSIS_VERSION` (saved results of the old analysis are then not used) and
     /// put the new value here.
@@ -613,6 +644,6 @@ mod analysis_tests {
         if std::env::var_os("SFS_KEEP_SYNTH").is_none() {
             let _ = std::fs::remove_dir_all(&dir);
         }
-        assert_eq!((ANALYSIS_VERSION, format!("{h:016x}")), (1, "8f4e79ffc2fdda25".to_string()), "the analysis changed: raise ANALYSIS_VERSION");
+        assert_eq!((ANALYSIS_VERSION, format!("{h:016x}")), (2, "8f4e79ffc2fdda25".to_string()), "the analysis changed: raise ANALYSIS_VERSION");
     }
 }

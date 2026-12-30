@@ -766,7 +766,7 @@ pub fn align_used(
             }
         }
     }
-    chain_pending(frames, &mut res, ref_idx, &|i| is_used(i), &|j| is_used(j), progress, cancel);
+    chain_pending(frames, &mut res, ref_idx, &|i| is_used(i), &|j| is_used(j), false, progress, cancel);
     if !cancel.load(Ordering::Relaxed) {
         crate::mosaic::adjust(frames, ref_idx, &mut res, cancel);
     }
@@ -775,7 +775,7 @@ pub fn align_used(
     }
     if used.is_some() {
         // then the others, through any aligned frame
-        chain_pending(frames, &mut res, ref_idx, &|i| !is_used(i), &|_| true, progress, cancel);
+        chain_pending(frames, &mut res, ref_idx, &|i| !is_used(i), &|_| true, false, progress, cancel);
     }
     if !cancel.load(Ordering::Relaxed) {
         check_and_replace(frames, &mut res, ref_idx, progress, cancel);
@@ -793,7 +793,7 @@ pub fn check_and_replace(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
     }
     crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, placing them again: {:?}", bad.len(), names(&bad)));
     let set: std::collections::HashSet<usize> = bad.iter().copied().collect();
-    chain_pending(frames, res, ref_idx, &|i| set.contains(&i), &|j| !set.contains(&j), progress, cancel);
+    chain_pending(frames, res, ref_idx, &|i| set.contains(&i), &|j| !set.contains(&j), true, progress, cancel);
     let placed = bad.iter().filter(|&&i| res[i].is_some()).count();
     let bad2 = verify_alignments(frames, res, ref_idx);
     crate::gpu::log(&format!("alignment check: {placed} of them placed again, {} dropped: {:?}", bad.len() - placed + bad2.len(), names(&bad2)));
@@ -1027,7 +1027,7 @@ pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
             let step = (near.len() / 48).max(1);
             for q in (0..near.len()).step_by(step) {
                 let j = near[q];
-                if inside_share(i, j) < 0.15 {
+                if inside_share(i, j) < 0.08 {
                     continue;
                 }
                 if let Some(v) = share(i, j) {
@@ -1084,25 +1084,11 @@ pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
             t0.elapsed().as_secs_f64()
         );
     }
-    let mut dropped = Vec::new();
-    for (a, &i) in placed.iter().enumerate() {
-        if in_main[i] {
-            continue;
-        }
-        // judged only where it overlaps the main group enough to know
-        let with_main = edges[a].iter().filter(|e| in_main[e.0]).count();
-        if with_main >= 2 {
-            dropped.push(i);
-        }
-    }
-    // the rest of such a group goes too: its frames agree with the ones that clash with the main
-    // group, so they are placed by the same false match (much of the group may lie off the field)
-    let bad_roots: std::collections::HashSet<usize> = dropped.iter().map(|&i| find(&mut parent, i)).collect();
-    for &i in &placed {
-        if !in_main[i] && !dropped.contains(&i) && bad_roots.contains(&find(&mut parent, i)) {
-            dropped.push(i);
-        }
-    }
+    // everything outside the reference's group goes: a frame placed rightly agrees with the
+    // frames it was matched to (they overlap, by 8 % at least), so it is joined; a false place
+    // agrees with nobody there, or lies where no frame is (an empty corner), or only with frames
+    // placed by the same false match
+    let mut dropped: Vec<usize> = placed.iter().copied().filter(|&i| !in_main[i]).collect();
     dropped.sort_unstable();
     for &i in &dropped {
         res[i] = None;
@@ -1149,6 +1135,7 @@ fn chain_pending(
     ref_idx: usize,
     pending_ok: &(dyn Fn(usize) -> bool + Sync),
     anchor_ok: &(dyn Fn(usize) -> bool + Sync),
+    confirmed_only: bool,
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -1217,8 +1204,12 @@ fn chain_pending(
                         near.sort_by(|a, b| a.0.total_cmp(&b.0));
                         let others: Vec<(&FrameInfo, Affine)> =
                             near.iter().step_by((near.len() / 6).max(1)).take(6).map(|&(_, k)| (frames[k].as_ref().unwrap(), snapshot[k].unwrap().t)).collect();
-                        if placement_agrees(f, &t, &others).is_some_and(|v| v < 0.15) {
-                            continue;
+                        // placing a frame again (it was found wrong): only where frames agree
+                        // with it - a false place in an empty corner has nobody to disagree
+                        match placement_agrees(f, &t, &others) {
+                            Some(v) if v < 0.15 => continue,
+                            None if confirmed_only => continue,
+                            _ => {}
                         }
                         return Some((
                             i,

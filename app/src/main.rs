@@ -989,9 +989,10 @@ const CACHE_MAX_BYTES: u64 = 4 << 30;
 fn frame_cache() -> FrameCache {
     // the tag is the analysis version, not the app's: an update keeps the saved results unless the
     // analysis itself changed. The tags of 0.8.1 and 0.8.2-pre (app version and core hash) hold the
-    // same analysis (checked byte for byte) and are read too.
+    // same analysis (checked byte for byte) and are read too, as is version 1 (except stacked and
+    // mono frames, whose valid area changed: see cache::older_entry_stale).
     FrameCache::new(cache_dir(), &format!("analysis-{}", fitstack_core::cache::ANALYSIS_VERSION))
-        .with_aliases(&["0.8.1-8c908c601ced0acb", "0.8.2-pre-31d5b0c0db060fd5"])
+        .with_aliases(&["analysis-1", "0.8.1-8c908c601ced0acb", "0.8.2-pre-31d5b0c0db060fd5"])
 }
 
 /// The app was called FitStack up to 0.6.26: carry its settings over once (the old folder is kept).
