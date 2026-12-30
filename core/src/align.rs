@@ -272,13 +272,19 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
     cand.sort_by(|a, b| b.2.cmp(&a.2));
     cand.truncate(40);
 
-    // RANSAC over candidate pairs with similarity model
+    // RANSAC over candidate pairs with similarity model. Mirrored as well: the triangle shapes
+    // do not tell a mirrored frame from a straight one, and a frame stored upside down by its
+    // software (row order) matched them but could only be placed rotated, wrongly (a Horsehead
+    // turned over in a corner of the stack, Vaonis, 0.8.4)
     let mut best_t: Option<(Affine, usize)> = None;
-    for a in 0..cand.len() {
-        for b in a + 1..cand.len() {
-            let Some(t) = similarity(pf[cand[a].0], pf[cand[b].0], pr[cand[a].1], pr[cand[b].1]) else {
+    let flip = Affine { m: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0] };
+    for (a, b, mirror) in (0..cand.len()).flat_map(|a| (a + 1..cand.len()).flat_map(move |b| [(a, b, false), (a, b, true)])) {
+        {
+            let fl = |p: (f64, f64)| if mirror { (-p.0, p.1) } else { p };
+            let Some(t) = similarity(fl(pf[cand[a].0]), fl(pf[cand[b].0]), pr[cand[a].1], pr[cand[b].1]) else {
                 continue;
             };
+            let t = if mirror { t.compose(&flip) } else { t };
             let s = t.scale();
             if s < o.scale_min || s > o.scale_max {
                 continue;
@@ -401,4 +407,47 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
         }
     }
     Some(AlignResult { t, n_match: pairs.len(), rms, flux_ratio, flux_local_min })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stars::Star;
+
+    fn field(n: usize, seed: u64) -> Vec<Star> {
+        let mut s = seed;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut v: Vec<Star> = (0..n)
+            .map(|_| Star { x: r() * 2000.0, y: r() * 3000.0, flux: (r() * 100.0 + 1.0) as f32, fwhm: 3.0, ell: 1.1, peak: 1.0, snr: 50.0 })
+            .collect();
+        v.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+        v
+    }
+
+    #[test]
+    fn aligns_mirrored_frame() {
+        // a frame stored upside down (rows flipped) and turned a little: found, as a mirror
+        let rf = field(400, 7);
+        let (a, h) = (0.3f64.to_radians(), 3000.0);
+        let fr: Vec<Star> = rf
+            .iter()
+            .map(|s| {
+                let (x, y) = (s.x, h - s.y);
+                Star { x: a.cos() * x - a.sin() * y + 12.0, y: a.sin() * x + a.cos() * y - 7.0, ..*s }
+            })
+            .collect();
+        let r = align(&fr, &rf, &AlignOpts::default()).expect("aligned");
+        assert!(r.n_match > 300, "{}", r.n_match);
+        let m = &r.t.m;
+        assert!(m[0] * m[4] - m[1] * m[3] < 0.0, "mirror expected: {m:?}");
+        for s in fr.iter().zip(&rf).take(20) {
+            let (x, y) = r.t.apply(s.0.x, s.0.y);
+            assert!((x - s.1.x).hypot(y - s.1.y) < 0.05);
+        }
+    }
 }

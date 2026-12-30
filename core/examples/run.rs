@@ -72,6 +72,13 @@ fn main() {
         None => align_all(&frames, r, mosaic, &|_, _| {}, &cancel),
     };
     eprintln!("aligned {} of {}", al.iter().filter(|a| a.is_some()).count(), al.len());
+    let mut frames = frames;
+    let mut al = al;
+    for (i, nf, a) in mirrored_cfa_fix(&frames, &al, r, CfaChoice::Auto, 5.0) {
+        eprintln!("mirrored {}: {} -> {}", nf.name, frames[i].as_ref().and_then(|f| f.cfa).map(|c| c.name()).unwrap_or("-"), nf.cfa.map(|c| c.name()).unwrap_or("-"));
+        frames[i] = Some(nf);
+        al[i] = a;
+    }
     // FAKE=i,j,..: put these frames turned 180 degrees and shifted (a false match), then the check
     if let Ok(q) = std::env::var("FAKE") {
         let mut al2 = al.clone();

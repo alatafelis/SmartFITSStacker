@@ -789,6 +789,130 @@ pub fn align_used(
     res
 }
 
+/// Colour filter of frames that are stored mirrored against the reference (found by the
+/// alignment): software that writes the rows (or columns) the other way round may keep the
+/// header's Bayer pattern, which then no longer fits the stored pixels. For each such frame the
+/// medians of the four 2x2 sites are compared with the reference's, as they are and with the
+/// pattern moved by a row, a column or both; a clearly better fit gives that frame's pattern.
+/// Such frames are analysed again with it (the star detection had hot-pixel repair for the wrong
+/// pattern) and aligned again to the reference. Returns (frame, new analysis, new alignment).
+pub fn mirrored_cfa_fix(
+    frames: &[Option<FrameInfo>],
+    res: &[Option<AlignResult>],
+    ref_idx: usize,
+    choice: CfaChoice,
+    sigma: f32,
+) -> Vec<(usize, FrameInfo, Option<AlignResult>)> {
+    let Some(rf) = frames.get(ref_idx).and_then(|f| f.as_ref()) else { return Vec::new() };
+    let Some(rc) = rf.cfa else { return Vec::new() };
+    let mirrored: Vec<usize> = (0..frames.len())
+        .filter(|&i| {
+            frames[i].as_ref().is_some_and(|f| f.cfa.is_some())
+                && res[i].is_some_and(|a| {
+                    let m = &a.t.m;
+                    m[0] * m[4] - m[1] * m[3] < 0.0
+                })
+        })
+        .collect();
+    if mirrored.is_empty() {
+        return Vec::new();
+    }
+    // site medians in storage order, as colour (0..3) per site: sky, mostly
+    let sites = |raw: &[f32], w: usize, h: usize| -> [f32; 4] {
+        let mut v: [Vec<f32>; 4] = Default::default();
+        let cells = (w / 2) * (h / 2);
+        let st = ((cells / 100_000).max(1) as f64).sqrt().ceil() as usize;
+        for cy in (0..h / 2).step_by(st) {
+            for cx in (0..w / 2).step_by(st) {
+                for k in 0..4 {
+                    let x = 2 * cx + (k & 1);
+                    let y = 2 * cy + (k >> 1);
+                    let p = raw[y * w + x];
+                    if p.is_finite() {
+                        v[k].push(p);
+                    }
+                }
+            }
+        }
+        let mut out = [0f32; 4];
+        for k in 0..4 {
+            out[k] = if v[k].is_empty() { 0.0 } else { crate::cfa::median_of(&mut v[k]) };
+        }
+        out
+    };
+    // the reference's colour per site -> colour levels R, G, B
+    let Ok((rimg, _)) = load_raw(&rf.path, choice) else { return Vec::new() };
+    let rs = sites(&rimg.data, rimg.w, rimg.h);
+    let mut lev = [0f32; 3];
+    let mut cnt = [0f32; 3];
+    for k in 0..4 {
+        let c = rc.color(k & 1, k >> 1);
+        lev[c] += rs[k];
+        cnt[c] += 1.0;
+    }
+    for c in 0..3 {
+        lev[c] /= cnt[c].max(1.0);
+    }
+    let mean = (lev[0] + lev[1] + lev[2]) / 3.0;
+    if mean <= 0.0 {
+        return Vec::new();
+    }
+    mirrored
+        .par_iter()
+        .filter_map(|&i| {
+            let f = frames[i].as_ref()?;
+            let fc = f.cfa?;
+            let (img, _) = load_raw(&f.path, choice).ok()?;
+            let fs = sites(&img.data, img.w, img.h);
+            let fm = fs.iter().sum::<f32>() / 4.0;
+            if fm <= 0.0 {
+                return None;
+            }
+            // distance of the frame's sites from the reference's colours under a pattern
+            let dist = |p: Cfa| -> f32 { (0..4).map(|k| (fs[k] / fm - lev[p.color(k & 1, k >> 1)] / mean).powi(2)).sum::<f32>().sqrt() };
+            // the two green sites of a pattern read alike (whatever the sky's colour): this tells
+            // a pattern moved by one row or column (greens on red and blue) from the right one
+            let gdiff = |p: Cfa| -> f32 {
+                let g: Vec<f32> = (0..4).filter(|&k| p.color(k & 1, k >> 1) == 1).map(|k| fs[k]).collect();
+                (g[0] - g[1]).abs() / fm
+            };
+            let (g0, g1) = (gdiff(fc), gdiff(fc.shifted(0, 1)));
+            let cand: Vec<Cfa> = if g0 > 0.01 && g1 < 0.5 * g0 {
+                // moved by a row or a column: red and blue told apart by the reference's colours;
+                // a row first (rows written the other way round is the usual case)
+                let (a, b) = (fc.shifted(0, 1), fc.shifted(1, 0));
+                if std::env::var("SFS_VERIFYDBG").is_ok() {
+                    eprintln!("  row {:.4} col {:.4}", dist(a), dist(b));
+                }
+                vec![if dist(b) < 0.3 * dist(a) { b } else { a }]
+            } else if g1 > 0.01 && g0 < 0.5 * g1 {
+                // greens fit: only red and blue may be swapped (pattern turned over)
+                let b = fc.shifted(1, 1);
+                if dist(b) < 0.4 * dist(fc) && dist(fc) > 0.03 { vec![b] } else { vec![] }
+            } else {
+                vec![]
+            };
+            if std::env::var("SFS_VERIFYDBG").is_ok() {
+                eprintln!("CFA {} g {g0:.4}/{g1:.4} dist {:.4} -> {:?}", f.name, dist(fc), cand.first().map(|c| c.name()));
+            }
+            let best = *cand.first()?;
+            if best == fc {
+                return None;
+            }
+            drop(img);
+            let mut nf = analyze_frame(&f.path, CfaChoice::Force(best), sigma).ok()?;
+            nf.name = f.name.clone();
+            let al = align(&nf.stars, &rf.stars, &AlignOpts::default()).map(|mut a| {
+                let e = nf.exptime / rf.exptime;
+                a.flux_ratio /= e;
+                a.flux_local_min /= e;
+                a
+            });
+            Some((i, nf, al))
+        })
+        .collect()
+}
+
 /// Cross-check of the alignment: a correctly placed frame has its stars where the other frames
 /// covering the same sky have theirs. A frame placed by a false match (rotated, shifted: e.g. a
 /// copy of the Horsehead turned 180 degrees in a corner of the stack) agrees with the reference
@@ -2070,8 +2194,9 @@ impl PreFrame {
 /// Read and pre-process a whole frame (the part of `prepare` that does not depend on levels, gain
 /// or the canvas).
 pub fn preload(sf: &StackFrame, o: &StackOpts) -> Result<PreFrame, String> {
+    // the frame's own pattern first: it may have been corrected after analysis (a mirrored frame)
     let (img, cfa) = load_raw(&sf.path, o.choice)?;
-    let cfa = cfa.or(sf.cfa).filter(|_| img.planes == 1);
+    let cfa = sf.cfa.or(cfa).filter(|_| img.planes == 1);
     preload_from(o, img, cfa)
 }
 

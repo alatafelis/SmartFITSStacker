@@ -139,7 +139,7 @@ fn read_frame(sf: &StackFrame, o: &StackOpts, cw: usize, ch: usize, c2r: Affine,
         return Ok(whole(preload(sf, o)?));
     }
     let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
-    let Some(cfa) = cfa.or(sf.cfa).filter(|_| img.planes == 1) else {
+    let Some(cfa) = sf.cfa.or(cfa).filter(|_| img.planes == 1) else {
         // no debayer: as preload
         return Ok(whole(preload_from(o, img, None)?));
     };

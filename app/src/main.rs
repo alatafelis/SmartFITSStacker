@@ -307,6 +307,8 @@ enum Msg {
         Vec<Option<Arc<fitstack_core::distortion::Distortion>>>,
         Option<String>,
         Vec<Verdict>,
+        /// mirrored frames analysed again with another Bayer pattern
+        Vec<(usize, FrameInfo, Option<AlignResult>)>,
     ),
     /// background re-evaluation finished (request number, verdicts)
     Evaluated(u64, Vec<Verdict>),
@@ -2020,6 +2022,8 @@ impl App {
         let used = self.used_mask();
         self.align_used = used.clone();
         let masked = used.iter().any(|&u| !u);
+        let choice = self.cfa_sel.choice();
+        let sigma = self.detect_sigma;
         // a re-evaluation still running would bring verdicts for the old alignment
         self.eval_gen += 1;
         self.eval_running = false;
@@ -2046,8 +2050,25 @@ impl App {
             let mut dists = vec![None; n];
             let mut info = None;
             let mut res = res;
-            // the distortion model from the used frames only (the others keep their alignment)
             let mut infos = infos;
+            // frames stored mirrored whose header pattern no longer fits their pixels
+            let cfa_fix = if cancel.load(Ordering::Relaxed) {
+                Vec::new()
+            } else {
+                fitstack_core::pipeline::mirrored_cfa_fix(&infos, &res, r, choice, sigma)
+            };
+            for (i, nf, al) in &cfa_fix {
+                fitstack_core::gpu::log(&format!(
+                    "mirrored frame {}: Bayer pattern {} -> {}, aligned again: {}",
+                    nf.name,
+                    infos[*i].as_ref().and_then(|f| f.cfa).map(|c| c.name()).unwrap_or("-"),
+                    nf.cfa.map(|c| c.name()).unwrap_or("-"),
+                    al.map(|a| format!("{} stars", a.n_match)).unwrap_or_else(|| "failed".into())
+                ));
+                infos[*i] = Some(nf.clone());
+                res[*i] = *al;
+            }
+            // the distortion model from the used frames only (the others keep their alignment)
             let aside: Vec<(usize, FrameInfo)> = if masked {
                 (0..n)
                     .filter(|&i| !used[i] && i != r)
@@ -2079,7 +2100,7 @@ impl App {
             }
             // the verdicts too: evaluating takes seconds for a thousand frames
             let verdicts = evaluate(&infos, &res, r, &th, mosaic);
-            let _ = tx.send(Msg::Aligned(res, dists, info, verdicts));
+            let _ = tx.send(Msg::Aligned(res, dists, info, verdicts, cfa_fix));
             ctx.request_repaint();
         });
     }
@@ -3311,7 +3332,12 @@ impl App {
                         .into();
                     }
                 }
-                Msg::Aligned(res, dists, dinfo, verdicts) => {
+                Msg::Aligned(res, dists, dinfo, verdicts, cfa_fix) => {
+                    for (i, nf, _) in cfa_fix {
+                        if let Some(f) = self.frames.get_mut(i) {
+                            f.info = Some(Arc::new(nf));
+                        }
+                    }
                     self.job = Job::None;
                     if self.open_pending(ctx) {
                         continue;

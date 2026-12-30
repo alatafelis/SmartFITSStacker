@@ -34,7 +34,7 @@ struct Loaded {
 
 fn load(sf: &StackFrame, o: &StackOpts, c2r: &Affine) -> Result<Loaded, String> {
     let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
-    let cfa = cfa.or(sf.cfa).filter(|_| img.planes == 1);
+    let cfa = sf.cfa.or(cfa).filter(|_| img.planes == 1);
     if !o.hot.is_empty() && img.w == o.ref_w && img.h == o.ref_h && (cfa.is_some() || img.planes == 1) {
         cfa::fix_pixels(&mut img.data, img.w, img.h, cfa, &o.hot);
     }
