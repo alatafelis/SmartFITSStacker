@@ -91,8 +91,35 @@ fn main() {
                 a.t = rot.compose(&a.t);
             }
         }
+        // JIT=dx: the others of the list's second half put dx px off (a legit but imperfect placement)
+        if let Ok(j) = std::env::var("JIT") {
+            let dx: f64 = j.parse().unwrap();
+            for (k, a) in al2.iter_mut().enumerate() {
+                if k % 2 == 0 && k != r {
+                    if let Some(a) = a.as_mut() {
+                        a.t = fitstack_core::align::Affine::translate(dx, -dx * 0.5).compose(&a.t);
+                    }
+                }
+            }
+        }
+        let orig = al.clone();
+        let mut al3 = al2.clone();
         let bad = verify_alignments(&frames, &mut al2, r);
         eprintln!("FAKE dropped {bad:?}");
+        // and placed again through the good frames: back where they belong?
+        fitstack_core::pipeline::check_and_replace(&frames, &mut al3, r, &|_, _| {}, &cancel);
+        for i in 0..al3.len() {
+            if let (Some(a), Some(o)) = (al3[i], orig[i]) {
+                let f = frames[i].as_ref().unwrap();
+                let (p, q) = (a.t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0), o.t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0));
+                let d = (p.0 - q.0).hypot(p.1 - q.1);
+                if d > 1.0 {
+                    eprintln!("FAKE {i}: {d:.1} px from its true place");
+                }
+            } else if orig[i].is_some() {
+                eprintln!("FAKE {i}: not placed");
+            }
+        }
     }
     // the excluded frames are aligned too (the app shows them), but take no further part here
     let al: Vec<_> = al.into_iter().zip(&frames).map(|(a, f)| a.filter(|_| f.is_some())).collect();

@@ -753,10 +753,7 @@ pub fn align_used(
         res[i] = r;
     }
     if !mosaic {
-        let bad = verify_alignments(frames, &mut res, ref_idx);
-        if !bad.is_empty() {
-            crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, dropped: {:?}", bad.len(), bad.iter().map(|&i| frames[i].as_ref().map(|f| f.name.as_str()).unwrap_or("")).collect::<Vec<_>>()));
-        }
+        check_and_replace(frames, &mut res, ref_idx, progress, cancel);
         return res;
     }
     // the used frames chain among themselves and are adjusted together; the others' direct
@@ -781,12 +778,25 @@ pub fn align_used(
         chain_pending(frames, &mut res, ref_idx, &|i| !is_used(i), &|_| true, progress, cancel);
     }
     if !cancel.load(Ordering::Relaxed) {
-        let bad = verify_alignments(frames, &mut res, ref_idx);
-        if !bad.is_empty() {
-            crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, dropped: {:?}", bad.len(), bad.iter().map(|&i| frames[i].as_ref().map(|f| f.name.as_str()).unwrap_or("")).collect::<Vec<_>>()));
-        }
+        check_and_replace(frames, &mut res, ref_idx, progress, cancel);
     }
     res
+}
+
+/// Cross-check, then try the frames it dropped once more through the frames that passed (each
+/// placement confirmed by other frames there), and check again.
+pub fn check_and_replace(frames: &[Option<FrameInfo>], res: &mut [Option<AlignResult>], ref_idx: usize, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool) {
+    let names = |v: &[usize]| v.iter().take(20).map(|&i| frames[i].as_ref().map(|f| f.name.clone()).unwrap_or_default()).collect::<Vec<_>>();
+    let bad = verify_alignments(frames, res, ref_idx);
+    if bad.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, placing them again: {:?}", bad.len(), names(&bad)));
+    let set: std::collections::HashSet<usize> = bad.iter().copied().collect();
+    chain_pending(frames, res, ref_idx, &|i| set.contains(&i), &|j| !set.contains(&j), progress, cancel);
+    let placed = bad.iter().filter(|&&i| res[i].is_some()).count();
+    let bad2 = verify_alignments(frames, res, ref_idx);
+    crate::gpu::log(&format!("alignment check: {placed} of them placed again, {} dropped: {:?}", bad.len() - placed + bad2.len(), names(&bad2)));
 }
 
 /// Colour filter of frames that are stored mirrored against the reference (found by the
@@ -927,8 +937,11 @@ pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
     }
     let t0 = std::time::Instant::now();
     const NS: usize = 120; // bright stars per frame
-    const TOL: f64 = 2.5;
-    const CELL: f64 = 4.0;
+    // generous: frames placed a few pixels off (distortion at the edge of a mosaic panel, a chain
+    // over several nights) still agree; a false match is off by far more and agrees with nothing
+    // (0.8.5 used 2.5 px and dropped hundreds of good frames of a three-night mosaic)
+    const TOL: f64 = 10.0;
+    const CELL: f64 = 10.0;
     // stars on the reference, and a grid per frame for lookup
     let mapped: Vec<Vec<(f64, f64)>> = (0..n)
         .into_par_iter()
@@ -1097,6 +1110,37 @@ pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
     dropped
 }
 
+/// How well a frame placed by `t` agrees with frames already placed (`others`, with their
+/// transforms): per other frame the share of its bright stars (inside that frame) that have a
+/// star of the other within 10 px; the median over the others that overlap enough to tell.
+fn placement_agrees(fi: &FrameInfo, t: &Affine, others: &[(&FrameInfo, Affine)]) -> Option<f64> {
+    let pts: Vec<(f64, f64)> = fi.stars.iter().take(120).map(|s| t.apply(s.x, s.y)).collect();
+    let mut v: Vec<f64> = Vec::new();
+    for (g, tg) in others {
+        let ig = tg.inverse();
+        let gs: Vec<(f64, f64)> = g.stars.iter().take(400).map(|s| (s.x, s.y)).collect();
+        let (mut inside, mut hit) = (0usize, 0usize);
+        for &(x, y) in &pts {
+            let (u, w) = ig.apply(x, y);
+            if u < 8.0 || w < 8.0 || u > g.w as f64 - 8.0 || w > g.h as f64 - 8.0 {
+                continue;
+            }
+            inside += 1;
+            if gs.iter().any(|&(a, b)| (a - u).abs() <= 10.0 && (b - w).abs() <= 10.0 && (a - u).hypot(b - w) <= 10.0) {
+                hit += 1;
+            }
+        }
+        if inside >= 10 {
+            v.push(hit as f64 / inside as f64);
+        }
+    }
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    Some(v[v.len() / 2])
+}
+
 /// Chain the frames `pending(i)` that are not aligned yet through aligned frames `anchor(j)`
 /// (nearest on the sky first), round by round until none more can be placed.
 fn chain_pending(
@@ -1139,7 +1183,7 @@ fn chain_pending(
                 let mut tried = 0;
                 let mut used_pos: Vec<(f64, f64)> = Vec::new();
                 for (_, j) in cands {
-                    if tried >= 6 {
+                    if tried >= 10 {
                         break;
                     }
                     let g = frames[j].as_ref().unwrap();
@@ -1153,6 +1197,28 @@ fn chain_pending(
                     if let Some(a) = align(&f.stars, &g.stars, &opts) {
                         if std::env::var("ALIGNDBG").is_ok() {
                             eprintln!("ALIGNDBG {i} via {j}: rot {:.2} n {} rms {:.2} -> total rot {:.2}", a.t.rotation_deg(), a.n_match, a.rms, aj.t.compose(&a.t).rotation_deg());
+                        }
+                        // confirmed by other placed frames there, if any: a false match through
+                        // one anchor agrees with nobody else, and the next anchor is tried
+                        let t = aj.t.compose(&a.t);
+                        let c = t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0);
+                        let rf = (f.w as f64).hypot(f.h as f64) / 2.0;
+                        let mut near: Vec<(f64, usize)> = aligned
+                            .iter()
+                            .copied()
+                            .filter(|&k| k != j)
+                            .filter_map(|k| {
+                                let gk = frames[k].as_ref()?;
+                                let ck = snapshot[k]?.t.apply(gk.w as f64 / 2.0, gk.h as f64 / 2.0);
+                                let d = (ck.0 - c.0).hypot(ck.1 - c.1);
+                                (d < 0.8 * (rf + (gk.w as f64).hypot(gk.h as f64) / 2.0)).then_some((d, k))
+                            })
+                            .collect();
+                        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let others: Vec<(&FrameInfo, Affine)> =
+                            near.iter().step_by((near.len() / 6).max(1)).take(6).map(|&(_, k)| (frames[k].as_ref().unwrap(), snapshot[k].unwrap().t)).collect();
+                        if placement_agrees(f, &t, &others).is_some_and(|v| v < 0.15) {
+                            continue;
                         }
                         return Some((
                             i,
