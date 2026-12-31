@@ -117,7 +117,7 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
         .into_par_iter()
         .flat_map_iter(|y| {
             let sub = &sub;
-            (r as usize..w - r as usize).filter_map(move |x| {
+            (r as usize..w.saturating_sub(r as usize)).filter_map(move |x| {
                 let v = sub[y * w + x];
                 if v < thr {
                     return None;

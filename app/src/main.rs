@@ -3,6 +3,7 @@
 use eframe::egui;
 
 mod compare_ui;
+mod plate;
 mod vram;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use fitstack_core::align::AlignResult;
@@ -98,13 +99,13 @@ pub fn files_bytes<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> u64 
 }
 
 /// Before a job: what to do if the free VRAM is short of what a GPU stack needs (`vram::make_room`:
-/// the user's command, unloading local AI models when `unload_ai`, naming what holds VRAM).
-fn set_gpu_hook(use_gpu: bool, cmd: &str, unload_ai: bool) {
+/// the user's command, stopped when the job is cancelled, and naming what holds VRAM).
+fn set_gpu_hook(use_gpu: bool, cmd: &str, cancel: &Arc<AtomicBool>) {
     // the other GPU work (background level solve) follows the same setting
     fitstack_core::gpu::set_wanted(use_gpu);
     if use_gpu {
-        let cmd = cmd.to_string();
-        fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(&cmd, unload_ai))));
+        let (cmd, cancel) = (cmd.to_string(), cancel.clone());
+        fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(&cmd, &cancel))));
         // the VRAM other programs hold (the driver's budget may not show it)
         fitstack_core::gpu::set_vram_probe(Some(Arc::new(vram::others_dedicated)));
     } else {
@@ -325,10 +326,17 @@ enum Msg {
     LiveFrame(PathBuf),
     LiveImage(Vec<u8>, usize, usize, String),
     Saved(Result<String, String>),
+    /// something done in the background, for the status line
+    Note(String),
+    /// plate solving before a save is over: the file to write, the solution or why there is none
+    /// the alignment on its way is on the star catalogue: reference frame -> sky, the catalogue
+    /// (None: it could not be used), and a line on how it went
+    Sky(Option<Arc<(fitstack_core::wcs::Wcs, Vec<fitstack_core::wcs::CatStar>)>>, String),
+    Solved(Result<fitstack_core::wcs::Wcs, String>),
     SearchProgress(usize, usize),
     Found(Vec<FoundFits>),
     CometMark(usize, PathBuf, Option<(f64, f64)>, (f64, f64)),
-    CometDone(Result<[StackResult; 3], String>),
+    CometDone(Result<[StackResult; 2], String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -346,6 +354,8 @@ enum Job {
     Save,
     Search,
     Compare,
+    /// plate solving, before the save it was asked for
+    Solve,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -782,8 +792,16 @@ struct App {
     ref_manual: bool,
     /// stack once the re-alignment for a changed frame selection is done
     stack_after_align: bool,
+    /// the next alignment goes on the star catalogue (asked for by [Stack] only: opening a folder
+    /// needs no network), the alignment just done was for the stack, and how the matching went
+    sky_next: bool,
+    stack_aligned: bool,
+    sky_note: Option<String>,
     /// nights switched during a job: align again after it
     night_switched: bool,
+    /// since when the window is in the background with nothing running (the files kept in RAM
+    /// are let go after a while)
+    away_since: Option<std::time::Instant>,
     use_gpu: bool,
     /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
     /// whether to take RAM from idle programs when short (`vram::take_ram`)
@@ -854,6 +872,15 @@ struct App {
     /// reference pixel -> sky, fitted from the header pointings at the start of the stack (None:
     /// frames not spread enough to know the orientation; the reference pointing is written)
     stack_sky: Option<SkyFit>,
+    /// align the frames on the star catalogue (plate solving), whether the user agreed to fetch it
+    /// from the network, and the question on screen
+    plate_solve: bool,
+    net_ok: bool,
+    net_ask: bool,
+    /// the solution of the current result (its whole canvas)
+    wcs: Option<fitstack_core::wcs::Wcs>,
+    /// the current alignment is on the star catalogue: reference frame -> sky, and the catalogue
+    sky: Option<Arc<(fitstack_core::wcs::Wcs, Vec<fitstack_core::wcs::CatStar>)>>,
     individual_stretch: bool,
     /// one-touch: no automatic rejection (every aligned frame is used)
     accept_all: bool,
@@ -877,8 +904,7 @@ struct App {
     append_mode: bool,
     comet_mode: bool,
     comet_marks: std::collections::BTreeMap<usize, (f64, f64)>,
-    comet_mask_r: f32,
-    comet_results: Option<[Arc<StackResult>; 3]>,
+    comet_results: Option<[Arc<StackResult>; 2]>,
     comet_view: usize,
     /// requests to the single preview worker (holding an arrow key must not start a thread and a
     /// full-resolution read per key repeat; the worker always takes the newest request)
@@ -927,6 +953,8 @@ struct Settings {
     accept_all: Option<bool>,
     name_counts: Option<bool>,
     neutral_bg: Option<bool>,
+    plate_solve: Option<bool>,
+    net_ok: Option<bool>,
     drizzle: Option<bool>,
     last_folder: Option<String>,
     /// UI language: "ja" / "en" (absent: follow the OS language)
@@ -1241,8 +1269,12 @@ fn list_fits(dir: &Path) -> Vec<PathBuf> {
     let scan = |d: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(d)
             .map(|rd| {
-                rd.filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.is_file() && fitstack_core::pipeline::is_fits_file(p))
+                // the type comes with the listing: asking for each file again took seconds for a
+                // big folder on a network drive (only links are looked up)
+                rd.flatten()
+                    .filter(|e| fitstack_core::pipeline::is_fits_file(&e.path()))
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file())))
+                    .map(|e| e.path())
                     .collect()
             })
             .unwrap_or_default()
@@ -1295,7 +1327,11 @@ impl App {
             align_used: Vec::new(),
             ref_manual: false,
             stack_after_align: false,
+            sky_next: false,
+            stack_aligned: false,
+            sky_note: None,
             night_switched: false,
+            away_since: None,
             use_gpu: true,
             gpu_free_cmd: String::new(),
             unload_ai: true,
@@ -1350,6 +1386,11 @@ impl App {
             stack_strict: "",
             stack_note: String::new(),
             stack_sky: None,
+            plate_solve: false,
+            net_ok: false,
+            net_ask: false,
+            wcs: None,
+            sky: None,
             individual_stretch: false,
             accept_all: false,
             name_counts: false,
@@ -1367,9 +1408,8 @@ impl App {
             append_mode: false,
             comet_mode: false,
             comet_marks: Default::default(),
-            comet_mask_r: 60.0,
             comet_results: None,
-            comet_view: 2,
+            comet_view: 1,
             preview_tx: None,
             settings_checked: std::time::Instant::now(),
         };
@@ -1449,6 +1489,8 @@ impl App {
             accept_all: Some(self.accept_all),
             name_counts: Some(self.name_counts),
             neutral_bg: Some(self.neutral_bg),
+            plate_solve: Some(self.plate_solve),
+            net_ok: Some(self.net_ok),
             drizzle: Some(self.drizzle),
             last_folder: (!self.folder_text.is_empty()).then(|| self.folder_text.clone()),
             lang: Some(
@@ -1605,6 +1647,9 @@ impl App {
         if let Some(v) = st.neutral_bg {
             self.neutral_bg = v;
         }
+        // never on without the consent to use the network
+        self.net_ok = st.net_ok.unwrap_or(false);
+        self.plate_solve = self.net_ok && st.plate_solve.unwrap_or(false);
         if let Some(v) = st.drizzle {
             self.drizzle = v;
         }
@@ -1676,7 +1721,7 @@ impl App {
                 self.frame_view.marks.push((
                     x,
                     y,
-                    self.comet_mask_r,
+                    12.0,
                     Color32::from_rgb(80, 200, 255),
                 ));
             }
@@ -1706,10 +1751,9 @@ impl App {
         self.stack_view.full_w = res.w;
         self.stack_view.full_h = res.h;
         if self.stack_view.crop.is_none() {
-            // one crop for all three (so they can be layered), from the composite: the star
-            // stack's own coverage has the band the moving nucleus mask leaves thin, and the crop
-            // went round it (cutting a third of the image off)
-            self.stack_view.crop = Some(auto_crop(&rs[2], false));
+            // one crop for both (so they can be layered), from the comet-aligned one: its frames
+            // are shifted against each other, so it is the smaller
+            self.stack_view.crop = Some(auto_crop(&rs[1], false));
         }
         self.stack = Some(res);
     }
@@ -1820,6 +1864,7 @@ impl App {
             });
         }
         self.append_mode = true;
+        self.cache_hits = 0;
         self.stack = None;
         self.stack_view.clear();
         self.analyzed = start;
@@ -1906,6 +1951,10 @@ impl App {
         self.stack = None;
         self.cmp = None;
         self.cmp_rect = None;
+        self.cmp_ref = None;
+        // the other folder's hot pixels and search results
+        self.hot_map = Arc::new(Vec::new());
+        self.found = None;
         self.stack_view.clear();
         self.stack_view.crop = None;
         self.stack_view.marks.clear();
@@ -2025,6 +2074,10 @@ impl App {
         let masked = used.iter().any(|&u| !u);
         let choice = self.cfa_sel.choice();
         let sigma = self.detect_sigma;
+        let on_sky = std::mem::take(&mut self.sky_next);
+        self.sky = None;
+        self.sky_note = None;
+        self.stack_aligned = false;
         // a re-evaluation still running would bring verdicts for the old alignment
         self.eval_gen += 1;
         self.eval_running = false;
@@ -2034,22 +2087,46 @@ impl App {
             let infos: Vec<Option<FrameInfo>> = shared.iter().map(|f| f.as_deref().cloned()).collect();
             drop(shared);
             let n = infos.len();
-            let res = align_used(
-                &infos,
-                masked.then_some(&used[..]),
-                r,
-                mosaic,
-                &|d, t| {
-                    let _ = tx.send(Msg::Progress(
-                        d as f32 / t.max(1) as f32,
-                        trf!("位置合わせ {d}/{n}", "Aligning {d}/{n}"),
-                    ));
-                    ctx.request_repaint();
-                },
-                &cancel,
-            );
-            let mut dists = vec![None; n];
+            let step = |d: usize, t: usize| {
+                let _ = tx.send(Msg::Progress(
+                    d as f32 / t.max(1) as f32,
+                    if on_sky { trf!("星表と照合 {d}/{n}", "Matching with the star catalogue {d}/{n}") } else { trf!("位置合わせ {d}/{n}", "Aligning {d}/{n}") },
+                ));
+                ctx.request_repaint();
+            };
             let mut info = None;
+            // plate solving on: every frame on the star catalogue; by the stars of the frames when
+            // that is not possible
+            let placed = if on_sky {
+                let say = |m: String| {
+                    let _ = tx.send(Msg::Progress(0.0, m));
+                    ctx.request_repaint();
+                };
+                match plate::align(&infos, r, mosaic, &say, &step, &cancel) {
+                    Ok((p, cat)) => {
+                        let note = trf!(
+                            "プレートソルブ {}/{}枚",
+                            "Plate solved {}/{} frames",
+                            p.solved.iter().filter(|&&s| s).count(),
+                            infos.iter().flatten().count()
+                        );
+                        let _ = tx.send(Msg::Sky(Some(Arc::new((p.wcs.clone(), cat))), note));
+                        Some(p)
+                    }
+                    Err(e) => {
+                        fitstack_core::gpu::log(&format!("star catalogue not used: {e}"));
+                        let _ = tx.send(Msg::Sky(None, trf!("プレートソルブできないため、星どうしの照合で位置合わせしました（{e}）", "Not plate solved, aligned by the stars of the frames ({e})")));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let (res, sky) = match placed {
+                Some(p) => (p.aligns, Some(p.sky)),
+                None => (align_used(&infos, masked.then_some(&used[..]), r, mosaic, &step, &cancel), None),
+            };
+            let mut dists = vec![None; n];
             let mut res = res;
             let mut infos = infos;
             // frames stored mirrored whose header pattern no longer fits their pixels
@@ -2064,10 +2141,14 @@ impl App {
                     nf.name,
                     infos[*i].as_ref().and_then(|f| f.cfa).map(|c| c.name()).unwrap_or("-"),
                     nf.cfa.map(|c| c.name()).unwrap_or("-"),
-                    al.map(|a| format!("{} stars", a.n_match)).unwrap_or_else(|| "failed".into())
+                    al.map(|a| format!("{} stars", a.n_match)).unwrap_or_else(|| "no, kept where it was".into())
                 ));
                 infos[*i] = Some(nf.clone());
-                res[*i] = *al;
+                // aligned directly to the reference; a mosaic frame that only a chain reaches keeps
+                // its place (the pattern does not move the stars)
+                if al.is_some() {
+                    res[*i] = *al;
+                }
             }
             // the distortion model from the used frames only (the others keep their alignment)
             let aside: Vec<(usize, FrameInfo)> = if masked {
@@ -2078,9 +2159,10 @@ impl App {
             } else {
                 Vec::new()
             };
-            if dist_on && !cancel.load(Ordering::Relaxed) {
+            // (on the catalogue always: the panels of a mosaic lie on different planes of the sky)
+            if (dist_on || sky.is_some()) && !cancel.load(Ordering::Relaxed) {
                 if let Some(rf) =
-                    fitstack_core::distortion::refine(&infos, &res, r, true, &|p, m| {
+                    fitstack_core::distortion::refine_on(&infos, &res, r, true, sky.as_ref(), &|p, m| {
                         let _ = tx.send(Msg::Progress(p, m.to_string()));
                         ctx.request_repaint();
                     })
@@ -2252,6 +2334,31 @@ impl App {
         self.ref_manual = true;
         self.rebuild_thumbs(ctx);
         self.start_align(ctx);
+    }
+
+    /// The files kept in RAM (tens of GB with a big folder) are for stacking again quickly. While
+    /// the window is in the background (minimised, or another app in front) with nothing running
+    /// for 30 s, they are let go: the app in front may need the memory (AstroWizard could not get
+    /// 2 GB for a big stack while they were held). Opened again, the files are read from disk.
+    fn release_when_away(&mut self, ctx: &egui::Context) {
+        let (n, bytes) = fitstack_core::fits::file_cache_size();
+        let away = ctx.input(|i| i.viewport().focused == Some(false) || i.viewport().minimized == Some(true));
+        if !away || self.busy() || self.eval_running || bytes == 0 {
+            self.away_since = None;
+            return;
+        }
+        let since = *self.away_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= std::time::Duration::from_secs(30) {
+            fitstack_core::fits::clear_file_cache();
+            self.away_since = None;
+            fitstack_core::gpu::log(&format!(
+                "window in the background: files kept in RAM let go ({n} files, {:.1} GB)",
+                bytes as f64 / 1e9
+            ));
+        } else {
+            // no input comes while in the background: look again in a few seconds
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        }
     }
 
     /// Frames that shape the alignment: all but those excluded by hand (a whole night switched
@@ -2427,8 +2534,8 @@ impl App {
     /// Default crop of a result (usual auto crop).
     fn crop_for(&self, res: &StackResult) -> [f32; 4] {
         match &self.comet_results {
-            // comet mode: the composite's crop for all three (see show_comet_result)
-            Some(rs) => auto_crop(&rs[2], false),
+            // comet mode: the comet-aligned one's crop for both (see show_comet_result)
+            Some(rs) => auto_crop(&rs[1], false),
             None => auto_crop(res, self.mosaic),
         }
     }
@@ -2515,10 +2622,24 @@ impl App {
         if self.busy() || self.eval_running {
             return;
         }
-        // frames switched off since the alignment: align for the frames in use first
-        if self.used_changed(ctx) {
-            self.stack_after_align = true;
-            return;
+        // Plate solving on: now the frames go on the star catalogue (opening a folder aligned them by
+        // their stars). The placement is kept for the next stack; when the catalogue could not be
+        // used, this stack goes on without and the next one tries again
+        if !std::mem::take(&mut self.stack_aligned) {
+            let want = self.plate_solve && self.net_ok;
+            // frames switched off since the alignment: align for the frames in use first
+            self.sky_next = want;
+            if self.used_changed(ctx) {
+                self.stack_after_align = true;
+                return;
+            }
+            self.sky_next = want;
+            if want != self.sky.is_some() && self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) {
+                self.stack_after_align = true;
+                self.start_align(ctx);
+                return;
+            }
+            self.sky_next = false;
         }
         let Some(r) = self.ref_idx else { return };
         let Some(rf) = self.frames[r].info.clone() else {
@@ -2648,7 +2769,7 @@ impl App {
         self.job = Job::Stack;
         self.cancel.store(false, Ordering::Relaxed);
         let do_levels = self.mosaic;
-        // comet: star-aligned frames with the nucleus masked + nucleus-aligned frames
+        // comet: the same frames stacked twice, on the stars and on the nucleus
         let comet = if self.comet_mode && !self.mosaic {
             self.comet_track().map(|tr| {
                 let tref = frame_time(&rf).unwrap_or(0.0);
@@ -2656,9 +2777,7 @@ impl App {
                 let inc: Vec<usize> = (0..self.frames.len())
                     .filter(|&i| self.frames[i].included())
                     .collect();
-                let mut stars = frames.clone();
                 let mut cometf = frames.clone();
-                let mut shifts: Vec<(f64, (f64, f64))> = Vec::new();
                 for (k, &i) in inc.iter().enumerate() {
                     let t = self.frames[i]
                         .info
@@ -2666,16 +2785,11 @@ impl App {
                         .and_then(frame_time)
                         .unwrap_or(tref);
                     let p = tr.at(t);
-                    stars[k].mask = self
-                        .comet_pos_in_frame(&tr, i)
-                        .map(|(x, y)| (x, y, self.comet_mask_r as f64));
                     cometf[k].t =
                         fitstack_core::align::Affine::translate(pref.0 - p.0, pref.1 - p.1)
                             .compose(&cometf[k].t);
-                    shifts.push((t, (pref.0 - p.0, pref.1 - p.1)));
                 }
-                shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
-                (stars, cometf, shifts.into_iter().map(|s| s.1).collect::<Vec<_>>())
+                cometf
             })
         } else {
             None
@@ -2696,12 +2810,12 @@ impl App {
         let cancel = self.cancel.clone();
         let neutral = self.neutral_bg;
         let frames = frames;
-        if let Some((stars, cometf, shifts)) = comet {
-            set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
+        if let Some(cometf) = comet {
+            set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
             std::thread::spawn(move || {
-                let r = (|| -> Result<[StackResult; 3], String> {
+                let r = (|| -> Result<[StackResult; 2], String> {
                     let s1 = stack(
-                        &stars,
+                        &frames,
                         &opts,
                         &|p, m| {
                             let _ = tx.send(Msg::Progress(
@@ -2717,18 +2831,14 @@ impl App {
                         &opts,
                         &|p, m| {
                             let _ = tx.send(Msg::Progress(
-                                0.5 + p * 0.45,
+                                0.5 + p * 0.5,
                                 trf!("彗星基準 {m}", "Comet-aligned {m}"),
                             ));
                             ctx.request_repaint();
                         },
                         &cancel,
                     )?;
-                    let _ = tx.send(Msg::Progress(0.97, tr("星と彗星を重ねています…", "Putting stars and comet together…").into()));
-                    let s3 = comet_composite(&s1, &s2, &shifts);
-                    let mut s1 = s1;
-                    fitstack_core::pipeline::fill_star_holes(&mut s1);
-                    let mut out = [s1, s2, s3];
+                    let mut out = [s1, s2];
                     if neutral {
                         fitstack_core::pipeline::neutralize_comet(&mut out);
                     }
@@ -2740,7 +2850,7 @@ impl App {
             return;
         }
         let job = StackJob { frames, level_in, anchor, filt, filters, mixed };
-        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, self.unload_ai);
+        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
         let take = self.unload_ai;
         std::thread::spawn(move || {
             let send = |p: f32, m: String| {
@@ -2763,11 +2873,35 @@ impl App {
         });
     }
 
+    /// The coordinates of a new result (WCS, written into the FITS): its frames lie on the star
+    /// catalogue, so its stars are matched with the same catalogue once more. No network.
+    fn start_solve(&mut self, ctx: &egui::Context) {
+        let Some(sky) = self.sky.clone().filter(|_| !self.busy()) else { return };
+        // comet mode: the star-aligned stack (the same canvas; the stars are trails in the other)
+        let Some(res) = self.comet_results.as_ref().map(|c| c[0].clone()).or_else(|| self.stack.clone()) else {
+            return;
+        };
+        self.job = Job::Solve;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (x, y) = res.canvas_to_ref.apply(res.w as f64 / 2.0, res.h as f64 / 2.0);
+            let centre = fitstack_core::sky::sky_of(&sky.0, x, y);
+            let scale = sky.0.scale_deg() * res.canvas_to_ref.scale();
+            let r = fitstack_core::wcs::stack_stars(&res).and_then(|s| fitstack_core::wcs::solve(&s, (res.w, res.h), centre, scale, &sky.1));
+            let _ = tx.send(Msg::Solved(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Write the result to `path`.
     fn start_save(&mut self, path: PathBuf, ctx: &egui::Context) {
         // one job at a time (the buttons are disabled meanwhile; this guards other callers)
         if self.busy() {
             return;
         }
+        // a TIFF holds no position
+        let tiff = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
+        let wcs = self.wcs.clone().filter(|_| !tiff);
         let Some(res) = self.stack.clone() else {
             return;
         };
@@ -2849,14 +2983,17 @@ impl App {
                     }
                     // RA/DEC of the image centre when the frames tell the orientation (mosaic,
                     // crop), else the reference pointing as before
-                    let centre = stack_sky.map(|sky| {
+                    let (x0, y0) = crop_r.map_or((0.0, 0.0), |c| (c.0 as f64, c.1 as f64));
+                    let wcs = wcs.as_ref().map(|s| s.cropped(x0, y0));
+                    let solved = wcs.as_ref().map(|s| s.px_to_sky((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0));
+                    let centre = solved.or_else(|| stack_sky.map(|sky| {
                         let (cx, cy) = match crop_r {
                             Some((x, y, w, h)) => (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0),
                             None => (res.w as f64 / 2.0, res.h as f64 / 2.0),
                         };
                         let (rx, ry) = res.canvas_to_ref.apply(cx, cy);
                         sky.radec(rx, ry)
-                    });
+                    }));
                     if let Some((ra, dec)) = centre {
                         fitstack_core::gpu::log(&format!(
                             "save: RA/DEC of the image centre {ra:.4} {dec:.4} (reference pointing {:?} {:?})",
@@ -2889,6 +3026,17 @@ impl App {
                         Err(e) => fitstack_core::gpu::log(&format!(
                             "save: header of the reference frame not readable ({e}), OBJECT/FOCALLEN/... not written"
                         )),
+                    }
+                    if let Some(s) = &wcs {
+                        // the solution replaces what the reference frame said
+                        let cards = s.cards();
+                        extra.retain(|e| !cards.iter().any(|c| c.0 == e.0));
+                        extra.extend(cards);
+                        extra.push((
+                            "HISTORY".into(),
+                            format!("Plate solved with Gaia DR3: {} stars, rms {:.2} px", s.n_match, s.rms_px),
+                            true,
+                        ));
                     }
                     fits::write_fits_f32(&tmp, w, h, res.planes, &data, &extra)
                 };
@@ -2928,7 +3076,17 @@ impl App {
                     h,
                     size >> 20
                 ))
-            })();
+            })()
+            .map(|s| {
+                let note = match &wcs {
+                    Some(sol) => {
+                        let (x0, y0, w, h) = crop_r.unwrap_or((0, 0, res.w, res.h));
+                        fitstack_core::wcs::describe(&sol.cropped(x0 as f64, y0 as f64), (w, h))
+                    }
+                    None => String::new(),
+                };
+                if note.is_empty() { s } else { format!("{s}　{note}") }
+            });
             if let Err(e) = &r {
                 fitstack_core::gpu::log(&format!("save failed: {e}"));
             }
@@ -3010,6 +3168,38 @@ impl App {
     fn search_root_default(&self) -> PathBuf {
         let cur = PathBuf::from(&self.folder_text);
         cur.parent().map(|p| p.to_path_buf()).unwrap_or(cur)
+    }
+
+    /// The question before the network is used for the first time.
+    fn net_window(&mut self, ctx: &egui::Context) {
+        if !self.net_ask {
+            return;
+        }
+        let r = egui::Modal::new(egui::Id::unique("net_ask")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(tr("インターネットに接続します", "This uses the internet"));
+            ui.add_space(6.0);
+            ui.label(trf!(
+                "星図（星表）に合わせてスタックします。［スタック］を押した時に、写っている範囲の星表（Gaia DR3）を次のサーバーから取得します。\n\n接続先：{}（欧州宇宙機関 ESA の Gaia アーカイブ）\nつながらないときの予備（VizieR）：{}\n送る内容：写っている範囲の中心座標・半径・等級だけ（画像やファイル名は送りません）\n\n取得した星表はPCに保存し、同じ対象では次から接続しません。",
+                "The frames are stacked on a star catalogue. When you press [Stack], the part of Gaia DR3 they show is fetched from this server:\n\nServer: {} (Gaia archive of ESA, the European Space Agency)\nIf it does not answer (VizieR): {}\nSent: only the centre, radius and magnitude limit of the field (no images, no file names)\n\nThe catalogue is kept on this PC; the same target needs no connection again.",
+                plate::HOSTS[0].0,
+                plate::HOSTS[1..].iter().map(|h| h.0).collect::<Vec<_>>().join(", ")
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let yes = ui.add(primary_button(tr("接続を許可して使う", "Allow and use"))).clicked();
+                let no = ui.button(tr("使わない", "Do not use")).clicked();
+                (yes, no)
+            })
+            .inner
+        });
+        if r.inner.0 {
+            self.net_ok = true;
+            self.plate_solve = true;
+        }
+        if r.inner.0 || r.inner.1 || r.should_close() {
+            self.net_ask = false;
+        }
     }
 
     fn found_window(&mut self, ctx: &egui::Context) {
@@ -3150,7 +3340,7 @@ impl App {
                     } else {
                         trf!("解析中 {}/{}", "Analyzing {}/{}", self.analyzed, n)
                     };
-                    let f = &mut self.frames[i];
+                    let Some(f) = self.frames.get_mut(i) else { continue };
                     match *r {
                         Ok(mut info) => {
                             f.thumb = Arc::new(std::mem::take(&mut info.thumb));
@@ -3212,11 +3402,14 @@ impl App {
                         }
                         cnt.into_iter().max_by_key(|&(g, c)| (c, g)).map(|(g, _)| g)
                     };
-                    if let Some(g) = geo {
-                        let same: Vec<&FrameInfo> =
-                            infos.iter().flatten().map(|f| &**f).filter(|f| (f.w, f.h) == g).collect();
-                        self.hot_map = Arc::new(build_hot_map(&same, 0.5));
-                    }
+                    self.hot_map = Arc::new(match geo {
+                        Some(g) => {
+                            let same: Vec<&FrameInfo> =
+                                infos.iter().flatten().map(|f| &**f).filter(|f| f.planes == 1 && (f.w, f.h) == g).collect();
+                            build_hot_map(&same, 0.5)
+                        }
+                        None => Vec::new(),
+                    });
                     // subs mixed with already-stacked files (e.g. a previous result saved in the same
                     // folder): exclude the stacked ones and pick the reference among the subs
                     // times of the subs: a stacked file of the SAME night duplicates them (exclude);
@@ -3374,6 +3567,7 @@ impl App {
                             .count();
                         if valid.len() >= 4 && far as f32 > 0.15 * valid.len() as f32 {
                             self.mosaic = true;
+                            self.sky_next = self.stack_after_align && self.plate_solve && self.net_ok;
                             self.start_align(ctx);
                             self.status = tr("視野の大きく異なるフレームが多いため、モザイクとして位置合わせし直しています…", "Many frames point elsewhere: re-aligning as a mosaic…").into();
                             continue;
@@ -3413,6 +3607,7 @@ impl App {
                         }
                     }
                     if std::mem::take(&mut self.stack_after_align) {
+                        self.stack_aligned = true;
                         self.start_stack(ctx);
                     } else if self.night_switched {
                         // nights switched while this alignment ran
@@ -3452,9 +3647,14 @@ impl App {
                             };
                             self.status =
                                 trf!("スタック完了（{}）", "Stack done ({})", self.stack_info);
+                            if let Some(n) = &self.sky_note {
+                                self.status = format!("{}　{n}", self.status);
+                            }
                             self.stack = Some(Arc::new(res));
+                            self.wcs = None;
                             self.comet_results = None;
                             self.view = View::Stack;
+                            self.start_solve(ctx);
                         }
                         Err(e) => {
                             fitstack_core::gpu::log(&format!("stack ended without a result: {e}"));
@@ -3535,8 +3735,9 @@ impl App {
                     self.progress = 1.0;
                     let had_live = self.live_label.take().is_some();
                     match r {
-                        Ok([a, b, c]) => {
-                            self.comet_results = Some([Arc::new(a), Arc::new(b), Arc::new(c)]);
+                        Ok([a, b]) => {
+                            self.comet_results = Some([Arc::new(a), Arc::new(b)]);
+                            self.wcs = None;
                             self.stack_view.crop = None;
                             let which = self.comet_view;
                             self.show_comet_result(which, ctx);
@@ -3549,7 +3750,11 @@ impl App {
                             );
                             self.status =
                                 trf!("スタック完了（{}）", "Stack done ({})", self.stack_info);
+                            if let Some(n) = &self.sky_note {
+                                self.status = format!("{}　{n}", self.status);
+                            }
                             self.view = View::Stack;
+                            self.start_solve(ctx);
                         }
                         Err(e) => {
                             fitstack_core::gpu::log(&format!("stack ended without a result: {e}"));
@@ -3590,6 +3795,34 @@ impl App {
                         );
                     }
                     self.found = Some(groups);
+                }
+                Msg::Note(s) => {
+                    // not over the progress of a job started meanwhile
+                    if !self.busy() {
+                        self.status = s;
+                    }
+                }
+                Msg::Sky(s, note) => {
+                    self.sky = s;
+                    self.sky_note = Some(note);
+                }
+                Msg::Solved(r) => {
+                    self.job = Job::None;
+                    self.progress = 1.0;
+                    match r {
+                        Ok(w) => {
+                            let size = self.stack.as_ref().map_or((1, 1), |s| (s.w, s.h));
+                            let d = fitstack_core::wcs::describe(&w, size);
+                            fitstack_core::gpu::log(&format!("result on the sky: {d}"));
+                            self.status = format!("{}　{d}", self.status);
+                            self.wcs = Some(w);
+                        }
+                        // the result is there all the same
+                        Err(e) => {
+                            fitstack_core::gpu::log(&format!("no coordinates for the result: {e}"));
+                            self.status = trf!("{}　座標なし（{e}）", "{}  No coordinates ({e})", self.status);
+                        }
+                    }
                 }
                 Msg::Saved(r) => {
                     self.job = Job::None;
@@ -4234,14 +4467,11 @@ impl App {
             }
         });
         egui::CollapsingHeader::new(tr("彗星モード", "Comet mode")).default_open(self.comet_mode).show(ui, |ui| {
-            if ui.checkbox(&mut self.comet_mode, tr("彗星モード（星基準・彗星基準・星＋彗星）", "Comet mode (stars, comet, stars + comet)")).changed() {
+            if ui.checkbox(&mut self.comet_mode, tr("彗星モード（星基準・彗星基準）", "Comet mode (star-aligned, comet-aligned)")).changed() {
                 self.update_frame_marks();
             }
             ui.add_enabled_ui(self.comet_mode, |ui| {
                 ui.label(tr("「選択フレーム」で核をクリック → 2枚以上（最初と最後が理想）", "Click the nucleus in the Frame view → 2 or more frames (first and last are best)"));
-                if ui.add(egui::Slider::new(&mut self.comet_mask_r, 10.0..=400.0).logarithmic(true).text(tr("星基準で除く核の半径(px)", "Nucleus radius removed from the star stack (px)"))).changed() {
-                    self.update_frame_marks();
-                }
                 let tr = self.comet_track();
                 match tr {
                     Some(t) => {
@@ -4277,6 +4507,20 @@ impl App {
                 ui.checkbox(&mut self.snr_weight, tr("SNRで重み付け（ノイズの少ないフレームを重く）", "SNR weighting (less noisy frames count more)"));
                 ui.checkbox(&mut self.neutral_bg, tr("背景をニュートラルに（空の色かぶりを除去）", "Neutral background (remove the sky colour cast)"))
                     .on_hover_text(tr("結果の R・B を一律にずらして、空（星雲のない部分）を灰色にします。\n星雲の色は変わりません。光害で空が赤い/オレンジのとき、他のソフトで開いても真っ赤になりません。\n次のスタックから有効", "Shifts R and B of the result so that the sky (areas without nebula) becomes grey.\nNebula colours are not changed; a red/orange light-polluted sky no longer turns the image red in other programs.\nApplies from the next stack"));
+                if ui
+                    .checkbox(&mut self.plate_solve, tr("プレートソルブ（星表に合わせて位置合わせ）", "Plate solve (align on a star catalogue)"))
+                    .on_hover_text(tr(
+                        "［スタック］を押すと、1枚ごとに星を星表（Gaia DR3）と照合し、空の座標で位置を決めてスタックします。フレームどうしをつないで合わせないので、よく似た星の並びへの誤った配置や、広いモザイク・複数夜でのずれがなくなります。\n照合できないフレームは、今までどおり星どうしの照合で合わせます。保存する FITS には座標（WCS）が入ります。\n星表は最初だけインターネット（ESA の Gaia アーカイブ、予備に VizieR）から取得し、PCに保存します",
+                        "When you press [Stack], matches the stars of every frame with a catalogue (Gaia DR3) and places it by its position in the sky. No chain from frame to frame: no false place at a similar star pattern, no drift in wide mosaics or over several nights.\nFrames that cannot be matched are aligned by their stars as before. Saved FITS files carry the coordinates (WCS).\nThe catalogue is fetched from the internet (ESA's Gaia archive, else VizieR) the first time and kept on this PC",
+                    ))
+                    .changed()
+                    && self.plate_solve
+                    && !self.net_ok
+                {
+                    // the only use of the network: asked for once, before anything is sent
+                    self.plate_solve = false;
+                    self.net_ask = true;
+                }
                 ui.checkbox(&mut self.flatten, tr("フレームごとに背景の傾きを除去", "Remove the background gradient of each frame"));
                 let before = self.distortion_on;
                 ui.checkbox(&mut self.distortion_on, tr("歪み補正（全フレームの星から多項式で補正）", "Distortion correction (polynomial from the stars of all frames)"));
@@ -4323,10 +4567,16 @@ impl App {
                             "Files analysed before are not analysed again when opened. They are re-analysed when the file changed, the Bayer pattern or detection threshold changed, or the app was updated.\nStored in %LOCALAPPDATA%\\SmartFITSStacker\\cache (up to 4 GB, oldest removed first)",
                         ));
                     if ui.button(tr("削除", "Clear")).on_hover_text(tr("保存した解析結果をすべて削除", "Delete all kept analysis results")).clicked() {
-                        let c = frame_cache();
-                        let (bytes, n) = c.usage();
-                        c.clear();
-                        self.status = trf!("解析結果 {} 件（{:.0} MB）を削除しました", "Deleted {} kept analysis results ({:.0} MB)", n, bytes as f64 / 1e6);
+                        // thousands of files: in the background
+                        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                        self.status = tr("解析結果を削除しています…", "Deleting the kept analysis results…").into();
+                        std::thread::spawn(move || {
+                            let c = frame_cache();
+                            let (bytes, n) = c.usage();
+                            c.clear();
+                            let _ = tx.send(Msg::Note(trf!("解析結果 {} 件（{:.0} MB）を削除しました", "Deleted {} kept analysis results ({:.0} MB)", n, bytes as f64 / 1e6)));
+                            ctx.request_repaint();
+                        });
                     }
                 });
                 if ui.button(tr("この設定で再解析", "Re-analyze with these settings")).clicked() && !self.frames.is_empty() {
@@ -4937,7 +5187,6 @@ impl App {
             for (k, name) in [
                 tr("星基準", "Stars"),
                 tr("彗星基準", "Comet"),
-                tr("星＋彗星", "Stars + comet"),
             ]
             .iter()
             .enumerate()
@@ -4967,7 +5216,7 @@ impl App {
     fn frame_header(&mut self, ui: &mut egui::Ui) {
         if self.comet_mode {
             ui.label(egui::RichText::new(trf!("彗星核 {}枚指定", "Nucleus marked in {} frames", self.comet_marks.len())).color(if ui.visuals().dark_mode { Color32::from_rgb(80, 200, 255) } else { Color32::from_rgb(0, 90, 170) }))
-                .on_hover_text(tr("核をクリックで指定（2枚以上。最初と最後のフレームが理想）。黄=指定、水色=予測位置とマスク範囲", "Click the nucleus to mark it (2 or more frames; first and last are best). Yellow = marked, cyan = predicted position and mask"));
+                .on_hover_text(tr("核をクリックで指定（2枚以上。最初と最後のフレームが理想）。黄=指定、水色=予測位置", "Click the nucleus to mark it (2 or more frames; first and last are best). Yellow = marked, cyan = predicted position"));
             if let Some(i) = self.selected {
                 if self.comet_marks.contains_key(&i)
                     && ui
@@ -5446,6 +5695,7 @@ impl eframe::App for App {
         let dialog_ms = DIALOG_MS.load(Ordering::Relaxed);
         let _timer = FrameTimer(std::time::Instant::now(), dialog_ms);
         let ctx = ui.ctx().clone();
+        self.release_when_away(&ctx);
         // while working the window keeps redrawing (spinner, progress); a gap of a second or more
         // means the UI thread was busy itself, which leaves the window "not responding"
         let now = std::time::Instant::now();
@@ -5477,6 +5727,7 @@ impl eframe::App for App {
         }
         self.found_window(&ctx);
         self.compare_window(&ctx);
+        self.net_window(&ctx);
         // drag & drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -5631,7 +5882,7 @@ static ALLOC: LoggingAlloc = LoggingAlloc;
 /// SFS_DEBUG=1 (examples/run reads them as before).
 const DEBUG_ENV: &[&str] = &[
     "STRIPROWS", "ALIGNDBG", "DISTDBG", "MOSAICEVAL", "MOSAICCAP", "LEVELTILEPAR", "LEVELOBS", "LEVELCAP",
-    "FS_ONE_NIGHT", "FS_LEVEL_TERMS", "FS_GAIN", "FITSTACK_ADD",
+    "FS_ONE_NIGHT", "FS_LEVEL_TERMS", "FS_GAIN", "FITSTACK_ADD", "SFS_VIZIER",
 ];
 
 /// Room the thumbnail list's vertical scroll bar takes from its width.

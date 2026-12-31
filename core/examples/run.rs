@@ -55,7 +55,16 @@ fn main() {
     eprintln!("ref = {} ({})", r, frames[r].as_ref().unwrap().name);
     let cancel = AtomicBool::new(false);
     let t0 = Instant::now();
-    let al = match &used {
+    // SKYCAT=dir: aligned on the star catalogue (files as skycheck query names them)
+    let skyp = std::env::var("SKYCAT").ok().map(|d| {
+        use fitstack_core::{sky, wcs};
+        let cat: Vec<_> = sky::fields(&frames, sky::MARGINS[0])
+            .iter()
+            .flat_map(|q| wcs::parse_stars(&std::fs::read_to_string(format!("{d}/{}", q.file_name())).unwrap(), 2026.9).unwrap())
+            .collect();
+        sky::align_on(&frames, r, mosaic, &sky::unique(cat), sky::MARGINS[0], &|_, _| {}, &cancel).unwrap()
+    });
+    let al = if let Some(s) = &skyp { s.aligns.clone() } else { match &used {
         // OLDALL: as before 0.8.5 (reference from all frames, all chained and adjusted together)
         Some(_) if std::env::var("OLDALL").is_ok() => {
             let r0 = choose_reference(&all_frames).unwrap();
@@ -70,7 +79,7 @@ fn main() {
         }
         Some(u) => align_used(&all_frames, Some(u), r, mosaic, &|_, _| {}, &cancel),
         None => align_all(&frames, r, mosaic, &|_, _| {}, &cancel),
-    };
+    } };
     eprintln!("aligned {} of {}", al.iter().filter(|a| a.is_some()).count(), al.len());
     let mut frames = frames;
     let mut al = al;
@@ -86,7 +95,14 @@ fn main() {
             let f = frames[i].as_ref().unwrap();
             let (cx, cy) = (f.w as f64 * 0.8, f.h as f64 * 0.75);
             // rotate 180 about (cx, cy) after the true placement
-            let rot = if std::env::var("FAKEFAR").is_ok() {
+            let rot = if let Ok(d) = std::env::var("FAKEROT") {
+                // turned by d degrees about a common point (a group placed by one false match)
+                let a: f64 = d.parse::<f64>().unwrap().to_radians();
+                let (px, py) = (f.w as f64 * 0.5, f.h as f64 * 0.2);
+                fitstack_core::align::Affine::translate(px, py)
+                    .compose(&fitstack_core::align::Affine { m: [a.cos(), -a.sin(), 0.0, a.sin(), a.cos(), 0.0] })
+                    .compose(&fitstack_core::align::Affine::translate(-px, -py))
+            } else if std::env::var("FAKEFAR").is_ok() {
                 // far off, where no frame is
                 fitstack_core::align::Affine { m: [-1.0, 0.0, 2.0 * cx + 4.0 * f.w as f64, 0.0, -1.0, 2.0 * cy] }
             } else {
@@ -109,6 +125,7 @@ fn main() {
         }
         let orig = al.clone();
         let mut al3 = al2.clone();
+        eprintln!("FAKE turned (before the cross-check): {:?} mount {:?}", fitstack_core::pipeline::rotation_outliers(&frames, &al2, r), fitstack_core::pipeline::mount_rotation_outliers(&frames, &al2, r));
         let bad = verify_alignments(&frames, &mut al2, r);
         eprintln!("FAKE dropped {bad:?}");
         // and placed again through the good frames: back where they belong?
@@ -134,7 +151,7 @@ fn main() {
     if std::env::var("NODIST").is_err() {
         let t0 = Instant::now();
         let pfm = std::env::var("SHAREDONLY").is_err();
-        if let Some(rf) = fitstack_core::distortion::refine(&frames, &al, r, pfm, &|_, _| {}) {
+        if let Some(rf) = fitstack_core::distortion::refine_on(&frames, &al, r, pfm, skyp.as_ref().map(|s| &s.sky), &|_, _| {}) {
             let d = &rf.shared;
             eprintln!("distortion: rms {:.3} -> {:.3} px, max shift {:.2} px, {:.2}s", d.rms_before, d.rms_after, d.max_shift, t0.elapsed().as_secs_f64());
             al = rf.aligns;
@@ -415,35 +432,18 @@ fn main() {
         }
         fitstack_core::pipeline::merge_filter_stacks(p, wp, others)
     } else if let Ok(cq) = std::env::var("COMET") {
-        // COMET=x0,y0,x1,y1,r: a nucleus moving linearly (reference px) from the first frame to
-        // the last, masked with radius r in the star stack; the comet composite is written
+        // COMET=x0,y0,x1,y1: a nucleus moving linearly (reference px) from the first frame to the
+        // last; {out}_stars (aligned on the stars) and {out} (on the nucleus) are written
         let v: Vec<f64> = cq.split(',').map(|x| x.parse().unwrap()).collect();
         let nf = sf.len().max(2) as f64 - 1.0;
-        let at = |k: usize| (v[0] + (v[2] - v[0]) * k as f64 / nf, v[1] + (v[3] - v[1]) * k as f64 / nf);
-        let mut stars = sf.clone();
         let mut cometf = sf.clone();
-        for k in 0..sf.len() {
-            let p = at(k);
-            let (fx, fy) = sf[k].t.inverse().apply(p.0, p.1);
-            stars[k].mask = Some((fx, fy, v[4]));
-            let p0 = at(0);
-            cometf[k].t = fitstack_core::align::Affine::translate(p0.0 - p.0, p0.1 - p.1).compose(&sf[k].t);
+        for (k, f) in cometf.iter_mut().enumerate() {
+            let q = k as f64 / nf;
+            f.t = fitstack_core::align::Affine::translate((v[0] - v[2]) * q, (v[1] - v[3]) * q).compose(&f.t);
         }
-        let s1 = stack(&stars, &o, &|_, _| {}, &cancel).unwrap();
-        let s2 = stack(&cometf, &o, &|_, _| {}, &cancel).unwrap();
+        let s1 = stack(&sf, &o, &|_, _| {}, &cancel).unwrap();
         fits::write_fits_f32(std::path::Path::new(&format!("{out}_stars.fits")), s1.w, s1.h, s1.planes, &s1.data, &[]).unwrap();
-        fits::write_fits_f32(std::path::Path::new(&format!("{out}_comet.fits")), s2.w, s2.h, s2.planes, &s2.data, &[]).unwrap();
-        let cov: Vec<f32> = s1.coverage.iter().map(|&c| c as f32).collect();
-        fits::write_fits_f32(std::path::Path::new(&format!("{out}_starcov.fits")), s1.w, s1.h, 1, &cov, &[]).unwrap();
-        let p0 = at(0);
-        let shifts: Vec<(f64, f64)> = (0..sf.len()).map(|k| { let p = at(k); (p0.0 - p.0, p0.1 - p.1) }).collect();
-        let comp = fitstack_core::pipeline::comet_composite(&s1, &s2, &shifts);
-        let mut s1f = s1;
-        fitstack_core::pipeline::fill_star_holes(&mut s1f);
-        fits::write_fits_f32(std::path::Path::new(&format!("{out}_starsfilled.fits")), s1f.w, s1f.h, s1f.planes, &s1f.data, &[]).unwrap();
-        let (cx, cy, cw, ch) = crop_rect(&s1f.coverage, s1f.w, s1f.h, ((*s1f.coverage.iter().max().unwrap() as f32) * 0.5).ceil() as u16);
-        eprintln!("stars filled: auto crop {cx},{cy} {cw}x{ch} of {}x{}", s1f.w, s1f.h);
-        comp
+        stack(&cometf, &o, &|_, _| {}, &cancel).unwrap()
     } else {
         stack(&sf, &o, &|p, m| { let q = (p * 20.0) as i32; let mut l = last.lock().unwrap(); if q != *l { *l = q; eprintln!("{p:.2} {m}"); } }, &cancel).unwrap()
     };

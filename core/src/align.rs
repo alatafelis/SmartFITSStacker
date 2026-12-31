@@ -52,6 +52,13 @@ impl Affine {
         let m = &self.m;
         (m[0] * m[4] - m[1] * m[3]).abs().sqrt()
     }
+    /// Shortest over longest axis of the ellipse a circle becomes: 1 = turned and scaled only,
+    /// less = stretched or sheared.
+    pub fn axis_ratio(&self) -> f64 {
+        let m = &self.m;
+        let (a, b) = ((m[0] + m[4]).hypot(m[1] - m[3]), (m[0] - m[4]).hypot(m[1] + m[3]));
+        (a - b).abs() / (a + b).max(1e-300)
+    }
     pub fn rotation_deg(&self) -> f64 {
         self.m[3].atan2(self.m[0]).to_degrees()
     }
@@ -286,7 +293,7 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
             };
             let t = if mirror { t.compose(&flip) } else { t };
             let s = t.scale();
-            if s < o.scale_min || s > o.scale_max {
+            if s < o.scale_min * 0.97 || s > o.scale_max * 1.03 {
                 continue;
             }
             let inl = cand
@@ -301,6 +308,7 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
             }
         }
     }
+    // the pairs behind a candidate can be a few pixels apart: the limits get tight only at the end
     let (mut t, inl) = best_t?;
     if inl < 3 {
         return None;
@@ -342,6 +350,16 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
     if pairs.len() < o.min_matches {
         return None;
     }
+    // A camera's frames differ by a turn and a shift, never by a stretch, and by no more scale than
+    // the caller expects. Pairs of unrelated star fields are "matched" about once in 5000 tries
+    // (thousands of frames through ten anchors each make many tries), nearly always at 0.8 to 1.24
+    // times the size: that put a tilted copy of a panel into a mosaic up to 0.8.7
+    if t.axis_ratio() < 0.985 || !(o.scale_min..=o.scale_max).contains(&t.scale()) {
+        if std::env::var("ALIGNDBG").is_ok() {
+            eprintln!("ALIGNDBG rejected: scale {:.4}, axes {:.4}, {} pairs", t.scale(), t.axis_ratio(), pairs.len());
+        }
+        return None;
+    }
     // The matches must clearly exceed chance: in a dense star field a wrong transform still finds
     // a few stars within `tol` of some star (a false match with 8 such pairs put a whole block of
     // a mosaic at -38 deg). Expected chance pairs = frame stars that land on the reference field x
@@ -359,25 +377,63 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
                 x >= rb.0 && x <= rb.2 && y >= rb.1 && y <= rb.3
             })
             .count();
-        let chance = on_ref as f64 * (ar.len() as f64 / area) * std::f64::consts::PI * o.tol * o.tol;
-        if (pairs.len() as f64) < 4.0 * chance + 6.0 {
+        // where detections crowd (knots of a bright nebula, a cluster) chance pairs are more frequent
+        // than the average density says: counted with the frame moved by a few times the tolerance
+        let mut moved = 0usize;
+        for k in 0..12 {
+            let (r, w) = (if k % 2 == 0 { 7.0 } else { 11.0 } * o.tol, k as f64 * std::f64::consts::PI / 6.0);
+            moved += af
+                .iter()
+                .filter(|p| {
+                    let (x, y) = t.apply(p.0, p.1);
+                    grid.nearest(&ar, x + r * w.cos(), y + r * w.sin(), o.tol).is_some()
+                })
+                .count();
+        }
+        let chance = (on_ref as f64 * (ar.len() as f64 / area) * std::f64::consts::PI * o.tol * o.tol).max(moved as f64 / 12.0);
+        // (true matches have at least 15 pairs even through cloud; false ones that pass every other
+        // test have 8 to 10, with 0.3 to 1.2 expected by chance)
+        if (pairs.len() as f64) < 8.0 * chance + 8.0 {
             if std::env::var("ALIGNDBG").is_ok() {
                 eprintln!("ALIGNDBG rejected: {} pairs, chance {:.1} (stars on ref {on_ref})", pairs.len(), chance);
             }
             return None;
         }
     }
+    Some(measure(frame, reference, t, &pairs))
+}
+
+/// The pairs (frame star, reference star) of a placement that is known: nearest stars within `tol`.
+pub fn pairs_at(frame: &[Star], reference: &[Star], t: &Affine, tol: f64) -> Vec<(usize, usize)> {
+    let ar: Vec<(f64, f64)> = reference.iter().map(|s| (s.x, s.y)).collect();
+    let grid = Grid::new(&ar, tol.max(8.0));
+    let mut used = vec![false; ar.len()];
+    let mut pairs = Vec::new();
+    for (i, s) in frame.iter().enumerate() {
+        let (x, y) = t.apply(s.x, s.y);
+        if let Some((j, _)) = grid.nearest(&ar, x, y, tol) {
+            if !used[j] {
+                used[j] = true;
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+/// Residual and star brightness of `frame` against `reference` for the matched `pairs`.
+pub fn measure(frame: &[Star], reference: &[Star], t: Affine, pairs: &[(usize, usize)]) -> AlignResult {
     let mut se = 0.0;
     let pk_f = frame.iter().map(|s| s.peak).fold(0f32, f32::max);
     let pk_r = reference.iter().map(|s| s.peak).fold(0f32, f32::max);
     let mut rs: Vec<(f64, f64, f32)> = Vec::with_capacity(pairs.len());
-    for &(i, j) in &pairs {
-        let (x, y) = t.apply(af[i].0, af[i].1);
-        se += (x - ar[j].0).powi(2) + (y - ar[j].1).powi(2);
+    for &(i, j) in pairs {
+        let (x, y) = t.apply(frame[i].x, frame[i].y);
+        se += (x - reference[j].x).powi(2) + (y - reference[j].y).powi(2);
         let (fs, rsr) = (&frame[i], &reference[j]);
         // skip saturated / near-saturated and very faint stars
         if rsr.flux > 0.0 && fs.peak < 0.6 * pk_f && rsr.peak < 0.6 * pk_r && rsr.snr >= 8.0 {
-            rs.push((ar[j].0, ar[j].1, fs.flux / rsr.flux));
+            rs.push((reference[j].x, reference[j].y, fs.flux / rsr.flux));
         }
     }
     let rms = (se / pairs.len() as f64).sqrt();
@@ -406,7 +462,7 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
             }
         }
     }
-    Some(AlignResult { t, n_match: pairs.len(), rms, flux_ratio, flux_local_min })
+    AlignResult { t, n_match: pairs.len(), rms, flux_ratio, flux_local_min }
 }
 
 #[cfg(test)]
@@ -427,6 +483,18 @@ mod tests {
             .collect();
         v.sort_by(|a, b| b.flux.total_cmp(&a.flux));
         v
+    }
+
+    #[test]
+    fn unrelated_fields_do_not_align_at_the_cameras_scale() {
+        // with the scale left open some of these fields "match"; at one camera's scale none may
+        let tight = AlignOpts { scale_min: 0.985, scale_max: 1.015, ..Default::default() };
+        let n = (0..400u64).filter(|&i| align(&field(400, 1000 + 2 * i), &field(400, 900_001 + 2 * i), &tight).is_some()).count();
+        assert_eq!(n, 0);
+        // a stretched copy is no frame of the same camera
+        let rf = field(400, 7);
+        let fr: Vec<Star> = rf.iter().map(|s| Star { x: s.x * 1.03, ..*s }).collect();
+        assert!(align(&fr, &rf, &AlignOpts::default()).is_none());
     }
 
     #[test]

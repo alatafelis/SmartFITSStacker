@@ -129,7 +129,8 @@ def item(key, ok, **kw):
 subprocess.run(["pkill", "-f", "release/SmartFITSStacker"])
 time.sleep(1)
 shutil.rmtree("/tmp/xdgc", ignore_errors=True)
-st = json.load(open(f"{CFG}/settings.json"))
+os.makedirs(CFG, exist_ok=True)
+st = json.load(open(f"{CFG}/settings.json")) if os.path.exists(f"{CFG}/settings.json") else {}
 st.update(thumb_size=160.0, lang="ja", gpu=gpu, analysis_cache=True)
 json.dump(st, open(f"{CFG}/settings.json", "w"))
 open(LOG, "w").close()

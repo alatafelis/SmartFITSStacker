@@ -50,18 +50,13 @@ fn main() {
             let f = frames[i].as_ref()?; let a = al[i]?;
             let mut t = a.t;
             if shift { let p = tr.at(frame_time(f).unwrap()); t = fitstack_core::align::Affine::translate(pref.0 - p.0, pref.1 - p.1).compose(&t); }
-            Some(StackFrame { path: f.path.clone(), cfa: f.cfa, t, chan_bg: f.chan_bg, gain: 1.0, weight: 1.0, level: [[0.0; 7]; 3], dist: None, w: f.w, h: f.h, group: 0, bgcorr: None, valid: f.valid, mask: if shift { None } else { let p = tr.at(frame_time(f).unwrap()); let q = a.t.inverse().apply(p.0, p.1); Some((q.0, q.1, 70.0)) } })
+            Some(StackFrame { path: f.path.clone(), cfa: f.cfa, t, chan_bg: f.chan_bg, gain: 1.0, weight: 1.0, level: [[0.0; 7]; 3], dist: None, w: f.w, h: f.h, group: 0, bgcorr: None, valid: f.valid, mask: None })
         }).collect()
     };
     let o = StackOpts { kappa: 2.5, sigma_clip: true, debayer: DebayerMode::Bilinear, mosaic: false, hot: vec![], ref_bg: rf.chan_bg, ref_w: rf.w, ref_h: rf.h, choice: CfaChoice::Auto, flatten_bg: false, low_memory: true, drizzle: false, gpu: std::env::var("GPU").is_ok(), canvas: None, live: None, cache: None };
     let c = AtomicBool::new(false);
     let s1 = stack(&mk(false), &o, &|_, _| {}, &c).unwrap();
     let s2 = stack(&mk(true), &o, &|_, _| {}, &c).unwrap();
-    let mut ts: Vec<f64> = (0..n).filter_map(|i| frames[i].as_ref().and_then(frame_time)).collect();
-    ts.sort_by(|a, b| a.total_cmp(b));
-    let shifts: Vec<(f64, f64)> = ts.iter().map(|&t| { let p = tr.at(t); (pref.0 - p.0, pref.1 - p.1) }).collect();
-    let s3 = comet_composite(&s1, &s2, &shifts);
     save_png(&format!("{}_stars.png", a[2]), &s1);
     save_png(&format!("{}_comet.png", a[2]), &s2);
-    save_png(&format!("{}_both.png", a[2]), &s3);
 }

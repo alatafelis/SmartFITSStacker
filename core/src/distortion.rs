@@ -8,7 +8,7 @@ use crate::align::{Affine, AlignResult};
 use crate::pipeline::FrameInfo;
 use rayon::prelude::*;
 
-const NT: usize = 7; // u2 uv v2 u3 u2v uv2 v3
+pub const NT: usize = 7; // u2 uv v2 u3 u2v uv2 v3
 
 #[derive(Clone, Debug)]
 pub struct Distortion {
@@ -34,6 +34,42 @@ fn phi(u: f64, v: f64) -> [f64; NT] {
 #[inline]
 fn phi_full(u: f64, v: f64) -> [f64; 10] {
     [1.0, u, v, u * u, u * v, v * v, u * u * u, u * u * v, u * v * v, v * v * v]
+}
+
+/// `q = A(p + terms(p))` through exact points of a smooth map over a `w` x `h` sensor: the affine
+/// and the 2nd and 3rd order terms.
+pub fn expand(map: &dyn Fn(f64, f64) -> Option<(f64, f64)>, w: usize, h: usize) -> Option<(Affine, [f64; NT], [f64; NT])> {
+    let d = Distortion::identity(w, h);
+    let mut ata = vec![0.0; 100];
+    let (mut bx, mut by) = (vec![0.0; 10], vec![0.0; 10]);
+    for iy in 0..=12 {
+        for ix in 0..=12 {
+            let (x, y) = (w as f64 * ix as f64 / 12.0, h as f64 * iy as f64 / 12.0);
+            let q = map(x, y)?;
+            let f = phi_full((x - d.cx) / d.s, (y - d.cy) / d.s);
+            for i in 0..10 {
+                for j in 0..10 {
+                    ata[i * 10 + j] += f[i] * f[j];
+                }
+                bx[i] += f[i] * q.0;
+                by[i] += f[i] * q.1;
+            }
+        }
+    }
+    let (cx, cy) = (solve(ata.clone(), bx, 10)?, solve(ata, by, 10)?);
+    let m = [cx[1] / d.s, cx[2] / d.s, 0.0, cy[1] / d.s, cy[2] / d.s, 0.0];
+    let t = Affine { m: [m[0], m[1], cx[0] - m[0] * d.cx - m[1] * d.cy, m[3], m[4], cy[0] - m[3] * d.cx - m[4] * d.cy] };
+    let det = m[0] * m[4] - m[1] * m[3];
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return None;
+    }
+    let (mut a, mut b) = ([0.0; NT], [0.0; NT]);
+    for k in 0..NT {
+        let (u, v) = (cx[3 + k], cy[3 + k]);
+        a[k] = (m[4] * u - m[1] * v) / det;
+        b[k] = (m[0] * v - m[3] * u) / det;
+    }
+    Some((t, a, b))
 }
 
 fn solve(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>> {
@@ -222,6 +258,31 @@ pub fn refine(
     per_frame: bool,
     progress: &(dyn Fn(f32, &str) + Sync),
 ) -> Option<Refined> {
+    refine_on(frames, aligns, ref_idx, per_frame, None, progress)
+}
+
+/// What the star catalogue knows about each frame (see `sky`).
+#[derive(Clone, Default)]
+pub struct Sky {
+    /// place of the frame on the reference plane: affine, and the 2nd and 3rd order terms of the
+    /// change between the two projection planes (panels of a mosaic lie on different planes)
+    pub start: Vec<Option<(Affine, [f64; NT], [f64; NT])>>,
+    /// stars of the frame and their catalogue places on the reference plane
+    pub pairs: Vec<Vec<((f64, f64), (f64, f64))>>,
+}
+
+/// How much a catalogue star counts against a star seen in other frames.
+const SKY_WEIGHT: usize = 2;
+
+/// `refine`, held on the star catalogue where `sky` is given.
+pub fn refine_on(
+    frames: &[Option<FrameInfo>],
+    aligns: &[Option<AlignResult>],
+    ref_idx: usize,
+    per_frame: bool,
+    sky: Option<&Sky>,
+    progress: &(dyn Fn(f32, &str) + Sync),
+) -> Option<Refined> {
     let rf = frames.get(ref_idx)?.as_ref()?;
     let (w, h) = (rf.w, rf.h);
     let idx: Vec<usize> =
@@ -232,6 +293,17 @@ pub fn refine(
     let mut dist = Distortion::identity(w, h);
     let mut delta: Vec<([f64; NT], [f64; NT])> = vec![([0.0; NT], [0.0; NT]); idx.len()];
     let mut aff: Vec<Affine> = idx.iter().map(|&i| aligns[i].unwrap().t).collect();
+    // what the per-frame terms are held to: zero, or the change of plane the catalogue tells
+    let mut base = delta.clone();
+    if let Some(s) = sky {
+        for (k, &i) in idx.iter().enumerate() {
+            if let Some((t, x, y)) = s.start[i] {
+                aff[k] = t;
+                base[k] = (x, y);
+            }
+        }
+        delta = base.clone();
+    }
     let mut rms_hist = Vec::new();
     let mut last_pairs: Vec<Vec<((f64, f64), (f64, f64))>> = Vec::new();
     let tols = [3.0, 2.0, 1.5, 1.2];
@@ -289,7 +361,7 @@ pub fn refine(
             }
         }
         // ---- leave-one-out targets
-        let pairs: Vec<Vec<((f64, f64), (f64, f64))>> = assign
+        let mut pairs: Vec<Vec<((f64, f64), (f64, f64))>> = assign
             .iter()
             .map(|v| {
                 v.iter()
@@ -302,6 +374,13 @@ pub fn refine(
                     .collect()
             })
             .collect();
+        if let Some(s) = sky {
+            for (k, &i) in idx.iter().enumerate() {
+                for _ in 0..SKY_WEIGHT {
+                    pairs[k].extend_from_slice(&s.pairs[i]);
+                }
+            }
+        }
         // residual rms with current model
         let resid = |dl: &([f64; NT], [f64; NT]), p: (f64, f64), q: (f64, f64), d: &Distortion, a: &Affine| {
             let (ux, uy) = undist_k(d, dl, p.0, p.1);
@@ -376,12 +455,13 @@ pub fn refine(
                             let (tx, ty) = ai.apply(q.0, q.1);
                             let (sx, sy) = dist.undistort(p.0, p.1);
                             let f = phi((p.0 - dist.cx) / dist.s, (p.1 - dist.cy) / dist.s);
+                            let (zx, zy) = poly_eval(&base[k], &f);
                             for i in 0..NT {
                                 for j in 0..NT {
                                     ata[i * NT + j] += f[i] * f[j];
                                 }
-                                bx[i] += f[i] * (tx - sx);
-                                by[i] += f[i] * (ty - sy);
+                                bx[i] += f[i] * (tx - sx - zx);
+                                by[i] += f[i] * (ty - sy - zy);
                             }
                         }
                         for i in 0..NT {
@@ -391,8 +471,10 @@ pub fn refine(
                             (Some(a), Some(b)) => {
                                 let mut da = [0.0; NT];
                                 let mut db = [0.0; NT];
-                                da.copy_from_slice(&a);
-                                db.copy_from_slice(&b);
+                                for i in 0..NT {
+                                    da[i] = base[k].0[i] + a[i];
+                                    db[i] = base[k].1[i] + b[i];
+                                }
                                 (da, db)
                             }
                             _ => delta[k],

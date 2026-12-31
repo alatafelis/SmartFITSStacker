@@ -695,6 +695,22 @@ fn ang_dist(a: &FrameInfo, b: &FrameInfo) -> Option<f64> {
     Some(c.clamp(-1.0, 1.0).acos().to_degrees())
 }
 
+/// Limits for aligning `f` to `g`: the size of the pixels on the sky is known from the headers. The
+/// same camera (instrument, frame size, header scale) gives the same size to a fraction of a
+/// percent; other cameras as their headers say, whose nominal focal lengths are a few percent off.
+/// Unknown: 0.8 to 1.25 as before.
+pub fn align_opts(f: &FrameInfo, g: &FrameInfo) -> AlignOpts {
+    let ok = |s: Option<f64>| s.filter(|v| v.is_finite() && *v > 0.0);
+    let ratio = ok(f.scale_deg).zip(ok(g.scale_deg)).map(|(a, b)| a / b);
+    let same = f.instrument.is_some() && f.instrument == g.instrument && (f.w, f.h) == (g.w, g.h) && ratio.is_none_or(|r| (r - 1.0).abs() < 0.005);
+    let (lo, hi) = match ratio {
+        _ if same => (0.985, 1.015),
+        Some(r) if (0.5..2.0).contains(&r) => (r * 0.92, r * 1.08),
+        _ => return AlignOpts::default(),
+    };
+    AlignOpts { scale_min: lo, scale_max: hi, ..Default::default() }
+}
+
 /// Align all frames to `ref_idx`. In mosaic mode, frames that do not overlap the
 /// reference are chained through already-aligned neighbours.
 pub fn align_all(
@@ -724,7 +740,6 @@ pub fn align_used(
     let mut res: Vec<Option<AlignResult>> = vec![None; n];
     let Some(rf) = frames[ref_idx].as_ref() else { return res };
     res[ref_idx] = Some(AlignResult { t: Affine::identity(), n_match: rf.stars.len(), rms: 0.0, flux_ratio: 1.0, flux_local_min: 1.0 });
-    let opts = AlignOpts::default();
     let done = std::sync::atomic::AtomicUsize::new(1);
     let exp_norm = |f: &FrameInfo, g: &FrameInfo| f.exptime / g.exptime;
     let is_used = |i: usize| used.is_none_or(|u| u.get(i).copied().unwrap_or(true)) || i == ref_idx;
@@ -738,7 +753,7 @@ pub fn align_used(
                 return (i, None);
             }
             let r = frames[i].as_ref().and_then(|f| {
-                align(&f.stars, &rf.stars, &opts).map(|mut a| {
+                align(&f.stars, &rf.stars, &align_opts(f, rf)).map(|mut a| {
                     a.flux_ratio /= exp_norm(f, rf);
                     a.flux_local_min /= exp_norm(f, rf);
                     a
@@ -783,20 +798,280 @@ pub fn align_used(
     res
 }
 
+/// The frames `open` onto the ones that have a place already: on the reference, else (mosaic)
+/// through neighbours, with the usual checks. The others keep their places.
+pub(crate) fn place_by_stars(
+    frames: &[Option<FrameInfo>],
+    res: &mut Vec<Option<AlignResult>>,
+    ref_idx: usize,
+    open: &[bool],
+    mosaic: bool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+) {
+    let Some(rf) = frames[ref_idx].as_ref() else { return };
+    let direct: Vec<(usize, AlignResult)> = (0..frames.len())
+        .into_par_iter()
+        .filter(|&i| open[i])
+        .filter_map(|i| {
+            let f = frames[i].as_ref()?;
+            let mut a = align(&f.stars, &rf.stars, &align_opts(f, rf))?;
+            let e = f.exptime / rf.exptime;
+            a.flux_ratio /= e;
+            a.flux_local_min /= e;
+            Some((i, a))
+        })
+        .collect();
+    for (i, a) in direct {
+        res[i] = Some(a);
+    }
+    if mosaic {
+        chain_pending(frames, res, ref_idx, &|i| open[i], &|_| true, false, progress, cancel);
+    }
+    let before = res.clone();
+    check_and_replace(frames, res, ref_idx, progress, cancel);
+    for i in 0..res.len() {
+        if !open[i] {
+            res[i] = before[i];
+        }
+    }
+}
+
+/// Frames turned against the frames taken just before and after them: the camera does not turn
+/// by itself, so the field's angle changes only slowly (an alt-az field rotation, a few degrees an
+/// hour), or by 180 degrees at once (a meridian flip). A frame whose angle is more than 4 degrees
+/// off from nearly all frames within 5 minutes of it (in a mosaic those are the other panels of
+/// the same round, placed independently) is placed wrongly, however well it agrees with its
+/// neighbours on the sky (a group placed by one false match agrees with itself).
+pub fn rotation_outliers(frames: &[Option<FrameInfo>], res: &[Option<AlignResult>], ref_idx: usize) -> Vec<usize> {
+    // angle, and whether stored mirrored (those are compared only with each other)
+    let ang = |a: &AlignResult| -> (f64, bool) {
+        let m = &a.t.m;
+        let mir = m[0] * m[4] - m[1] * m[3] < 0.0;
+        (if mir { (-m[3]).atan2(-m[0]).to_degrees() } else { m[3].atan2(m[0]).to_degrees() }, mir)
+    };
+    let pts: Vec<(usize, f64, (f64, bool))> = (0..frames.len())
+        .filter_map(|i| {
+            let f = frames[i].as_ref()?;
+            let a = res[i]?;
+            Some((i, frame_time(f)?, ang(&a)))
+        })
+        .collect();
+    if pts.len() < 8 {
+        return Vec::new();
+    }
+    let mut sorted = pts.clone();
+    sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let wrap = |d: f64| ((d + 180.0).rem_euclid(360.0)) - 180.0;
+    let mut out = Vec::new();
+    for (k, &(i, t, (a, mir))) in sorted.iter().enumerate() {
+        if i == ref_idx {
+            continue;
+        }
+        let near: Vec<f64> = sorted[k.saturating_sub(40)..(k + 41).min(sorted.len())]
+            .iter()
+            .filter(|p| p.0 != i && (p.1 - t).abs() <= 300.0 && p.2 .1 == mir)
+            .map(|p| p.2 .0)
+            .collect();
+        if near.len() < 4 {
+            continue;
+        }
+        let agree = near.iter().filter(|&&b| wrap(b - a).abs() <= 4.0).count();
+        if (agree as f64) < 0.25 * near.len() as f64 {
+            out.push(i);
+        }
+    }
+    if std::env::var("SFS_VERIFYDBG").is_ok() {
+        eprintln!("ROTCHECK {} frames with times, turned: {:?}", pts.len(), out);
+    }
+    out
+}
+
+/// One frame for `turned_against_mount`: its angle on the reference, and from the header the
+/// mount mode, the pointing (degrees), and for alt-az the parallactic angle (degrees).
+#[derive(Clone, Debug)]
+struct MountPt {
+    i: usize,
+    /// telescope (INSTRUME / TELESCOP): two telescopes hold their cameras at different angles
+    scope: Option<String>,
+    rot: f64,
+    eq: bool,
+    q: f64,
+    ra: f64,
+    dec: f64,
+    t: f64,
+}
+
+/// Position angle (degrees, from north towards east) of the zenith at a pointing: what an alt-az
+/// field turns with. `t`: Unix time; `ra`, `dec`, `lat`, `lon` (east positive) in degrees.
+fn parallactic_deg(t: f64, ra: f64, dec: f64, lat: f64, lon: f64) -> f64 {
+    let d = t / 86400.0 + 2440587.5 - 2451545.0;
+    let lst = 280.46061837 + 360.98564736629 * d + lon;
+    let (h, dec, lat) = ((lst - ra).to_radians(), dec.to_radians(), lat.to_radians());
+    h.sin().atan2(lat.tan() * dec.cos() - dec.sin() * h.cos()).to_degrees()
+}
+
+/// Angle (degrees, towards east) of the direction to the pole at `p`, on the tangent plane around
+/// `c`: 0 at `c`, about (offset in RA) x sin(dec) beside it. A camera that keeps north up shows
+/// this turn against the reference: 3 degrees of sky east or west at dec 61 are 5.5 degrees.
+fn north_angle_deg(c: (f64, f64), p: (f64, f64)) -> f64 {
+    let e = if p.1 > 89.0 { -1e-3 } else { 1e-3 };
+    let (a, b) = (sky_to_plane(c, p), sky_to_plane(c, (p.0, p.1 + e)));
+    ((b.0 - a.0) * e.signum()).atan2((b.1 - a.1) * e.signum()).to_degrees()
+}
+
+fn wrap_deg(d: f64, period: f64) -> f64 {
+    (d + period / 2.0).rem_euclid(period) - period / 2.0
+}
+
+/// The value with the least summed distance to the others (on a circle of `period`).
+fn circ_median(v: &[f64], period: f64) -> f64 {
+    let step = (v.len() / 200).max(1);
+    let cost = |a: f64| v.iter().map(|x| wrap_deg(x - a, period).abs()).sum::<f64>();
+    v.iter()
+        .step_by(step)
+        .map(|&a| (a, cost(a)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|a| a.0)
+        .unwrap_or(0.0)
+}
+
+/// Which frames do not turn as their mount turns the field (see `mount_rotation_outliers`).
+/// `c`: pointing of the reference.
+fn turned_against_mount(pts: &[MountPt], c: (f64, f64)) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut scopes: Vec<&Option<String>> = pts.iter().map(|p| &p.scope).collect();
+    scopes.sort();
+    scopes.dedup();
+    // each telescope by itself: next to the frames of another one, all of its frames would look
+    // turned wrongly
+    for (scope, eq) in scopes.into_iter().flat_map(|s| [(s, true), (s, false)]) {
+        let g: Vec<&MountPt> = pts.iter().filter(|p| p.eq == eq && p.scope == *scope).collect();
+        if g.len() < 6 {
+            continue;
+        }
+        // a meridian flip turns an equatorial field by 180 degrees
+        let period = if eq { 180.0 } else { 360.0 };
+        // What is left of each angle after the turn expected from the header. The sign depends on
+        // whether the rows are stored top or bottom first: the one that fits better.
+        let (left, mid, med) = [-1.0f64, 1.0]
+            .iter()
+            .map(|&sg| {
+                let r: Vec<f64> = g
+                    .iter()
+                    .map(|p| p.rot - sg * (north_angle_deg(c, (p.ra, p.dec)) + if eq { 0.0 } else { p.q }))
+                    .collect();
+                let mid = circ_median(&r, period);
+                let mut dev: Vec<f64> = r.iter().map(|x| wrap_deg(x - mid, period).abs()).collect();
+                dev.sort_by(|a, b| a.total_cmp(b));
+                (r, mid, dev[dev.len() / 2])
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap();
+        if std::env::var("SFS_VERIFYDBG").is_ok() {
+            let dev = left.iter().map(|x| wrap_deg(x - mid, period).abs()).fold(0.0, f64::max);
+            eprintln!("MOUNTCHECK {} {} frames: off by {med:.2} deg (median), {dev:.2} (most)", if eq { "eq" } else { "altaz" }, g.len());
+        }
+        // the header does not describe these frames: no verdict
+        if med >= 3.0 {
+            continue;
+        }
+        // A pole missed by a degree or two turns the field differently each night, more so near
+        // the pole: 5 degrees, or what 2 degrees of misalignment give there.
+        let limit = |p: &MountPt| if eq { (2.0 / p.dec.to_radians().cos().max(0.05)).max(5.0) } else { 8.0 };
+        for (k, p) in g.iter().enumerate() {
+            let off = wrap_deg(left[k] - mid, period).abs() > limit(p);
+            // Within half an hour that turn is far below a degree: 2 degrees off the frames
+            // taken around it is a wrong placement (equatorial only).
+            let near: Vec<f64> = if eq && !off {
+                (0..g.len()).filter(|&j| j != k && (g[j].t - p.t).abs() <= 1800.0).map(|j| left[j]).collect()
+            } else {
+                Vec::new()
+            };
+            let askew = near.len() >= 6 && {
+                let m = circ_median(&near, period);
+                let agree = near.iter().filter(|&&x| wrap_deg(x - m, period).abs() <= 1.0).count();
+                agree * 4 >= near.len() * 3 && wrap_deg(left[k] - m, period).abs() > 2.0
+            };
+            if off || askew {
+                out.push(p.i);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Frames whose angle does not fit how the mount turns the field, from the header (Seestar:
+/// EQMODE, SITELAT, SITELONG, RA/DEC, time). Equatorial: north keeps its angle in the camera
+/// (nights included), or turns by 180 degrees at a meridian flip. Alt-az: the field turns with the
+/// parallactic angle. In both, the panels of a mosaic are turned against each other as the
+/// directions to the pole are (`north_angle_deg`). A group placed by one false match (a whole
+/// night turned askew, say) agrees with itself and passes the other checks, but not this one.
+/// When the header does not fit the frames as a whole, nothing is said.
+pub fn mount_rotation_outliers(frames: &[Option<FrameInfo>], res: &[Option<AlignResult>], ref_idx: usize) -> Vec<usize> {
+    let Some(c) = frames[ref_idx].as_ref().and_then(|f| Some((f.ra?, f.dec?))) else {
+        return Vec::new();
+    };
+    let pts: Vec<MountPt> = (0..frames.len())
+        .into_par_iter()
+        .filter_map(|i| {
+            let f = frames[i].as_ref()?;
+            let m = res[i]?.t.m;
+            if m[0] * m[4] - m[1] * m[3] < 0.0 {
+                return None; // mirrored: not from such a mount
+            }
+            let (h, _) = crate::fits::read_header(&f.path).ok()?;
+            let eq = h.get_i64("EQMODE")? == 1;
+            let (ra, dec, t) = (f.ra?, f.dec?, frame_time(f)?);
+            if ang_dist_deg(c, (ra, dec)) > 60.0 {
+                return None; // no sensible tangent plane
+            }
+            let q = if eq { 0.0 } else { parallactic_deg(t, ra, dec, h.get_f64("SITELAT")?, h.get_f64("SITELONG")?) };
+            Some(MountPt { i, scope: f.instrument.clone(), rot: m[3].atan2(m[0]).to_degrees(), eq, q, ra, dec, t })
+        })
+        .collect();
+    let mut out = turned_against_mount(&pts, c);
+    out.retain(|&i| i != ref_idx);
+    if std::env::var("SFS_VERIFYDBG").is_ok() {
+        eprintln!("MOUNTCHECK turned {out:?}");
+    }
+    out
+}
+
 /// Cross-check, then try the frames it dropped once more through the frames that passed (each
 /// placement confirmed by other frames there), and check again.
 pub fn check_and_replace(frames: &[Option<FrameInfo>], res: &mut [Option<AlignResult>], ref_idx: usize, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool) {
     let names = |v: &[usize]| v.iter().take(20).map(|&i| frames[i].as_ref().map(|f| f.name.clone()).unwrap_or_default()).collect::<Vec<_>>();
-    let bad = verify_alignments(frames, res, ref_idx);
+    let mut bad = verify_alignments(frames, res, ref_idx);
+    let mut turned = rotation_outliers(frames, res, ref_idx);
+    turned.extend(mount_rotation_outliers(frames, res, ref_idx));
+    turned.sort_unstable();
+    turned.dedup();
+    if !turned.is_empty() {
+        crate::gpu::log(&format!("alignment check: {} frame(s) turned wrongly (against the frames taken around them, or the mount): {:?}", turned.len(), names(&turned)));
+        for &i in &turned {
+            res[i] = None;
+        }
+        bad.extend(turned);
+        bad.sort_unstable();
+        bad.dedup();
+    }
     if bad.is_empty() || cancel.load(Ordering::Relaxed) {
         return;
     }
     crate::gpu::log(&format!("alignment check: {} frame(s) placed wrongly, placing them again: {:?}", bad.len(), names(&bad)));
     let set: std::collections::HashSet<usize> = bad.iter().copied().collect();
     chain_pending(frames, res, ref_idx, &|i| set.contains(&i), &|j| !set.contains(&j), true, progress, cancel);
+    let mut bad2 = verify_alignments(frames, res, ref_idx);
+    for i in rotation_outliers(frames, res, ref_idx).into_iter().chain(mount_rotation_outliers(frames, res, ref_idx)) {
+        res[i] = None;
+        bad2.push(i);
+    }
+    bad2.sort_unstable();
+    bad2.dedup();
     let placed = bad.iter().filter(|&&i| res[i].is_some()).count();
-    let bad2 = verify_alignments(frames, res, ref_idx);
-    crate::gpu::log(&format!("alignment check: {placed} of them placed again, {} dropped: {:?}", bad.len() - placed + bad2.len(), names(&bad2)));
+    crate::gpu::log(&format!("alignment check: {placed} of them placed again; dropped now: {} {:?}", bad2.len(), names(&bad2)));
 }
 
 /// Colour filter of frames that are stored mirrored against the reference (found by the
@@ -912,7 +1187,7 @@ pub fn mirrored_cfa_fix(
             drop(img);
             let mut nf = analyze_frame(&f.path, CfaChoice::Force(best), sigma).ok()?;
             nf.name = f.name.clone();
-            let al = align(&nf.stars, &rf.stars, &AlignOpts::default()).map(|mut a| {
+            let al = align(&nf.stars, &rf.stars, &align_opts(&nf, rf)).map(|mut a| {
                 let e = nf.exptime / rf.exptime;
                 a.flux_ratio /= e;
                 a.flux_local_min /= e;
@@ -1023,10 +1298,22 @@ pub fn verify_alignments(frames: &[Option<FrameInfo>], res: &mut [Option<AlignRe
                     j != i && (centres[j].0 - cx).hypot(centres[j].1 - cy) < ri + (fj.w as f64).hypot(fj.h as f64) / 2.0
                 })
                 .collect();
-            let mut out = Vec::new();
+            let mut out: Vec<(usize, f64)> = Vec::new();
             let step = (near.len() / 48).max(1);
-            for q in (0..near.len()).step_by(step) {
-                let j = near[q];
+            // spread over the sequence (that links the panels of a mosaic to each other). The
+            // sampling can miss the frames that really overlap this one when the panels repeat in
+            // step with it, and a frame without partners would be dropped: then the nearest ones
+            let mut order: Vec<usize> = (0..near.len()).step_by(step).map(|q| near[q]).collect();
+            let spread = order.len();
+            if step > 1 {
+                let mut by: Vec<(f64, usize)> = near.iter().map(|&j| ((centres[j].0 - cx).hypot(centres[j].1 - cy), j)).collect();
+                by.sort_by(|a, b| a.0.total_cmp(&b.0));
+                order.extend(by.iter().take(48).map(|x| x.1));
+            }
+            for (q, j) in order.into_iter().enumerate() {
+                if q >= spread && (out.len() >= 4 || out.iter().any(|x| x.0 == j)) {
+                    continue;
+                }
                 if inside_share(i, j) < 0.08 {
                     continue;
                 }
@@ -1140,7 +1427,6 @@ fn chain_pending(
     cancel: &AtomicBool,
 ) {
     let n = frames.len();
-    let opts = AlignOpts::default();
     let exp_norm = |f: &FrameInfo, g: &FrameInfo| f.exptime / g.exptime;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1181,7 +1467,7 @@ fn chain_pending(
                     }
                     used_pos.push(c);
                     tried += 1;
-                    if let Some(a) = align(&f.stars, &g.stars, &opts) {
+                    if let Some(a) = align(&f.stars, &g.stars, &align_opts(f, g)) {
                         if std::env::var("ALIGNDBG").is_ok() {
                             eprintln!("ALIGNDBG {i} via {j}: rot {:.2} n {} rms {:.2} -> total rot {:.2}", a.t.rotation_deg(), a.n_match, a.rms, aj.t.compose(&a.t).rotation_deg());
                         }
@@ -1783,7 +2069,7 @@ pub fn cloud_metric(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine) -> f
             let (xg, yg) = f_to_g.apply(xf, yf);
             let ug = (xg + 0.5) / g.small_px - 0.5;
             let vg = (yg + 0.5) / g.small_px - 0.5;
-            if ug < 1.0 || vg < 1.0 || ug > (g.sw - 2) as f64 || vg > (g.sh - 2) as f64 {
+            if ug < 1.0 || vg < 1.0 || ug > g.sw as f64 - 2.0 || vg > g.sh as f64 - 2.0 {
                 continue;
             }
             let x0 = ug.floor() as usize;
@@ -1979,7 +2265,7 @@ pub fn haze_metric_x(f: &FrameInfo, tf: &Affine, g: &FrameInfo, tg: &Affine, cro
                     let (xg, yg) = f_to_g.apply(xf, yf);
                     let ug = (xg + 0.5) / g.small_px - 0.5;
                     let vg = (yg + 0.5) / g.small_px - 0.5;
-                    if ug < 1.0 || vg < 1.0 || ug > (g.sw - 2) as f64 || vg > (g.sh - 2) as f64 {
+                    if ug < 1.0 || vg < 1.0 || ug > g.sw as f64 - 2.0 || vg > g.sh as f64 - 2.0 {
                         continue;
                     }
                     let x0 = ug.floor() as usize;
@@ -2541,8 +2827,17 @@ pub fn stack(
     let planes = if frames.iter().any(|f| f.cfa.is_some()) {
         3
     } else {
-        let (h, _) = fits::read_header(&frames[0].path)?;
-        if h.get_i64("NAXIS").unwrap_or(2) >= 3 { 3 } else { 1 }
+        // colour as soon as one frame is: the first frame alone decided before, and with a mono
+        // one there, only the red of the colour frames was stacked
+        let mut colour = false;
+        for f in frames {
+            let (h, _) = fits::read_header(&f.path)?;
+            if h.get_i64("NAXIS").unwrap_or(2) >= 3 && h.get_i64("NAXIS3").unwrap_or(1) >= 3 {
+                colour = true;
+                break;
+            }
+        }
+        if colour { 3 } else { 1 }
     };
     let (cw, ch, c2r) = canvas_for(frames, o);
     let npx = cw * ch;
@@ -3017,6 +3312,8 @@ pub fn solve_levels(
     progress(0.0, tr("背景レベルを解いています（重なりの比較）…", "Solving background levels (comparing overlaps)…"));
     let t_start = std::time::Instant::now();
     const TILE: usize = 8;
+    // the shader (gpu.wgsl `lvpts`) holds the pixels of one tile in arrays of 64
+    const _: () = assert!(TILE * TILE <= 64);
     // footprints in reference coordinates
     let boxes: Vec<(f64, f64, f64, f64)> = items
         .iter()
@@ -3095,7 +3392,7 @@ pub fn solve_levels(
     // overlapping pairs; per frame only a sample of its partners spread over the whole range of
     // overlap (so the links between panels stay), as all pairs grow as n^2: 880 frames of one
     // field are 390k pairs, with the same solution from a few dozen links per frame
-    let cap: usize = std::env::var("LEVELCAP").ok().and_then(|v| v.parse().ok()).unwrap_or(LEVEL_PARTNERS);
+    let cap: usize = std::env::var("LEVELCAP").ok().and_then(|v| v.parse().ok()).map_or(LEVEL_PARTNERS, |c: usize| if c == 0 { 0 } else { c.max(2) });
     let mut partners: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n];
     for i in 0..n {
         for j in i + 1..n {
@@ -4298,7 +4595,7 @@ pub fn refine_nucleus(path: &Path, choice: CfaChoice, x: f64, y: f64) -> Option<
     let (img, cfa) = load_raw(path, choice).ok()?;
     let (w, h) = (img.w, img.h);
     // luminance at half resolution (2x2 bin) to average the Bayer pattern
-    let (lum, lw, lh) = if cfa.is_some() || img.planes == 1 {
+    let (lum, lw, lh) = if cfa.is_some() || img.planes < 3 {
         cfa::bin2(&img.data[..w * h], w, h)
     } else {
         let n = w * h;
@@ -4370,470 +4667,6 @@ pub fn refine_nucleus(path: &Path, choice: CfaChoice, x: f64, y: f64) -> Option<
     }
     let _ = lh;
     Some((cx * 2.0 + 0.5, cy * 2.0 + 0.5))
-}
-
-/// Composite: the comet-aligned stack plus only the stars taken from the star-aligned stack
-/// (each detected star with its local background removed, soft-edged), so no comet light is
-/// counted twice and no seams appear.
-/// Fill the pixels not `good` with a smooth local level of the good ones around them (normalised
-/// box mean, widened until it reaches; then smoothed once more), so that a gap inside bright light
-/// (the coma) takes that light's level instead of the global sky.
-fn fill_smooth(v: &mut [f32], good: &[bool], w: usize, h: usize) {
-    let n = w * h;
-    if good.iter().all(|&g| g) || !good.iter().any(|&g| g) {
-        return;
-    }
-    // integral images of value and weight
-    let integ = |val: &dyn Fn(usize) -> f64| -> Vec<f64> {
-        let mut s = vec![0f64; (w + 1) * (h + 1)];
-        for y in 0..h {
-            let mut row = 0f64;
-            for x in 0..w {
-                row += val(y * w + x);
-                s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row;
-            }
-        }
-        s
-    };
-    let boxsum = |s: &[f64], x: usize, y: usize, r: usize| -> f64 {
-        let (x0, y0, x1, y1) = (x.saturating_sub(r), y.saturating_sub(r), (x + r + 1).min(w), (y + r + 1).min(h));
-        s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0]
-    };
-    let sv = integ(&|i| if good[i] && v[i].is_finite() { v[i] as f64 } else { 0.0 });
-    let sw = integ(&|i| if good[i] && v[i].is_finite() { 1.0 } else { 0.0 });
-    let mut todo: Vec<usize> = (0..n).filter(|&i| !good[i]).collect();
-    let mut r = 8usize;
-    let mut out = v.to_vec();
-    while !todo.is_empty() && r < w.max(h) {
-        let rr = r;
-        let res: Vec<(usize, Option<f32>)> = todo
-            .par_iter()
-            .map(|&i| {
-                let (x, y) = (i % w, i / w);
-                let wt = boxsum(&sw, x, y, rr);
-                // enough good pixels in the box to be a level, not one noisy pixel
-                (i, (wt >= ((2 * rr + 1) * (2 * rr + 1)) as f64 * 0.15).then(|| (boxsum(&sv, x, y, rr) / wt) as f32))
-            })
-            .collect();
-        todo.clear();
-        for (i, val) in res {
-            match val {
-                Some(x) => out[i] = x,
-                None => todo.push(i),
-            }
-        }
-        r *= 2;
-    }
-    // smooth the filled values once (a box edge would show)
-    let so = integ(&|i| out[i] as f64);
-    let r2 = 6usize;
-    let area = |x: usize, y: usize| -> f64 {
-        let (x0, y0, x1, y1) = (x.saturating_sub(r2), y.saturating_sub(r2), (x + r2 + 1).min(w), (y + r2 + 1).min(h));
-        ((x1 - x0) * (y1 - y0)) as f64
-    };
-    let sm: Vec<(usize, f32)> = (0..n)
-        .into_par_iter()
-        .filter(|&i| !good[i])
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            (i, (boxsum(&so, x, y, r2) / area(x, y)) as f32)
-        })
-        .collect();
-    for (i, x) in sm {
-        v[i] = x;
-    }
-}
-
-/// The star-aligned stack has a hole where the nucleus mask covered every frame (a slow comet
-/// stays under its mask all night): no frame left a value there, and it came out black. Fill such
-/// holes inside the image with the sky around them (with its noise, so it does not show as a flat
-/// disc), and count them as covered, so cropping does not cut around them. Gaps reaching the edge
-/// of the canvas are left alone. Call after `comet_composite`, which wants the hole as it is.
-pub fn fill_star_holes(star: &mut StackResult) {
-    let (w, h, planes) = (star.w, star.h, star.planes);
-    let n = w * h;
-    let mut covs: Vec<u16> = star.coverage.iter().copied().filter(|&c| c > 0).collect();
-    if covs.is_empty() {
-        return;
-    }
-    let k = covs.len() / 2;
-    let full = *covs.select_nth_unstable(k).1;
-    let mut seen = vec![false; n];
-    let mut rng = 0x9E3779B97F4A7C15u64;
-    for start in 0..n {
-        if seen[start] || star.coverage[start] != 0 {
-            continue;
-        }
-        // one gap (4-connected zero coverage)
-        let mut comp = vec![start];
-        seen[start] = true;
-        let mut q = 0;
-        let mut edge = false;
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-        while q < comp.len() {
-            let i = comp[q];
-            q += 1;
-            let (x, y) = (i % w, i / w);
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
-            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
-                edge = true;
-            }
-            let mut push = |j: usize| {
-                if !seen[j] && star.coverage[j] == 0 {
-                    seen[j] = true;
-                    comp.push(j);
-                }
-            };
-            if x > 0 {
-                push(i - 1);
-            }
-            if x + 1 < w {
-                push(i + 1);
-            }
-            if y > 0 {
-                push(i - w);
-            }
-            if y + 1 < h {
-                push(i + w);
-            }
-        }
-        if edge || comp.len() > n / 4 {
-            continue;
-        }
-        // the sky around it: well covered pixels in a frame 24 px out
-        let m = 24;
-        let (bx0, by0, bx1, by1) = (x0.saturating_sub(m), y0.saturating_sub(m), (x1 + m).min(w - 1), (y1 + m).min(h - 1));
-        // and the rim of the hole that only a few frames reach (noisy, darkened by the mask's
-        // edge) goes with it, or it shows as a ring
-        let thin = |c: u16| c > 0 && (c as u32) * 10 < full as u32 * 3;
-        let mut q = 0;
-        while q < comp.len() {
-            let i = comp[q];
-            q += 1;
-            let (x, y) = (i % w, i / w);
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    let (xx, yy) = (x as i64 + dx, y as i64 + dy);
-                    if xx < bx0 as i64 || yy < by0 as i64 || xx > bx1 as i64 || yy > by1 as i64 {
-                        continue;
-                    }
-                    let j = yy as usize * w + xx as usize;
-                    if !seen[j] && thin(star.coverage[j]) {
-                        seen[j] = true;
-                        comp.push(j);
-                    }
-                }
-            }
-        }
-        let ring: Vec<usize> = (by0..=by1)
-            .flat_map(|y| (bx0..=bx1).map(move |x| y * w + x))
-            .filter(|&i| star.coverage[i] as u32 * 10 >= full as u32 * 6)
-            .collect();
-        if ring.len() < 50 {
-            continue;
-        }
-        // per plane: the smooth level of the surroundings (a gap in a bright coma takes the coma's
-        // level, not the sky's), plus noise as strong as the neighbours' pixel-to-pixel noise
-        let (bw, bh) = (bx1 - bx0 + 1, by1 - by0 + 1);
-        let mut inside = vec![false; bw * bh];
-        for &i in &comp {
-            inside[(i / w - by0) * bw + (i % w - bx0)] = true;
-        }
-        let good: Vec<bool> = (0..bw * bh)
-            .map(|k| {
-                let i = (by0 + k / bw) * w + bx0 + k % bw;
-                !inside[k] && star.coverage[i] > 0
-            })
-            .collect();
-        for c in 0..planes {
-            let mut v: Vec<f32> = (0..bw * bh).map(|k| star.data[c * n + (by0 + k / bw) * w + bx0 + k % bw]).collect();
-            let mut dif: Vec<f32> = ring
-                .iter()
-                .filter(|&&i| i % w + 1 < w && star.coverage[i + 1] as u32 * 10 >= full as u32 * 6)
-                .map(|&i| (star.data[c * n + i + 1] - star.data[c * n + i]).abs())
-                .filter(|d| d.is_finite())
-                .collect();
-            if dif.len() < 50 {
-                continue;
-            }
-            let sig = 1.4826 * crate::cfa::median_of(&mut dif) / std::f32::consts::SQRT_2;
-            fill_smooth(&mut v, &good, bw, bh);
-            for &i in &comp {
-                let k = (i / w - by0) * bw + (i % w - bx0);
-                // sum of 4 uniforms -> roughly normal, unit variance
-                let mut g = 0f32;
-                for _ in 0..4 {
-                    rng ^= rng << 13;
-                    rng ^= rng >> 7;
-                    rng ^= rng << 17;
-                    g += (rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
-                }
-                star.data[c * n + i] = v[k] + sig * g * 1.732;
-            }
-        }
-        for &i in &comp {
-            star.coverage[i] = full;
-        }
-    }
-}
-
-/// Stars of the star-aligned stack put onto the comet-aligned one. `shifts`: per frame (in time
-/// order) the shift that frame got for the comet stack (reference position of the nucleus minus
-/// its position then): a star of the sky lies in the comet stack along `star + shifts`, a short
-/// trail when the comet is slow (sigma clipping only removes trails that are long against the
-/// star). Those trails are taken out (filled with the local level and noise) before the stars go in.
-pub fn comet_composite(star: &StackResult, comet: &StackResult, shifts: &[(f64, f64)]) -> StackResult {
-    let (w, h, planes) = (star.w, star.h, star.planes);
-    let n = w * h;
-    // the stars come only from where the star stack has most of its frames: around the masked
-    // nucleus fewer frames reach each pixel (the mask moves with the comet), and that band's noise
-    // was taken for stars and copied in as a coloured ring (a user's comet, radius 60 and 400)
-    let mut covs: Vec<u32> = star.coverage.iter().copied().filter(|&c| c > 0).map(|c| c as u32).collect();
-    let full = if covs.is_empty() {
-        1
-    } else {
-        let k = covs.len() / 2;
-        *covs.select_nth_unstable(k).1
-    };
-    let need = (full as f32 * 0.6).ceil().max(1.0) as u32;
-    // luminance of the star stack; where it is thin, its median (no edge there to be taken for stars)
-    let lum0: Vec<f32> = (0..n).into_par_iter().map(|i| (0..planes).map(|c| star.data[c * n + i]).sum::<f32>() / planes as f32).collect();
-    // where it is thin, the local level around (inside a bright coma the global sky made a dark
-    // disc, and its rim was taken for stars and pasted as blotches: big comets)
-    let mut lum = lum0;
-    let good: Vec<bool> = star.coverage.iter().map(|&c| c as u32 >= need).collect();
-    fill_smooth(&mut lum, &good, w, h);
-    let det = crate::stars::detect_stars(&lum, w, h, 4.0, 400_000);
-    // only star-like detections: structure in a coma or tail is broad
-    let mut fw: Vec<f32> = det.stars.iter().take(2000).map(|s| s.fwhm).filter(|f| f.is_finite() && *f > 0.0).collect();
-    let fw_med = if fw.len() >= 10 { crate::cfa::median_of(&mut fw) } else { f32::INFINITY };
-    let fw_lim = fw_med * 2.5;
-    // a broad one only when bright (big bright stars are broad; faint broad bumps are coma
-    // structure, found in packs of a dozen)
-    let star_like = |st: &crate::stars::Star| st.fwhm <= fw_lim && (st.fwhm <= fw_med * 1.6 || st.snr >= 50.0);
-    let mut data = comet.data.clone();
-    let mut layer = vec![0f32; n * planes];
-    let mut pasted: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-    for st in &det.stars {
-        if !star_like(st) {
-            continue;
-        }
-        let r = (st.fwhm as f64 * 1.8).clamp(3.0, 30.0);
-        let (cx, cy) = (st.x, st.y);
-        let (r_in, r_out) = (r * 1.3, r * 2.0);
-        let (x0, x1) = ((cx - r_out).floor().max(0.0) as usize, ((cx + r_out).ceil() as usize).min(w.saturating_sub(1)));
-        let (y0, y1) = ((cy - r_out).floor().max(0.0) as usize, ((cy + r_out).ceil() as usize).min(h.saturating_sub(1)));
-        // the star and its ring wholly where the star stack has most of its frames
-        let thin = (y0..=y1).any(|y| (x0..=x1).any(|x| (x as f64 - cx).hypot(y as f64 - cy) <= r_out && (star.coverage[y * w + x] as u32) < need));
-        if thin {
-            continue;
-        }
-        // local background per channel from the annulus
-        let mut bgc = [0f32; 3];
-        let mut ring_ok = true;
-        for c in 0..planes {
-            let mut ring = Vec::new();
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let d = (x as f64 - cx).hypot(y as f64 - cy);
-                    if d > r_in && d <= r_out && star.coverage[y * w + x] > 0 {
-                        ring.push(star.data[c * n + y * w + x]);
-                    }
-                }
-            }
-            if ring.len() < 6 {
-                ring_ok = false;
-                break;
-            }
-            bgc[c] = crate::cfa::median_of(&mut ring);
-        }
-        // no usable background around this star (canvas edge, coverage gap): without it the whole
-        // pedestal would be added as a bright disc, so the star is left out
-        if !ring_ok {
-            continue;
-        }
-        pasted.push((cx, cy, r, st.flux as f64, st.fwhm as f64));
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let d = (x as f64 - cx).hypot(y as f64 - cy);
-                if d > r || star.coverage[y * w + x] == 0 {
-                    continue;
-                }
-                let taper = if d < 0.7 * r { 1.0 } else { ((r - d) / (0.3 * r)) as f32 };
-                for c in 0..planes {
-                    let v = (star.data[c * n + y * w + x] - bgc[c]).max(0.0) * taper;
-                    let k = c * n + y * w + x;
-                    if v > layer[k] {
-                        layer[k] = v;
-                    }
-                }
-            }
-        }
-    }
-    remove_star_trails(&mut data, &comet.coverage, w, h, planes, &pasted, shifts);
-    data.par_iter_mut().zip(layer.par_iter()).for_each(|(d, l)| *d += l);
-    StackResult { w, h, planes, data, coverage: comet.coverage.clone(), n_frames: star.n_frames, canvas_to_ref: star.canvas_to_ref }
-}
-
-/// The trails the stars leave in the comet-aligned stack: for each star put in (x, y, r, flux,
-/// fwhm), the capsule along `star + shifts`; filled with the local level of the comet stack around
-/// it plus noise like its own. Only the trails that show (along the track clearly brighter than
-/// beside it): sigma clipping does not take out a short trail, nor a bright one, while a faint
-/// long one is under the noise, and filling all of those would wipe much of the tail.
-fn remove_star_trails(data: &mut [f32], cov: &[u16], w: usize, h: usize, planes: usize, stars: &[(f64, f64, f64, f64, f64)], shifts: &[(f64, f64)]) {
-    let n = w * h;
-    if shifts.len() < 2 || stars.is_empty() {
-        return;
-    }
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for &(x, y) in shifts {
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
-    }
-    let span = (x1 - x0).hypot(y1 - y0);
-    if span < 1.5 {
-        return;
-    }
-    // pixel-to-pixel noise of the comet stack's luminance (as the stars were detected on)
-    let lum_sig = {
-        let mut dif: Vec<f32> = (0..n - 1)
-            .step_by(13)
-            .filter(|&i| cov[i] > 0 && cov[i + 1] > 0 && (i + 1) % w != 0)
-            .map(|i| ((0..planes).map(|c| data[c * n + i + 1] - data[c * n + i]).sum::<f32>() / planes as f32).abs())
-            .filter(|d| d.is_finite())
-            .collect();
-        if dif.len() < 100 {
-            return;
-        }
-        1.4826 * crate::cfa::median_of(&mut dif) as f64 / std::f64::consts::SQRT_2
-    };
-    // the track, thinned (a point every 2 px)
-    let mut pts: Vec<(f64, f64)> = vec![shifts[0]];
-    for &p in &shifts[1..] {
-        let l = pts.last().unwrap();
-        if (p.0 - l.0).hypot(p.1 - l.1) >= 2.0 {
-            pts.push(p);
-        }
-    }
-    if pts.last() != shifts.last() {
-        pts.push(*shifts.last().unwrap());
-    }
-    // which trails show: along the track, the comet stack's luminance against the same track
-    // shifted sideways off the trail, clearly above the pixel noise
-    let lum_at = |x: f64, y: f64| -> Option<f32> {
-        let (xi, yi) = (x.round(), y.round());
-        if xi < 0.0 || yi < 0.0 || xi >= w as f64 || yi >= h as f64 {
-            return None;
-        }
-        let i = yi as usize * w + xi as usize;
-        (cov[i] > 0).then(|| (0..planes).map(|c| data[c * n + i]).sum::<f32>() / planes as f32)
-    };
-    let (ex, ey) = {
-        let (a, b) = (pts[0], *pts.last().unwrap());
-        let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
-        ((b.0 - a.0) / l, (b.1 - a.1) / l)
-    };
-    let stars: Vec<(f64, f64, f64)> = stars
-        .par_iter()
-        .filter_map(|s| {
-            let off = s.2 + 4.0;
-            let (mut on, mut side) = (Vec::new(), Vec::new());
-            // the trail away from the star itself (its own spot is pasted over anyway)
-            let steps = (span / 1.0).ceil() as usize;
-            for k in 0..=steps {
-                let t = k as f64 / steps.max(1) as f64;
-                // along the straight line first -> last (good enough for the short tracks this is for)
-                let (dx, dy) = (pts[0].0 + t * (pts.last().unwrap().0 - pts[0].0), pts[0].1 + t * (pts.last().unwrap().1 - pts[0].1));
-                if dx.hypot(dy) < s.2 {
-                    continue;
-                }
-                let (x, y) = (s.0 + dx, s.1 + dy);
-                if let Some(v) = lum_at(x, y) {
-                    on.push(v);
-                }
-                for sg in [-1.0, 1.0] {
-                    if let Some(v) = lum_at(x - sg * ey * off, y + sg * ex * off) {
-                        side.push(v);
-                    }
-                }
-            }
-            if on.len() < 3 || side.len() < 6 {
-                return None;
-            }
-            let a = crate::cfa::median_of(&mut on) as f64;
-            let b = crate::cfa::median_of(&mut side) as f64;
-            (a - b >= 1.5 * lum_sig).then_some((s.0, s.1, s.2))
-        })
-        .collect();
-    if stars.is_empty() {
-        return;
-    }
-    let mut mask = vec![false; n];
-    for &(sx, sy, r) in &stars {
-        // the star's own spot (no shift) is covered too: the frame nearest the reference has ~0
-        let rr = r + 1.5;
-        for k in 0..pts.len() {
-            let (a, b) = (pts[k], pts[(k + 1).min(pts.len() - 1)]);
-            let (ax, ay, bx, by) = (sx + a.0, sy + a.1, sx + b.0, sy + b.1);
-            let (lx0, lx1) = ((ax.min(bx) - rr).floor().max(0.0) as usize, ((ax.max(bx) + rr).ceil() as usize).min(w - 1));
-            let (ly0, ly1) = ((ay.min(by) - rr).floor().max(0.0) as usize, ((ay.max(by) + rr).ceil() as usize).min(h - 1));
-            if lx0 > lx1 || ly0 > ly1 {
-                continue;
-            }
-            let (dx, dy) = (bx - ax, by - ay);
-            let l2 = dx * dx + dy * dy;
-            for y in ly0..=ly1 {
-                for x in lx0..=lx1 {
-                    let (px, py) = (x as f64 - ax, y as f64 - ay);
-                    let t = if l2 > 0.0 { ((px * dx + py * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-                    if (px - t * dx).hypot(py - t * dy) <= rr {
-                        mask[y * w + x] = true;
-                    }
-                }
-            }
-        }
-    }
-    let masked = mask.iter().filter(|&&m| m).count();
-    crate::gpu::log(&format!("comet: star trails taken out of the comet stack: {} stars, track {span:.0} px, {:.1}% of the image", stars.len(), 100.0 * masked as f64 / n as f64));
-    if std::env::var("SFS_VERIFYDBG").is_ok() {
-        eprintln!("TRAILS {} stars, track {span:.0} px, {:.1}% masked", stars.len(), 100.0 * masked as f64 / n as f64);
-    }
-    let good: Vec<bool> = (0..n).map(|i| !mask[i] && cov[i] > 0).collect();
-    let mut rng = 0x2545F4914F6CDD1Du64;
-    for c in 0..planes {
-        let pl = &mut data[c * n..(c + 1) * n];
-        // pixel-to-pixel noise of the comet stack (sky, away from the masks)
-        let mut dif: Vec<f32> = (0..n - 1)
-            .step_by(13)
-            .filter(|&i| good[i] && good[i + 1] && (i + 1) % w != 0)
-            .map(|i| (pl[i + 1] - pl[i]).abs())
-            .filter(|d| d.is_finite())
-            .collect();
-        let sig = if dif.len() > 100 { 1.4826 * crate::cfa::median_of(&mut dif) / std::f32::consts::SQRT_2 } else { 0.0 };
-        let orig: Vec<f32> = pl.to_vec();
-        fill_smooth(pl, &good, w, h);
-        for i in 0..n {
-            if mask[i] {
-                if cov[i] == 0 {
-                    pl[i] = orig[i];
-                    continue;
-                }
-                let mut g = 0f32;
-                for _ in 0..4 {
-                    rng ^= rng << 13;
-                    rng ^= rng >> 7;
-                    rng ^= rng << 17;
-                    g += (rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
-                }
-                pl[i] += sig * g * 1.732;
-            }
-        }
-    }
 }
 
 /// Mixed-filter session (e.g. Seestar IRCUT + LP): each filter is stacked on its own onto the
@@ -4947,7 +4780,7 @@ pub fn is_own_creator(c: &str) -> bool {
     c.contains("Smart FITS Stacker") || c.contains("FitStack")
 }
 
-fn fitstack_core_log(m: &str) {
+pub(crate) fn fitstack_core_log(m: &str) {
     #[cfg(feature = "gpu")]
     crate::gpu::log(m);
     if std::env::var("FS_VERBOSE").is_ok() {
@@ -4966,10 +4799,10 @@ pub fn neutralize_background(r: &mut StackResult) -> Vec<f32> {
     sky
 }
 
-/// Comet mode: one neutralisation for all three results (so they still match when layered), from
+/// Comet mode: one neutralisation for both results (so they still match when layered), from
 /// the comet-aligned stack's darkest blocks: a comet whose tail fills much of the frame put the
 /// usual 20 % level inside the tail, and the tail's colour was taken away as a cast.
-pub fn neutralize_comet(rs: &mut [StackResult; 3]) {
+pub fn neutralize_comet(rs: &mut [StackResult; 2]) {
     let sky = sky_levels(&rs[1], 0.05);
     for r in rs.iter_mut() {
         neutralize_with(r, &sky);
@@ -5035,6 +4868,108 @@ fn neutralize_with(r: &mut StackResult, sky: &[f32]) {
 
 #[cfg(test)]
 mod tests {
+    /// Zenith direction on the tangent plane from plain vectors (no parallactic-angle formula).
+    fn up_angle(c: (f64, f64), p: (f64, f64), zen: (f64, f64)) -> f64 {
+        let v = |a: (f64, f64)| {
+            let (r, d) = (a.0.to_radians(), a.1.to_radians());
+            [d.cos() * r.cos(), d.cos() * r.sin(), d.sin()]
+        };
+        let (a, z) = (v(p), v(zen));
+        let q: Vec<f64> = (0..3).map(|k| a[k] + 1e-5 * z[k]).collect();
+        let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let p2 = (q[1].atan2(q[0]).to_degrees(), (q[2] / n).asin().to_degrees());
+        let (s, e) = (sky_to_plane(c, p), sky_to_plane(c, p2));
+        (e.0 - s.0).atan2(e.1 - s.1).to_degrees()
+    }
+
+    /// 6 panels up to 4 degrees east and west at dec 62, 72 frames in 2 h, two nights.
+    fn mount_frames(eq: bool, parity: f64) -> (Vec<MountPt>, (f64, f64)) {
+        let c = (38.0, 62.0);
+        let (lat, lon) = (34.0, 134.5);
+        let mut v = Vec::new();
+        for i in 0..144usize {
+            let t = 1.7955e9 + (i / 72) as f64 * 86400.0 + (i % 72) as f64 * 100.0;
+            let k = (i / 2) % 6;
+            let p = plane_to_sky(c, ([-4.0, 0.0, 4.0][k % 3], [-1.0, 1.0][k / 3]));
+            let lst = 280.46061837 + 360.98564736629 * (t / 86400.0 + 2440587.5 - 2451545.0) + lon;
+            let up = if eq { up_angle(c, p, (0.0, 90.0)) } else { up_angle(c, p, (lst, lat)) };
+            // the pole missed a little, differently each night; the second night is flipped
+            let extra = if eq { (i / 72) as f64 * 181.5 } else { 0.0 };
+            v.push(MountPt { i, scope: None, rot: wrap_deg(parity * up + 17.0 + extra, 360.0), eq, q: parallactic_deg(t, p.0, p.1, lat, lon), ra: p.0, dec: p.1, t });
+        }
+        (v, c)
+    }
+
+    #[test]
+    fn odd_sized_files_do_not_stop_the_program() {
+        let dir = std::env::temp_dir().join(format!("sfs_odd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (w, h, planes) in [(1, 1, 1), (1, 400, 1), (400, 1, 1), (9, 400, 3), (8, 40, 1), (16, 16, 1), (16, 4000, 1), (4000, 17, 3), (17, 300, 2), (40, 40, 4)] {
+            let p = dir.join(format!("{w}x{h}x{planes}.fits"));
+            let d: Vec<f32> = (0..w * h * planes).map(|i| 0.1 + (i * 7919 % 101) as f32 * 1e-4).collect();
+            for bayer in [false, true] {
+                let extra: Vec<(String, String, bool)> = if bayer { vec![("BAYERPAT".into(), "GRBG".into(), true)] } else { Vec::new() };
+                fits::write_fits_f32(&p, w, h, planes, &d, &extra).unwrap();
+                let r = analyze_frame(&p, CfaChoice::Auto, 5.0);
+                assert_eq!(r.is_ok(), w >= 16 && h >= 16, "{w}x{h}x{planes}: {:?}", r.err());
+                let _ = refine_nucleus(&p, CfaChoice::Auto, w as f64 / 2.0, h as f64 / 2.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_telescope_has_its_own_angle() {
+        // six frames of one telescope next to twenty of another whose camera sits 30 degrees round
+        let mut v: Vec<MountPt> = (0..26)
+            .map(|i| {
+                let b = i >= 20;
+                MountPt { i, scope: Some(if b { "B" } else { "A" }.into()), rot: if b { 30.0 } else { 0.0 }, eq: true, q: 0.0, ra: 80.0, dec: 5.0, t: i as f64 * 60.0 }
+            })
+            .collect();
+        assert!(turned_against_mount(&v, (80.0, 5.0)).is_empty());
+        v[3].rot = 58.0;
+        v[22].rot = 58.0;
+        assert_eq!(turned_against_mount(&v, (80.0, 5.0)), vec![3, 22]);
+    }
+
+    #[test]
+    fn mount_check_allows_for_the_pole() {
+        for eq in [true, false] {
+            for parity in [-1.0, 1.0] {
+                let (v, c) = mount_frames(eq, parity);
+                let r: Vec<f64> = v.iter().take(12).map(|p| p.rot).collect();
+                let spread = r.iter().fold(0.0f64, |a, x| a.max(wrap_deg(x - r[2], 360.0).abs()));
+                assert!(!eq || spread > 6.0, "panels must differ for this test: {spread}");
+                assert_eq!(turned_against_mount(&v, c), Vec::<usize>::new(), "eq {eq} parity {parity}");
+                // a block of a night turned by one false match, and single frames
+                let mut w = v.clone();
+                let bad: Vec<usize> = (90..110).chain([5, 40]).collect();
+                for &i in &bad {
+                    w[i].rot = wrap_deg(w[i].rot + 20.0, 360.0);
+                }
+                let mut want = bad.clone();
+                want.sort_unstable();
+                assert_eq!(turned_against_mount(&w, c), want, "eq {eq} parity {parity}");
+                if eq {
+                    // slightly askew, which the 5 degrees alone would let through
+                    let mut w = v.clone();
+                    w[30].rot += 3.0;
+                    assert_eq!(turned_against_mount(&w, c), vec![30]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mount_check_keeps_quiet_when_the_header_does_not_fit() {
+        let (mut v, c) = mount_frames(true, -1.0);
+        for p in v.iter_mut() {
+            p.rot = (p.i as f64 * 37.0) % 360.0;
+        }
+        assert!(turned_against_mount(&v, c).is_empty());
+    }
+
     #[test]
     fn sky_fit_finds_the_crop_centre() {
         // synthetic mosaic: 3.7"/px, rotated 25 deg and mirrored, pointing noise ~60 px

@@ -10,7 +10,7 @@ use fitstack_core::gpu::log;
 use std::time::{Duration, Instant};
 
 /// Run the user's command (cmd /C on Windows, no window; sh -c elsewhere), up to a minute.
-pub fn run_cmd(cmd: &str) {
+pub fn run_cmd(cmd: &str, cancel: &std::sync::atomic::AtomicBool) {
     let cmd = cmd.trim();
     if cmd.is_empty() {
         return;
@@ -35,10 +35,17 @@ pub fn run_cmd(cmd: &str) {
         Ok(mut ch) => loop {
             match ch.try_wait() {
                 Ok(Some(st)) => break format!("exit {}", st.code().map_or("-".into(), |c| c.to_string())),
-                Ok(None) if t.elapsed().as_secs() < 60 => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) if t.elapsed().as_secs() < 60 && !cancel.load(std::sync::atomic::Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(100)),
                 Ok(None) => {
+                    // cmd.exe and what it started
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("taskkill").creation_flags(0x0800_0000).args(["/T", "/F", "/PID", &ch.id().to_string()]).output();
+                    }
                     let _ = ch.kill();
-                    break "stopped after 60 s".into();
+                    let _ = ch.wait();
+                    break format!("stopped after {:.0} s", t.elapsed().as_secs_f64());
                 }
                 Err(e) => break format!("{e}"),
             }
@@ -160,9 +167,9 @@ pub fn holders() -> Vec<(String, u64)> {
 
 /// The hook: the user's command when VRAM is short, then the programs still holding VRAM are named
 /// (log and message). No program is assumed: which ones run here is not known.
-pub fn make_room(cmd: &str, _take: bool) -> Option<String> {
+pub fn make_room(cmd: &str, cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
     if !cmd.trim().is_empty() {
-        run_cmd(cmd);
+        run_cmd(cmd, cancel);
         // the driver takes a moment to give the memory back
         std::thread::sleep(Duration::from_millis(800));
     }

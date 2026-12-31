@@ -209,6 +209,9 @@ pub fn superpixel(raw: &[f32], w: usize, h: usize, cfa: Cfa) -> (Vec<f32>, usize
     let hw = w / 2;
     let hh = h / 2;
     let n = hw * hh;
+    if n == 0 {
+        return (Vec::new(), hw, hh);
+    }
     let mut out = vec![0f32; n * 3];
     let (r, rest) = out.split_at_mut(n);
     let (g, b) = rest.split_at_mut(n);
@@ -241,6 +244,9 @@ pub fn superpixel(raw: &[f32], w: usize, h: usize, cfa: Cfa) -> (Vec<f32>, usize
 pub fn bin2(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     let hw = w / 2;
     let hh = h / 2;
+    if hw * hh == 0 {
+        return (Vec::new(), hw, hh);
+    }
     let mut out = vec![0f32; hw * hh];
     out.par_chunks_mut(hw).enumerate().for_each(|(y, row)| {
         let a = &src[(2 * y) * w..(2 * y) * w + w];

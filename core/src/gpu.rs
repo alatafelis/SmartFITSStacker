@@ -589,8 +589,14 @@ fn wait_gpu_for(g: &Gpu, idx: Option<wgpu::SubmissionIndex>, cancel: Option<&Ato
     }
 }
 
+/// The answer of `map_async`. It comes while the GPU is waited for, so it is there afterwards; a
+/// driver that never sends it must not hold the stack for good.
+fn mapped(rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) -> Result<(), String> {
+    rx.recv_timeout(Duration::from_secs(10)).map_err(|e| format!("map: {e}"))?.map_err(|e| format!("map: {e}"))
+}
+
 /// Read `bytes` from `offset` of a GPU buffer.
-fn read_back_at(g: &Gpu, buf: &wgpu::Buffer, offset: u64, bytes: u64) -> Result<Vec<u8>, String> {
+fn read_back_at(g: &Gpu, buf: &wgpu::Buffer, offset: u64, bytes: u64, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, String> {
     let staging = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
         size: bytes,
@@ -604,9 +610,9 @@ fn read_back_at(g: &Gpu, buf: &wgpu::Buffer, offset: u64, bytes: u64) -> Result<
     staging.map_async(wgpu::MapMode::Read, .., move |r| {
         let _ = tx.send(r);
     });
-    wait_gpu(g, None, "read-back")?;
+    wait_gpu(g, cancel, "read-back")?;
     take_err()?;
-    rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+    mapped(&rx)?;
     let v = staging.get_mapped_range(..).map_err(|e| format!("range: {e:?}"))?.to_vec();
     staging.unmap();
     Ok(v)
@@ -749,7 +755,7 @@ fn stack_canvas_plan(
                         v.0 = v.0.min(c);
                     }
                     let f2 = vram.map_or(0, |v| v.0);
-                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 {
+                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 || cancel.load(Ordering::Relaxed) {
                         log(&format!("GPU VRAM free now {} MB", f2 >> 20));
                         break;
                     }
@@ -1163,8 +1169,8 @@ fn stack_canvas_plan(
         let mut r0 = 0usize;
         while r0 < sh {
             let r1 = (r0 + per).min(sh);
-            let vals: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(g, out_buf, (r0 * cw * planes * 4) as u64, ((r1 - r0) * cw * planes * 4) as u64)?);
-            let cnts: Vec<u32> = bytemuck::pod_collect_to_vec(&read_back_at(g, &bufs.cnt, (r0 * cw * 4) as u64, ((r1 - r0) * cw * 4) as u64)?);
+            let vals: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(g, out_buf, (r0 * cw * planes * 4) as u64, ((r1 - r0) * cw * planes * 4) as u64, Some(cancel))?);
+            let cnts: Vec<u32> = bytemuck::pod_collect_to_vec(&read_back_at(g, &bufs.cnt, (r0 * cw * 4) as u64, ((r1 - r0) * cw * 4) as u64, Some(cancel))?);
             if drizzle {
                 inter[r0 * cw * planes..r1 * cw * planes].copy_from_slice(&vals);
                 cnts_all[r0 * cw..r1 * cw].copy_from_slice(&cnts);
@@ -1288,14 +1294,13 @@ fn live_finish(g: &Gpu, l: &crate::live::LiveCanvas, pl: PendingLive, cancel: &A
     take_err()?;
     let waited = tw.elapsed().as_secs_f64();
     if let Some((ly0, nly, staging, rx)) = pl.rows {
-        let r = match rx.try_recv() {
-            Ok(r) => r,
+        match rx.try_recv() {
+            Ok(r) => r.map_err(|e| format!("map: {e}"))?,
             Err(_) => {
                 wait_gpu(g, Some(cancel), "live image")?;
-                rx.recv().map_err(|e| e.to_string())?
+                mapped(&rx)?;
             }
-        };
-        r.map_err(|e| format!("map: {e}"))?;
+        }
         let img: Vec<f32> = bytemuck::pod_collect_to_vec(&staging.get_mapped_range(..).map_err(|e| format!("range: {e:?}"))?);
         staging.unmap();
         l.set_rows(ly0, nly, &img);
@@ -1379,7 +1384,7 @@ pub fn level_points(raw: &[f32], frames: &[f32], pairs: &[f32], items: &[[u32; 2
         let mut enc = g.device.create_command_encoder(&Default::default());
         dispatch(&g, &mut enc, "lvpts", &bg, groups_1d(chunk.len()));
         g.queue.submit([enc.finish()]);
-        let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ob, 0, (chunk.len() * 40) as u64)?);
+        let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ob, 0, (chunk.len() * 40) as u64, None)?);
         take_err()?;
         out.extend_from_slice(&v[..chunk.len() * 10]);
     }
@@ -1429,11 +1434,11 @@ pub fn cholesky_f32(a: &[f32], n: usize) -> Result<Vec<f32>, String> {
         kb = ke;
     }
     g.queue.submit([enc.finish()]);
-    let f: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &flag, 0, 16)?);
+    let f: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &flag, 0, 16, None)?);
     take_err()?;
     if f[0] != 0.0 {
         return Err("a pivot is not positive in f32".into());
     }
-    let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ab, 0, bytes)?);
+    let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ab, 0, bytes, None)?);
     Ok(v)
 }

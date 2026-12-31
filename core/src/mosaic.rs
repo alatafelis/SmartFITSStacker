@@ -113,7 +113,7 @@ fn match_pair(a: &[(f64, f64)], ta: &Affine, b: &[(f64, f64)], tb: &Affine) -> V
 }
 
 /// Least-squares affine taking `src` onto `dst`.
-fn fit_affine(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<Affine> {
+pub(crate) fn fit_affine(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<Affine> {
     if src.len() < 6 {
         return None;
     }
@@ -272,7 +272,7 @@ pub fn adjust(frames: &[Option<FrameInfo>], ref_idx: usize, res: &mut [Option<Al
             all.len(),
             pair_rms(&all, &t),
             per.last().copied().unwrap_or(0.0),
-            per[(per.len() * 99 / 100).min(per.len().saturating_sub(1))]
+            per.get((per.len() * 99 / 100).min(per.len().saturating_sub(1))).copied().unwrap_or(0.0)
         ));
     }
     crate::gpu::log(&format!("mosaic adjust: {} frames, {} pairs, star rms {:.2} -> {:.2} px, {:.2}s", idx.len(), pairs.len(), before, after, t0.elapsed().as_secs_f64()));

@@ -94,6 +94,10 @@ fn parse_card(card: &str) -> Option<(String, String, String)> {
 
 /// Read only the primary header.
 pub fn read_header(path: &Path) -> Result<(Header, usize), String> {
+    // a file kept in RAM (unchanged on the disk) is not opened again
+    if let Some(d) = kept(path) {
+        return read_header_from(&mut std::io::Cursor::new(&d[..]));
+    }
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     read_header_from(&mut f)
 }
@@ -179,16 +183,37 @@ pub fn set_file_cache(on: bool) {
 
 /// Let go of every file kept (another folder opened).
 pub fn clear_file_cache() {
-    *FILES.lock().unwrap() = None;
+    let old = FILES.lock().unwrap().take();
+    free_later(old);
+}
+
+/// Giving tens of GB back takes the system a while: not on the caller's (UI) thread, nor with the
+/// lock held.
+fn free_later<T: Send + 'static>(old: T) {
+    std::thread::spawn(move || drop(old));
+}
+
+/// The bytes of a kept file if it is unchanged on the disk.
+fn kept(path: &Path) -> Option<std::sync::Arc<Vec<u8>>> {
+    if FILES.lock().unwrap().as_ref().is_none_or(|c| !c.map.contains_key(path)) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let g = FILES.lock().unwrap();
+    let k = g.as_ref()?.map.get(path)?;
+    (k.len == meta.len() && k.mtime == meta.modified().ok()).then(|| k.data.clone())
 }
 
 /// Keep only the files of the folder now open.
 pub fn retain_file_cache(paths: &[std::path::PathBuf]) {
     let keep: std::collections::HashSet<&std::path::PathBuf> = paths.iter().collect();
+    let mut gone = Vec::new();
     if let Some(c) = FILES.lock().unwrap().as_mut() {
-        c.map.retain(|p, _| keep.contains(p));
+        let out: Vec<std::path::PathBuf> = c.map.keys().filter(|p| !keep.contains(p)).cloned().collect();
+        gone.extend(out.iter().filter_map(|p| c.map.remove(p)));
         c.bytes = c.map.values().map(|k| k.data.len() as u64).sum();
     }
+    free_later(gone);
 }
 
 /// (files kept, bytes)
@@ -247,6 +272,9 @@ fn file_bytes(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
     Ok(data)
 }
 
+/// Shortest side of an image that is read (pixels).
+const MIN_SIDE: i64 = 16;
+
 pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     let file = file_bytes(path)?;
     let mut f = std::io::Cursor::new(&file[..]);
@@ -256,6 +284,10 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     if naxis < 2 {
         return Err(crate::i18n::tr("2次元画像ではありません", "Not a 2-D image").into());
     }
+    // (before the loop over the axes: a broken count of millions would keep it busy for hours)
+    if naxis > 9 {
+        return Err(crate::trf!("未対応の次元数です (NAXIS={})", "Unsupported number of axes (NAXIS={})", naxis));
+    }
     if naxis > 3 && (4..=naxis).any(|k| header.get_i64(&format!("NAXIS{k}")).unwrap_or(1) > 1) {
         return Err(crate::trf!("未対応の次元数です (NAXIS={})", "Unsupported number of axes (NAXIS={})", naxis));
     }
@@ -264,6 +296,10 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     let planes = if naxis >= 3 { header.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
     if w <= 0 || h <= 0 || planes <= 0 {
         return Err(crate::i18n::tr("画像サイズが0です", "Image size is 0").into());
+    }
+    // no camera makes such a strip; the detection and the half-size images need a few pixels
+    if w < MIN_SIDE || h < MIN_SIDE {
+        return Err(crate::trf!("画像が小さすぎます ({}×{})", "Image too small ({}x{})", w, h));
     }
     // a broken header must not ask for an absurd amount of memory: the data has to be in the file
     const MAX_SIDE: i64 = 100_000;
@@ -583,6 +619,20 @@ mod tests {
     }
 
     #[test]
+    fn absurd_number_of_axes_is_refused_at_once() {
+        let p = std::env::temp_dir().join("sfs_naxis_test.fits");
+        write_fits_f32(&p, 64, 64, 1, &vec![0.25f32; 64 * 64], &[]).unwrap();
+        let b = String::from_utf8_lossy(&std::fs::read(&p).unwrap()[..2880]).to_string();
+        let i = b.find("NAXIS   =").unwrap();
+        let mut raw = std::fs::read(&p).unwrap();
+        raw[i..i + 80].copy_from_slice(card_line("NAXIS", "2000000000", "").as_bytes());
+        std::fs::write(&p, &raw).unwrap();
+        let t = std::time::Instant::now();
+        assert!(read_fits(&p).is_err() && t.elapsed().as_secs_f64() < 1.0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn broken_files_are_refused() {
         let dir = std::env::temp_dir();
         let p = dir.join("sfs_trunc_test.fits");
@@ -609,7 +659,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fitstack_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.fits");
-        let (w, h) = (7, 5);
+        let (w, h) = (23, 17);
         let data: Vec<f32> = (0..w * h * 3).map(|i| i as f32 / 100.0).collect();
         let extra = vec![("CREATOR".to_string(), "FitStack test".to_string(), true), ("OBJECT".to_string(), "M 42".to_string(), true)];
         write_fits_f32(&p, w, h, 3, &data, &extra).unwrap();

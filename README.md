@@ -16,7 +16,8 @@ A free FITS stacking app for smart telescopes (ZWO Seestar, DWARF / DRACO). Wind
 - **Several nights and pre-stacked files** – Seestar, DWARF and AstroWizard stacks are recognised and weighted by their sub count; duplicates of the same night are skipped.
 - **Find overlapping FITS** across folders.
 - **Lens distortion correction** from the stars of all frames.
-- **Comet mode** – star-aligned, comet-aligned and combined images in one run.
+- **Comet mode** – star-aligned and comet-aligned images in one run.
+- **Plate solving (optional)** – every frame is matched with a star catalogue (Gaia DR3) and stacked at its position in the sky: no false placement, no drift in wide mosaics or over several nights. Saved FITS files carry a WCS. The catalogue is fetched from ESA's Gaia archive (else VizieR) once per target, after asking; nothing else in the program uses the network.
 - **2x drizzle**, **GPU stacking**, **live preview** while stacking.
 - Japanese / English UI.
 
@@ -57,6 +58,7 @@ Developed with the help of Claude (Anthropic).
 - 判定の厳しさの比較（5通りを一部の範囲だけスタックして、ノイズ・星の鋭さ・コントラスト・背景のむらとおすすめを表示）
 - 解析結果の保存（同じフォルダを開き直すとすぐ読み込み）
 - モザイク、複数の夜やスタック済みファイルの合成、重なる FITS の検索
+- プレートソルブ（オプション）：1枚ごとに星を星図表（Gaia DR3）と照合し、空の座標で位置を決めてスタックする。誤った配置や、広いモザイク・複数夜でのずれがなくなる。保存する FITS には座標（WCS）が入る。星図表は許可したあとに ESA の Gaia アーカイブ（予備に VizieR）から取得し、対象ごとに1回だけ（通信するのはこの機能だけ）
 - レンズ歪み補正、彗星モード、ドリズル2倍、GPU スタック、スタック中の途中経過表示
 
 ダウンロードは [Releases](https://github.com/alatafelis/SmartFITSStacker/releases/latest) から。使い方は zip 内の `README.txt` を見てください。初回起動時に Windows の警告が出たら「詳細情報」→「実行」を押してください。
