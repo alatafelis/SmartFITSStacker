@@ -38,7 +38,8 @@ fn older_entry_stale(info: &FrameInfo) -> bool {
 
 /// A Vaonis (Stellina, Vespera) entry made by an older version may hold the wrong exposure (ms,
 /// before 0.8.2) or colours (0.8.3 shifted the pattern a row): checked against the header (only
-/// for these files, so the others keep their saved results).
+/// for these files, so the others keep their saved results). Checked when an entry comes over from
+/// an older tag; the ones of the current tag were made or checked by a version that reads them right.
 fn vaonis_stale(info: &FrameInfo, path: &Path, choice: CfaChoice) -> bool {
     if !info.instrument.as_deref().is_some_and(crate::pipeline::is_vaonis_name) {
         return false;
@@ -122,10 +123,6 @@ impl FrameCache {
                 return self.get_moved(path, info);
             }
         };
-        if vaonis_stale(&info, path, choice) {
-            let _ = std::fs::remove_file(&file);
-            return None;
-        }
         // the path the folder was opened with (the key uses the canonical one)
         info.path = path.to_path_buf();
         info.name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();

@@ -5,6 +5,7 @@ use crate::trf;
 use crate::align::Affine;
 use crate::cfa::{self, Cfa};
 use crate::pipeline::{load_raw, DebayerMode, StackFrame, StackOpts};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,18 +243,8 @@ struct Raw {
     cut: Option<(f64, usize, usize)>,
 }
 
-/// Decoded frames kept for the second pass (and further strips): frames, bytes held, byte limit.
-type Cache = Mutex<(HashMap<PathBuf, Arc<Raw>>, usize, usize)>;
-
-/// Upper limit of the RAM cache: a third of the free RAM, at most 16 GB (2 GB when it cannot be
-/// read); frames beyond it are read again. No floor: with little free RAM, reading again is better
-/// than running out of memory.
-fn cache_limit() -> usize {
-    match crate::sysmem::available() {
-        Some(a) => (a.0 as usize / 3).min(16 << 30),
-        None => 2 << 30,
-    }
-}
+/// Decoded frames kept for the second pass (and further strips).
+type Cache = crate::pipeline::Kept<Arc<Raw>>;
 
 /// Frames sent to the GPU together in one submit: at most this many, and up to about this many
 /// bytes of raw data. Every submit has a fixed cost when the video memory is full (an LLM loaded
@@ -272,8 +263,8 @@ fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw
         return Ok(Arc::new(Raw { data: pre.data.clone(), w: pre.w, h: pre.h, planes: pre.planes, cfa: None, cut: Some((pre.s, pre.ox, pre.oy)) }));
     }
     if let Some(c) = cache {
-        if let Some(r) = c.lock().unwrap().0.get(&sf.path) {
-            return Ok(r.clone());
+        if let Some(r) = c.take(&sf.path) {
+            return Ok(r);
         }
     }
     let (mut img, cfa) = load_raw(&sf.path, o.choice)?;
@@ -286,12 +277,7 @@ fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw
     }
     let r = Arc::new(Raw { w: img.w, h: img.h, planes: img.planes, cfa, data: Arc::new(img.data), cut: None });
     if let Some(c) = cache {
-        let mut g = c.lock().unwrap();
-        let bytes = r.data.len() * 4;
-        if g.1 + bytes <= g.2 && !g.0.contains_key(&sf.path) {
-            g.1 += bytes;
-            g.0.insert(sf.path.clone(), r.clone());
-        }
+        c.put(&sf.path, &r, r.data.len() * 4);
     }
     Ok(r)
 }
@@ -526,27 +512,52 @@ fn vram_now(g: &Gpu) -> Option<(u64, u64)> {
 /// the next try's plan.
 static LAST_FIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A frame's box on the strip of canvas rows `ya..ya+sh` (x, y within the strip, width, height):
-/// its corners through ref->canvas, widened by the distortion shift and two pixels (drizzle drops)
-/// so that no pixel it reaches is left out.
+/// A frame's box on the strip (x, y, w, h): canvas columns, rows counted from the strip's first `ya`.
 fn frame_box(f: &StackFrame, r2c: &Affine, cw: usize, ya: usize, sh: usize) -> (usize, usize, usize, usize) {
-    let m = r2c.compose(&f.t);
-    let scale = (m.m[0] * m.m[4] - m.m[1] * m.m[3]).abs().sqrt();
-    let mg = (f.dist.as_ref().map_or(0.0, |d| d.max_shift) + 2.0) * scale + 2.0;
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for (u, v) in [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)] {
-        let (x, y) = m.apply(u, v);
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
-    }
+    let [x0, y0, x1, y1] = crate::pipeline::canvas_box(f, r2c);
     let cl = |v: f64, hi: usize| v.clamp(0.0, hi as f64) as usize;
-    let bx0 = cl((x0 - mg).floor(), cw);
-    let bx1 = cl((x1 + mg).ceil(), cw);
-    let by0 = cl((y0 - mg).floor() - ya as f64, sh);
-    let by1 = cl((y1 + mg).ceil() - ya as f64, sh);
+    let (bx0, bx1) = (cl(x0, cw), cl(x1, cw));
+    let (by0, by1) = (cl(y0 - ya as f64, sh), cl(y1 - ya as f64, sh));
     (bx0, by0, bx1 - bx0, by1 - by0)
+}
+
+/// The part of the raw frame (`w` x `h`) that a frame's box on the strip reads (x0, y0, x1, y1): only
+/// its rows are sent to the GPU and only it is debayered. The strips of a tall canvas otherwise sent
+/// every frame whole, once per strip and pass. The shader reads what an earlier frame left outside
+/// of it, so it must never be too small: the same map as the shader's, on a grid, with a margin far
+/// above what the map bends between two grid points (test `raw_part_holds_all_that_is_read`).
+fn raw_part(f: &StackFrame, sub: &Affine, (bx, by, bw, bh): (usize, usize, usize, usize), w: usize, h: usize) -> (usize, usize, usize, usize) {
+    if bw == 0 || bh == 0 {
+        return (0, 0, 0, 0);
+    }
+    let m = f.t.inverse().compose(sub);
+    let dist = f.dist.as_ref().filter(|d| d.w == f.w && d.h == f.h && !d.is_identity());
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for iy in 0..=8 {
+        for ix in 0..=8 {
+            let q = m.apply(bx as f64 + bw as f64 * ix as f64 / 8.0, by as f64 + bh as f64 * iy as f64 / 8.0);
+            let q = dist.map_or(q, |d| d.distort(q.0, q.1));
+            for (k, v) in [q.0, q.1].into_iter().enumerate() {
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+    }
+    let side = |k: usize, n: usize| {
+        // no usable numbers: all of it
+        if !(lo[k] <= hi[k]) {
+            return (0, n);
+        }
+        // neighbours for the debayering and the interpolation, and the bend between the points
+        const MORE: f64 = 24.0;
+        let cl = |v: f64| v.clamp(0.0, n as f64) as usize;
+        // even: whole Bayer cells
+        let (a, b) = (cl((lo[k] - MORE).floor()) & !1, cl((hi[k] + MORE).ceil()).next_multiple_of(2).min(n));
+        // nearly all of it: all of it
+        if (b - a) * 10 >= n * 9 { (0, n) } else { (a, b) }
+    };
+    let ((x0, x1), (y0, y1)) = (side(0, w), side(1, h));
+    (x0, y0, x1, y1)
 }
 
 /// Seconds the GPU may take for one submission before it is given up (the stack then falls back
@@ -597,25 +608,59 @@ fn mapped(rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) ->
 
 /// Read `bytes` from `offset` of a GPU buffer.
 fn read_back_at(g: &Gpu, buf: &wgpu::Buffer, offset: u64, bytes: u64, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, String> {
-    let staging = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let mut v = Vec::new();
+    read_back(g, &mut Vec::new(), &[(buf, offset, bytes)], cancel, &mut |p| v = p[0].to_vec())?;
+    Ok(v)
+}
+
+/// Read parts (buffer, offset, bytes) of GPU buffers in one submission and hand them over as they
+/// lie in the mapped memory. `staging`: the buffers for it, kept from call to call.
+fn read_back(
+    g: &Gpu,
+    staging: &mut Vec<wgpu::Buffer>,
+    parts: &[(&wgpu::Buffer, u64, u64)],
+    cancel: Option<&AtomicBool>,
+    take: &mut dyn FnMut(&[&[u8]]),
+) -> Result<(), String> {
     let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rb") });
-    enc.copy_buffer_to_buffer(buf, offset, &staging, 0, bytes);
+    for (k, &(buf, offset, bytes)) in parts.iter().enumerate() {
+        if staging.get(k).is_none_or(|b| b.size() < bytes) {
+            let b = g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            staging.truncate(k);
+            staging.push(b);
+        }
+        enc.copy_buffer_to_buffer(buf, offset, &staging[k], 0, bytes);
+    }
     g.queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    staging.map_async(wgpu::MapMode::Read, .., move |r| {
-        let _ = tx.send(r);
-    });
+    let rx: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            staging[k].map_async(wgpu::MapMode::Read, ..p.2, move |r| {
+                let _ = tx.send(r);
+            });
+            rx
+        })
+        .collect();
     wait_gpu(g, cancel, "read-back")?;
     take_err()?;
-    mapped(&rx)?;
-    let v = staging.get_mapped_range(..).map_err(|e| format!("range: {e:?}"))?.to_vec();
-    staging.unmap();
-    Ok(v)
+    for r in &rx {
+        mapped(r)?;
+    }
+    {
+        let views = parts.iter().enumerate().map(|(k, p)| staging[k].get_mapped_range(..p.2).map_err(|e| format!("range: {e:?}"))).collect::<Result<Vec<_>, _>>()?;
+        take(&views.iter().map(|v| &v[..]).collect::<Vec<&[u8]>>());
+    }
+    for b in &staging[..parts.len()] {
+        b.unmap();
+    }
+    Ok(())
 }
 
 /// Stack (or drizzle) all frames onto the canvas with the GPU.
@@ -714,9 +759,10 @@ fn stack_canvas_plan(
     // 3. if even that does not fit, that plan runs beyond the budget (some buffers in system
     //    memory: slower, still faster than the CPU).
     let fmax = frames.iter().map(|f| (f.w * f.h) as u64).max().unwrap_or(0);
-    // raw frame: one plane for Bayer data, up to three for colour or stacked inputs
-    let raw_max = fmax * if frames.iter().all(|f| f.cfa.is_some()) { 4 } else { 12 };
-    let deb_need = if drizzle { 16 } else { fmax * 12 };
+    // raw frame: one plane for Bayer or mono data, up to three for colour or stacked inputs; the
+    // debayered one: as many as the result has
+    let raw_max = frames.iter().map(|f| (f.w * f.h * if f.cfa.is_some() { 1 } else { f.planes.clamp(1, 4) } * 4) as u64).max().unwrap_or(0);
+    let deb_need = if drizzle { 16 } else { fmax * planes as u64 * 4 };
     let batch_cap = BATCH_BYTES;
     let mut batch_frames = BATCH_FRAMES;
     let slots_for = |bf: usize| bf.min((batch_cap / raw_max.max(1)) as usize + 1).max(1);
@@ -825,14 +871,7 @@ fn stack_canvas_plan(
     let mut data = crate::sysmem::try_vec(npx * planes, 0f32)?;
     let mut cov = crate::sysmem::try_vec(npx, 0u16)?;
     let r2c = c2r.inverse();
-    let extents: Vec<(f64, f64)> = frames
-        .iter()
-        .map(|f| {
-            let m = r2c.compose(&f.t);
-            let ys: Vec<f64> = [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)].iter().map(|&(x, y)| m.apply(x, y).1).collect();
-            (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max))
-        })
-        .collect();
+    let extents: Vec<(f64, f64)> = frames.iter().map(|f| crate::pipeline::canvas_rows(f, &r2c)).collect();
     // clipping needs >= 3 frames: decided per strip from the frames that reach it, as the CPU path
     // does (a mosaic edge strip covered by one or two frames gets the plain weighted mean there too)
     let passes = |n: usize| -> (bool, f32, Vec<usize>, f32) {
@@ -854,8 +893,17 @@ fn stack_canvas_plan(
         })
         .collect();
     let two_pass = strip_frames.iter().any(|&n| passes(n).2.len() > 1);
-    // decoded frames are kept in RAM only when they will be read again (second pass, more strips)
-    let cache: Option<Cache> = if o.low_memory || (!two_pass && nstrips < 2) { None } else { Some(Mutex::new((HashMap::new(), 0, cache_limit()))) };
+    // decoded frames are kept in RAM only when they will be read again (second pass, more strips),
+    // each until its last use
+    let cache: Option<Cache> = (two_pass || nstrips > 1).then(|| {
+        let uses = (0..nstrips).flat_map(|k| {
+            let (ya, yb) = span(k);
+            let sel: Vec<&PathBuf> = frames.iter().zip(&extents).filter(|(_, e)| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).map(|(f, _)| &f.path).collect();
+            let n = passes(sel.len()).2.len();
+            (0..n).flat_map(move |_| sel.clone())
+        });
+        crate::pipeline::Kept::new(uses, crate::pipeline::kept_limit())
+    });
     let total_work: usize = strip_frames.iter().map(|&n| n * passes(n).2.len()).sum::<usize>().max(1);
     let mut done = 0usize;
     let (mut t_read, mut t_gpu) = (0f64, 0f64);
@@ -863,8 +911,28 @@ fn stack_canvas_plan(
     // the live image, the final read-back
     let (mut t_up, mut t_wait, mut t_live, mut t_back) = (0f64, 0f64, 0f64, 0f64);
     let mut nsubmit = 0usize;
+    let mut sent = 0u64;
     // the placement of the buffers is checked once, on the first strip
     let mut placed_checked = false;
+    // the buffers are made once, for the tallest strip and the largest frame, and serve all strips
+    // and passes (each strip clears what it uses)
+    let batch_bytes = BATCH_BYTES;
+    let sh_max = (0..nstrips).map(|k| span(k).1 - span(k).0).max().unwrap_or(1);
+    let bufs = Bufs {
+        acc: (0..7).map(|i| storage(&g.device, "acc", if i < nbuf { (cw * sh_max * planes * 4) as u64 } else { 16 })).collect(),
+        cnt: storage(&g.device, "cnt", (cw * sh_max * 4) as u64),
+    };
+    let pmax = NP + frames.iter().map(|f| f.bgcorr.as_ref().map(|g| 3 * g.gw * g.gh).unwrap_or(0)).max().unwrap_or(0);
+    let pbuf = storage(&g.device, "params", (pmax * 4) as u64);
+    // per batch slot: parameters and raw frame (one buffer each, so no offset alignment)
+    let slot_p: Vec<wgpu::Buffer> = (0..batch_frames).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
+    // the raw frames of a batch and the debayered frame, at the largest frame size (they only grow
+    // if a frame is larger after all)
+    let nslots = slots_for(batch_frames);
+    let mut raw_bufs: Vec<Option<(wgpu::Buffer, u64)>> =
+        (0..batch_frames).map(|i| (i < nslots && raw_max > 0).then(|| (storage(&g.device, "raw", raw_max.min(g.max_binding)), raw_max.min(g.max_binding)))).collect();
+    let mut deb_buf: Option<(wgpu::Buffer, u64)> = (!drizzle && deb_need > 0).then(|| (storage(&g.device, "deb", deb_need.min(g.max_binding)), deb_need.min(g.max_binding)));
+    let mut staging: Vec<wgpu::Buffer> = Vec::new();
     for k in 0..nstrips {
         let y0 = k * rows;
         let y1 = ((k + 1) * rows).min(ch);
@@ -885,15 +953,6 @@ fn stack_canvas_plan(
         let boxes: Vec<(usize, usize, usize, usize)> = sel.iter().map(|f| frame_box(f, &r2c, cw, ya, sh)).collect();
         let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
         let np = cw * sh * planes;
-        let bufs = Bufs {
-            acc: (0..7).map(|i| storage(&g.device, "acc", if i < nbuf { (np * 4) as u64 } else { 16 })).collect(),
-            cnt: storage(&g.device, "cnt", (cw * sh * 4) as u64),
-        };
-        let pmax = NP + sel.iter().map(|f| f.bgcorr.as_ref().map(|g| 3 * g.gw * g.gh).unwrap_or(0)).max().unwrap_or(0);
-        let pbuf = storage(&g.device, "params", (pmax * 4) as u64);
-        let batch_bytes = BATCH_BYTES;
-        // per batch slot: parameters and raw frame (one buffer each, so no offset alignment)
-        let slot_p: Vec<wgpu::Buffer> = (0..batch_frames).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
         // clear
         {
             let p0 = vec![0f32; NP];
@@ -950,12 +1009,6 @@ fn stack_canvas_plan(
                 let mut in_flight: Option<wgpu::SubmissionIndex> = None;
                 // the live image made after the batch in flight (sent after its wait)
                 let mut pending: Option<PendingLive> = None;
-                // set aside up front: the raw frames of a batch and the debayered frame, at the
-                // largest frame size (they only grow if a frame is larger after all)
-                let nslots = slots_for(batch_frames);
-                let mut raw_bufs: Vec<Option<(wgpu::Buffer, u64)>> =
-                    (0..batch_frames).map(|i| (i < nslots && raw_max > 0).then(|| (storage(&g.device, "raw", raw_max.min(g.max_binding)), raw_max.min(g.max_binding)))).collect();
-                let mut deb_buf: Option<(wgpu::Buffer, u64)> = (!drizzle && deb_need > 0).then(|| (storage(&g.device, "deb", deb_need.min(g.max_binding)), deb_need.min(g.max_binding)));
                 // a buffer refused shows here, before any frame is read
                 take_err()?;
                 // did they land in VRAM? The driver places what does not fit in system memory
@@ -1052,7 +1105,7 @@ fn stack_canvas_plan(
                         if raw_bufs[slot].as_ref().map(|b| b.1 < raw_bytes).unwrap_or(true) {
                             raw_bufs[slot] = Some((storage(&g.device, "raw", raw_bytes), raw_bytes));
                         }
-                        let deb_bytes = if drizzle { 16 } else { (iw * ih * 3 * 4) as u64 };
+                        let deb_bytes = if drizzle { 16 } else { (iw * ih * planes * 4) as u64 };
                         if deb_bytes > g.max_binding {
                             return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", deb_bytes >> 20));
                         }
@@ -1061,13 +1114,25 @@ fn stack_canvas_plan(
                         }
                         let (rb, _) = raw_bufs[slot].as_ref().unwrap();
                         let (db, _) = deb_buf.as_ref().unwrap();
+                        // (a held part is small and has its own rows: sent whole)
+                        let (c0, r0, c1, r1) = if raw.cut.is_some() { (0, 0, raw.w, raw.h) } else { raw_part(fr, &sub, boxes[*i], raw.w, raw.h) };
+                        let step = if ih < raw.h { 2 } else { 1 };
+                        let (i0, i1) = (r0 / step, r1.div_ceil(step).min(ih));
+                        let (j0, j1) = (c0 / step, c1.div_ceil(step).min(iw));
+                        let mut p = p;
+                        p[92] = i0 as f32;
+                        p[93] = j0 as f32;
                         g.queue.write_buffer(&slot_p[slot], 0, bytemuck::cast_slice(&p));
-                        g.queue.write_buffer(rb, 0, bytemuck::cast_slice(raw.data.as_slice()));
+                        for pl in 0..if r1 > r0 { raw.planes } else { 0 } {
+                            let at = (pl * raw.h + r0) * raw.w;
+                            g.queue.write_buffer(rb, (at * 4) as u64, bytemuck::cast_slice(&raw.data[at..at + (r1 - r0) * raw.w]));
+                        }
+                        sent += ((r1 - r0) * raw.w * raw.planes * 4) as u64;
                         let bg = bind(g, &slot_p[slot], rb, db, &bufs);
                         // the frames of a batch are accumulated one after another in this order
                         // (wgpu puts barriers between the passes), as when sent one by one
-                        if !drizzle {
-                            dispatch(g, &mut enc, "prepare", &bg, ((iw as u32).div_ceil(16), (ih as u32).div_ceil(16)));
+                        if !drizzle && i1 > i0 && j1 > j0 {
+                            dispatch(g, &mut enc, "prepare", &bg, (((j1 - j0) as u32).div_ceil(16), ((i1 - i0) as u32).div_ceil(16)));
                         }
                         if bw > 0 && bh > 0 {
                             dispatch(g, &mut enc, acc, &bg, ((bw as u32).div_ceil(16), (bh as u32).div_ceil(16)));
@@ -1152,31 +1217,37 @@ fn stack_canvas_plan(
         // drizzle: empty is NaN, filled over the whole canvas afterwards (`drizzle::fill_gaps`)
         let hole = if drizzle { f32::NAN } else { 0.0 };
         let put = |data: &mut [f32], cov: &mut [u16], r0: usize, vals: &[f32], cnts: &[u32]| {
-            for (k, &c) in cnts.iter().enumerate() {
-                let pi = r0 * cw + k;
-                // the margin rows belong to the neighbouring strips
-                let y = ya + pi / cw;
-                if y < y0 || y >= y1 {
-                    continue;
-                }
-                cov[ya * cw + pi] = c.min(65535) as u16;
-                for pl in 0..planes {
-                    let v = vals[k * planes + pl];
-                    data[pl * npx + ya * cw + pi] = if c == 0 || !v.is_finite() || v < -1.0e29 { hole } else { v };
-                }
+            // the margin rows belong to the neighbouring strips
+            let (a, b) = ((ya + r0).max(y0), (ya + r0 + cnts.len() / cw).min(y1));
+            if a >= b {
+                return;
+            }
+            let at = (a - ya - r0) * cw;
+            cov[a * cw..b * cw].par_iter_mut().zip(&cnts[at..]).for_each(|(o, &c)| *o = c.min(65535) as u16);
+            for pl in 0..planes {
+                data[pl * npx + a * cw..pl * npx + b * cw].par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
+                    let k0 = at + y * cw;
+                    for (x, o) in row.iter_mut().enumerate() {
+                        let (c, v) = (cnts[k0 + x], vals[(k0 + x) * planes + pl]);
+                        *o = if c == 0 || !v.is_finite() || v < -1.0e29 { hole } else { v };
+                    }
+                });
             }
         };
         let mut r0 = 0usize;
         while r0 < sh {
             let r1 = (r0 + per).min(sh);
-            let vals: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(g, out_buf, (r0 * cw * planes * 4) as u64, ((r1 - r0) * cw * planes * 4) as u64, Some(cancel))?);
-            let cnts: Vec<u32> = bytemuck::pod_collect_to_vec(&read_back_at(g, &bufs.cnt, (r0 * cw * 4) as u64, ((r1 - r0) * cw * 4) as u64, Some(cancel))?);
-            if drizzle {
-                inter[r0 * cw * planes..r1 * cw * planes].copy_from_slice(&vals);
-                cnts_all[r0 * cw..r1 * cw].copy_from_slice(&cnts);
-            } else {
-                put(&mut data, &mut cov, r0, &vals, &cnts);
-            }
+            let n = (r1 - r0) * cw;
+            let parts = [(out_buf, (r0 * cw * planes * 4) as u64, (n * planes * 4) as u64), (&bufs.cnt, (r0 * cw * 4) as u64, (n * 4) as u64)];
+            read_back(g, &mut staging, &parts, Some(cancel), &mut |p| {
+                let (vals, cnts): (&[f32], &[u32]) = (bytemuck::cast_slice(p[0]), bytemuck::cast_slice(p[1]));
+                if drizzle {
+                    inter[r0 * cw * planes..r1 * cw * planes].copy_from_slice(vals);
+                    cnts_all[r0 * cw..r1 * cw].copy_from_slice(cnts);
+                } else {
+                    put(&mut data, &mut cov, r0, vals, cnts);
+                }
+            })?;
             r0 = r1;
         }
         t_gpu += tg.elapsed().as_secs_f64();
@@ -1187,16 +1258,20 @@ fn stack_canvas_plan(
         }
     }
     log(&format!(
-        "GPU stack done in {:.2}s (file read/decode {:.2}s [sum over loader threads, overlapped], GPU upload+compute+wait {:.2}s in {} submits: hand-over {:.2}s, waiting for the GPU {:.2}s, live {:.2}s, read-back {:.2}s)",
+        "GPU stack done in {:.2}s (file read/decode {:.2}s [sum over loader threads, overlapped], GPU upload+compute+wait {:.2}s in {} submits, {} MB sent: hand-over {:.2}s, waiting for the GPU {:.2}s, live {:.2}s, read-back {:.2}s)",
         t_all.elapsed().as_secs_f64(),
         t_read,
         t_gpu,
         nsubmit,
+        sent >> 20,
         t_up,
         t_wait,
         t_live,
         t_back
     ));
+    if let Some(c) = &cache {
+        log(&c.note());
+    }
     let (nk, bk) = crate::fits::file_cache_size();
     log(&format!("files kept in RAM: {nk} ({:.1} GB)", bk as f64 / 1e9));
     if cancel.load(Ordering::Relaxed) {
@@ -1441,4 +1516,68 @@ pub fn cholesky_f32(a: &[f32], n: usize) -> Result<Vec<f32>, String> {
     }
     let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read_back_at(&g, &ab, 0, bytes, None)?);
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distortion::Distortion;
+
+    /// Every raw pixel the shader reads for a strip lies in `raw_part` (frames turned, scaled and
+    /// bent far more than a telescope does), and in the frame's box on the canvas.
+    #[test]
+    fn raw_part_holds_all_that_is_read() {
+        let (w, h) = (1080usize, 1920usize);
+        let mut r = 1u64;
+        let mut rnd = |a: f64, b: f64| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a + (b - a) * (r >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut cut = 0;
+        for n in 0..120 {
+            let ang = rnd(-3.2, 3.2);
+            let sc = rnd(0.7, 1.4);
+            let t = Affine { m: [sc * ang.cos(), -sc * ang.sin(), rnd(-900.0, 900.0), sc * ang.sin(), sc * ang.cos(), rnd(-900.0, 900.0)] };
+            // up to 25 px of bend in the corners
+            let c: Vec<f64> = (0..14).map(|_| rnd(-5.0, 5.0)).collect();
+            let d = Distortion::with_terms(w, h, c[..7].try_into().unwrap(), c[7..].try_into().unwrap()).unwrap();
+            let f = StackFrame {
+                path: PathBuf::new(),
+                cfa: None,
+                t,
+                chan_bg: [0.0; 3],
+                gain: 1.0,
+                weight: 1.0,
+                level: [[0.0; 7]; 3],
+                w,
+                h,
+                planes: 1,
+                group: 0,
+                dist: (n % 3 > 0).then(|| Arc::new(d)),
+                mask: None,
+                bgcorr: None,
+                valid: None,
+            };
+            let (cw, ya, sh) = (2600usize, rnd(0.0, 2000.0) as usize, rnd(16.0, 500.0) as usize);
+            let c2r = Affine::translate(-1300.0, -1300.0);
+            let sub = c2r.compose(&Affine::translate(0.0, ya as f64));
+            let (bx, by, bw, bh) = frame_box(&f, &c2r.inverse(), cw, ya, sh);
+            let (x0, y0, x1, y1) = raw_part(&f, &sub, (bx, by, bw, bh), w, h);
+            cut += (y1 - y0 < h) as usize;
+            for v in (0..sh).step_by(3) {
+                for u in (0..cw).step_by(3) {
+                    let q = f.t.inverse().compose(&sub).apply(u as f64, v as f64);
+                    let q = f.dist.as_ref().map_or(q, |d| d.distort(q.0, q.1));
+                    if q.0 < 0.0 || q.1 < 0.0 || q.0 > w as f64 - 1.0 || q.1 > h as f64 - 1.0 {
+                        continue;
+                    }
+                    assert!(u >= bx && u < bx + bw && v >= by && v < by + bh, "case {n}: canvas {u},{v} outside the box");
+                    // (two neighbours for the interpolation, one more for the debayering)
+                    let ok = |q: f64, a: usize, b: usize, n: usize| (a == 0 || q - 2.0 >= a as f64) && (b == n || q + 3.0 <= b as f64);
+                    assert!(ok(q.0, x0, x1, w) && ok(q.1, y0, y1, h), "case {n}: raw {q:?} outside {x0},{y0}..{x1},{y1}");
+                }
+            }
+        }
+        assert!(cut > 60, "{cut}");
+    }
 }

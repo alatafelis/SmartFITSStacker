@@ -323,34 +323,40 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     // the data straight from the file in RAM (no copy)
     let raw = &file[start..start + bytes];
 
-    // Normalization to ~[0,1]
+    // Normalization to ~[0,1]; values that are none (NaN, infinite) become 0
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     let mut data: Vec<f32> = Vec::new();
     data.try_reserve_exact(n).map_err(|_| {
         crate::trf!("メモリが足りません（{:.1} GB を確保できませんでした）", "Out of memory (could not allocate {:.1} GB)", (n * 4) as f64 / 1e9)
     })?;
     match bitpix {
-        8 => data.extend(raw.iter().map(|&b| ((b as f64 * bscale + bzero) / 255.0) as f32)),
+        8 => data.extend(raw.iter().map(|&b| finite(((b as f64 * bscale + bzero) / 255.0) as f32))),
         16 => {
             // unsigned 16 if BZERO=32768, otherwise signed
-            let (off, range) = if (bzero - 32768.0).abs() < 0.5 { (0.0, 65535.0) } else { (0.0, 32767.0) };
-            data.extend(raw.chunks_exact(2).map(|c| {
-                let v = i16::from_be_bytes([c[0], c[1]]) as f64 * bscale + bzero;
-                ((v + off) / range) as f32
-            }))
+            let range = if (bzero - 32768.0).abs() < 0.5 { 65535.0 } else { 32767.0 };
+            let value = |b: [u8; 2]| finite(((i16::from_be_bytes(b) as f64 * bscale + bzero) / range) as f32);
+            if n >= 1 << 18 {
+                // a table of the 65536 possible values instead of a division per pixel
+                let table: Vec<f32> = (0..=u16::MAX).map(|v| value(v.to_be_bytes())).collect();
+                let table: &[f32; 65536] = table.as_slice().try_into().unwrap();
+                data.extend(raw.chunks_exact(2).map(|c| table[u16::from_be_bytes([c[0], c[1]]) as usize]))
+            } else {
+                data.extend(raw.chunks_exact(2).map(|c| value([c[0], c[1]])))
+            }
         }
         32 => {
             let range = if (bzero - 2147483648.0).abs() < 1.0 { 4294967295.0 } else { 2147483647.0 };
-            data.extend(raw.chunks_exact(4).map(|c| ((i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) / range) as f32))
+            data.extend(raw.chunks_exact(4).map(|c| finite(((i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) / range) as f32)))
         }
-        -32 => data.extend(raw.chunks_exact(4).map(|c| (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) as f32)),
-        -64 => data.extend(raw.chunks_exact(8).map(|c| (f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32)),
+        -32 => data.extend(raw.chunks_exact(4).map(|c| finite((f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 * bscale + bzero) as f32))),
+        -64 => data.extend(raw.chunks_exact(8).map(|c| finite((f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bscale + bzero) as f32))),
         _ => return Err(crate::trf!("未対応のBITPIX: {}", "Unsupported BITPIX: {}", bitpix)),
     }
     if bitpix < 0 {
         // Float data: if it looks like 0..65535 ADU, rescale.
         let mut mx = 0f32;
         for &v in data.iter().step_by(97) {
-            if v.is_finite() && v > mx {
+            if v > mx {
                 mx = v;
             }
         }
@@ -359,11 +365,6 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
             for v in data.iter_mut() {
                 *v /= s;
             }
-        }
-    }
-    for v in data.iter_mut() {
-        if !v.is_finite() {
-            *v = 0.0;
         }
     }
     Ok(FitsImage { header, w, h, planes, data })

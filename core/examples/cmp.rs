@@ -86,6 +86,7 @@ fn main() {
                     gain: g,
                     w: f.w,
                     h: f.h,
+                    planes: f.planes,
                     group: v[i].group,
                     weight: ((rf.noise / (f.noise * g).max(1e-9)).powi(2)).clamp(0.02, 500.0),
                     level: [[0.0; 7]; 3],

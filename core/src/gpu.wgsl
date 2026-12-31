@@ -123,9 +123,10 @@ fn masked(fx: f32, fy: f32) -> bool {
 fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let iw = pu(2u);
     let ih = pu(3u);
-    if (id.x >= iw || id.y >= ih) { return; }
-    let x = id.x;
-    let y = id.y;
+    // the dispatch covers only the part this strip reads: P[93], P[92] = its corner
+    let x = id.x + pu(93u);
+    let y = id.y + pu(92u);
+    if (x >= iw || y >= ih) { return; }
     let n = iw * ih;
     let fw = pu(73u);
     let fh = pu(74u);
@@ -136,8 +137,10 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let msk = masked(fx, fy);
     if (P[76] < -0.5) {
         // already colour (or mono): normalise each plane
+        // (as many planes as the result has: `sample` reads no more)
         let sp = pu(5u);
-        for (var c = 0u; c < 3u; c = c + 1u) {
+        let planes = pu(4u);
+        for (var c = 0u; c < planes; c = c + 1u) {
             let p = min(c, sp - 1u);
             var v = normalize(c, RAW[p * n + y * iw + x], fx, fy);
             if (msk) { v = MASKED; }

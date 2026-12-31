@@ -38,6 +38,10 @@ struct FrameEntry {
     tw: usize,
     th: usize,
     tex: Option<TextureHandle>,
+    /// `tex` is still to be made from `thumb` (when the thumbnail comes into view)
+    restretch: bool,
+    /// mid-exposure time (`frame_time` of `info`)
+    time: Option<f64>,
     align: Option<AlignResult>,
     verdict: Verdict,
     manual: Manual,
@@ -291,10 +295,18 @@ fn stack_job_frames(
 }
 
 /// Screen preview of a stack result: downsampled to <= 4096 px, auto-stretched, RGBA8.
-fn stack_preview(res: &StackResult) -> (Vec<u8>, usize, usize) {
+fn stack_preview(res: &StackResult) -> Pic {
     let (d, dw, dh) = stretch::downsample(&res.data, res.w, res.h, res.planes, 4096);
     let stf = stretch::auto_stf(&d, dw * dh, res.planes, false, 0.22);
-    (stretch::to_rgba8(&d, dw, dh, res.planes, &stf), dw, dh)
+    pic(&stretch::to_rgba8(&d, dw, dh, res.planes, &stf), dw, dh)
+}
+
+/// A picture ready for the screen, made in the worker threads: the texture, the reduced copy and the
+/// app share it (tens of MB) instead of copying it on the UI thread.
+type Pic = Arc<egui::ColorImage>;
+
+fn pic(rgba: &[u8], w: usize, h: usize) -> Pic {
+    Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba))
 }
 
 enum Msg {
@@ -313,22 +325,19 @@ enum Msg {
     ),
     /// background re-evaluation finished (request number, verdicts)
     Evaluated(u64, Vec<Verdict>),
-    /// re-stretched thumbnails (request number, frame index and image)
-    Thumbs(u64, Vec<(usize, egui::ColorImage)>),
-    /// result + preview (RGBA, w, h), both prepared in the worker
-    StackDone(Box<Result<(StackResult, Vec<u8>, usize, usize), String>>),
+    /// result + preview, both prepared in the worker
+    StackDone(Box<Result<(StackResult, Pic), String>>),
     /// strictness comparison: the verdicts of the five choices (None: cancelled)
     CompareVerdicts(Option<Vec<Vec<Verdict>>>),
     /// strictness comparison finished
     CompareDone(Box<Result<compare_ui::CmpOut, String>>),
-    Preview(usize, PathBuf, Vec<u8>, usize, usize),
-    /// live view: the frame being added / the image so far (RGBA, w, h, label)
+    Preview(usize, PathBuf, Pic),
+    /// live view: the frame being added / the image so far, with a label
     LiveFrame(PathBuf),
-    LiveImage(Vec<u8>, usize, usize, String),
+    LiveImage(Pic, String),
     Saved(Result<String, String>),
     /// something done in the background, for the status line
     Note(String),
-    /// plate solving before a save is over: the file to write, the solution or why there is none
     /// the alignment on its way is on the star catalogue: reference frame -> sky, the catalogue
     /// (None: it could not be used), and a line on how it went
     Sky(Option<Arc<(fitstack_core::wcs::Wcs, Vec<fitstack_core::wcs::CatStar>)>>, String),
@@ -336,7 +345,8 @@ enum Msg {
     SearchProgress(usize, usize),
     Found(Vec<FoundFits>),
     CometMark(usize, PathBuf, Option<(f64, f64)>, (f64, f64)),
-    CometDone(Result<[StackResult; 2], String>),
+    /// both results and their previews
+    CometDone(Result<([StackResult; 2], [Pic; 2]), String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -447,8 +457,8 @@ struct ImageView {
     clicked: Option<(f64, f64)>,
     /// circles to draw: (x, y, radius px full-res, colour)
     marks: Vec<(f64, f64, f32, Color32)>,
-    /// RGBA behind `tex`, kept to make the reduced texture below
-    src: Vec<u8>,
+    /// the picture behind `tex`, kept to make the reduced texture below
+    src: Pic,
     /// area-averaged copy at the size shown on screen (used when the image is reduced).
     /// Bilinear sampling of a larger texture lets the noise strength beat with the
     /// screen grid, which shows up as a faint lattice on noisy frames.
@@ -474,7 +484,7 @@ impl ImageView {
             drag_mask: 0,
             clicked: None,
             marks: Vec::new(),
-            src: Vec::new(),
+            src: Arc::default(),
             disp: None,
             zoom_t: 0.0,
             resets: 0,
@@ -483,13 +493,13 @@ impl ImageView {
     fn clear(&mut self) {
         self.tex = None;
         self.disp = None;
-        self.src = Vec::new();
+        self.src = Arc::default();
     }
     /// Texture to draw at `scale` (points per texel): when reduced on screen, an
     /// area-averaged copy at the screen size, otherwise the texture itself.
     fn display_texture(&mut self, ui: &egui::Ui, full: egui::TextureId, scale: f32) -> egui::TextureId {
         let sp = scale * ui.ctx().pixels_per_point(); // screen pixels per texel
-        if sp >= 1.0 || self.src.len() != self.w * self.h * 4 {
+        if sp >= 1.0 || self.src.pixels.len() != self.w * self.h {
             return full;
         }
         let ow = ((self.w as f32 * sp).round() as usize).max(1);
@@ -506,7 +516,7 @@ impl ImageView {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
             return self.disp.as_ref().map_or(full, |d| d.0.id());
         }
-        let px = area_resample(&self.src, self.w, self.h, ow, oh);
+        let px = area_resample(self.src.as_raw(), self.w, self.h, ow, oh);
         let img = egui::ColorImage::from_rgba_unmultiplied([ow, oh], &px);
         let t = ui.ctx().load_texture("view_reduced", img, egui::TextureOptions::LINEAR);
         let id = t.id();
@@ -517,14 +527,16 @@ impl ImageView {
         &mut self,
         ctx: &egui::Context,
         name: &str,
-        rgba: &[u8],
-        w: usize,
-        h: usize,
+        img: Pic,
         reset: bool,
     ) {
-        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
-        self.tex = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR));
-        self.src = rgba.to_vec();
+        let [w, h] = img.size;
+        match &mut self.tex {
+            // (the texture in place: a live view comes every second)
+            Some(t) => t.set(img.clone(), egui::TextureOptions::LINEAR),
+            None => self.tex = Some(ctx.load_texture(name, img.clone(), egui::TextureOptions::LINEAR)),
+        }
+        self.src = img;
         self.disp = None;
         if reset || self.w != w || self.h != h {
             self.zoom = 1.0;
@@ -768,6 +780,16 @@ impl ImageView {
     }
 }
 
+/// The alignment the frames carry: what it was made with and where it put them on the sky.
+#[derive(Clone)]
+struct AlignedAs {
+    reference: usize,
+    mosaic: bool,
+    used: Vec<bool>,
+    sky: Option<Arc<(fitstack_core::wcs::Wcs, Vec<fitstack_core::wcs::CatStar>)>>,
+    sky_note: Option<String>,
+}
+
 struct App {
     folder_text: String,
     /// files to open once the analysis/alignment being cancelled has stopped
@@ -796,6 +818,9 @@ struct App {
     /// needs no network), the alignment just done was for the stack, and how the matching went
     sky_next: bool,
     stack_aligned: bool,
+    /// how the frames were aligned. None: they are not, or it was cancelled (then the next stack
+    /// aligns first)
+    aligned_as: Option<AlignedAs>,
     sky_note: Option<String>,
     /// nights switched during a job: align again after it
     night_switched: bool,
@@ -848,7 +873,6 @@ struct App {
     eval_running: bool,
     eval_dirty: bool,
     /// thumbnail re-stretch request number (results of older requests are dropped)
-    thumbs_gen: u64,
     /// for workers started from code without a context at hand (repaint when done)
     ctx: egui::Context,
     /// keep analysis results on disk (re-opening a folder skips the analysis)
@@ -905,6 +929,9 @@ struct App {
     comet_mode: bool,
     comet_marks: std::collections::BTreeMap<usize, (f64, f64)>,
     comet_results: Option<[Arc<StackResult>; 2]>,
+    /// their previews, and the preview of `stack`
+    comet_pics: Option<[Pic; 2]>,
+    stack_pic: Option<Pic>,
     comet_view: usize,
     /// requests to the single preview worker (holding an arrow key must not start a thread and a
     /// full-resolution read per key repeat; the worker always takes the newest request)
@@ -1143,11 +1170,21 @@ fn area_resample(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8
     }
     let tx = taps(w, ow);
     let ty = taps(h, oh);
-    // single-threaded on purpose: this runs on the UI thread, and the shared thread pool may be
-    // busy with a CPU stack, which left the window waiting a second at a time for its turn
+    // on threads of its own: this runs on the UI thread, and the shared thread pool may be busy with
+    // a CPU stack, which left the window waiting a second at a time for its turn
+    fn rows<T: Send>(v: &mut [T], len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let per = (v.len() / len.max(1)).div_ceil(n).max(1);
+        std::thread::scope(|s| {
+            for (k, part) in v.chunks_mut(per * len.max(1)).enumerate() {
+                let f = &f;
+                s.spawn(move || part.chunks_mut(len.max(1)).enumerate().for_each(|(i, row)| f(k * per + i, row)));
+            }
+        });
+    }
     // horizontal pass
     let mut mid = vec![0f32; ow * h * 4];
-    mid.chunks_mut(ow * 4).enumerate().for_each(|(y, row)| {
+    rows(&mut mid, ow * 4, |y, row| {
         let s = &src[y * w * 4..(y + 1) * w * 4];
         for (ox, t) in tx.iter().enumerate() {
             let mut acc = [0f32; 4];
@@ -1161,7 +1198,7 @@ fn area_resample(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8
     });
     // vertical pass
     let mut out = vec![0u8; ow * oh * 4];
-    out.chunks_mut(ow * 4).enumerate().for_each(|(oy, row)| {
+    rows(&mut out, ow * 4, |oy, row| {
         for (x, o) in row.iter_mut().enumerate() {
             let mut acc = 0f32;
             for &(i, wgt) in &ty[oy] {
@@ -1329,6 +1366,7 @@ impl App {
             stack_after_align: false,
             sky_next: false,
             stack_aligned: false,
+            aligned_as: None,
             sky_note: None,
             night_switched: false,
             away_since: None,
@@ -1371,7 +1409,6 @@ impl App {
             eval_gen: 0,
             eval_running: false,
             eval_dirty: false,
-            thumbs_gen: 0,
             ctx: cc.egui_ctx.clone(),
             use_cache: true,
             save_name: String::new(),
@@ -1409,6 +1446,8 @@ impl App {
             comet_mode: false,
             comet_marks: Default::default(),
             comet_results: None,
+            comet_pics: None,
+            stack_pic: None,
             comet_view: 1,
             preview_tx: None,
             settings_checked: std::time::Instant::now(),
@@ -1746,8 +1785,9 @@ impl App {
         };
         self.comet_view = which;
         let res = rs[which].clone();
-        let (rgba, dw, dh) = stack_preview(&res);
-        self.stack_view.set(ctx, "stack", &rgba, dw, dh, false);
+        let img = self.comet_pics.as_ref().map_or_else(|| stack_preview(&res), |p| p[which].clone());
+        self.stack_view.set(ctx, "stack", img.clone(), false);
+        self.stack_pic = Some(img);
         self.stack_view.full_w = res.w;
         self.stack_view.full_h = res.h;
         if self.stack_view.crop.is_none() {
@@ -1853,6 +1893,8 @@ impl App {
                 tw: 0,
                 th: 0,
                 tex: None,
+                restretch: false,
+                time: None,
                 align: None,
                 verdict: Verdict::default(),
                 manual: Manual::Auto,
@@ -1865,6 +1907,7 @@ impl App {
         }
         self.append_mode = true;
         self.cache_hits = 0;
+        self.aligned_as = None;
         self.stack = None;
         self.stack_view.clear();
         self.analyzed = start;
@@ -1911,8 +1954,7 @@ impl App {
         }
         // files of other folders kept in RAM are let go
         fitstack_core::fits::retain_file_cache(&paths);
-        // verdicts and thumbnails still being worked out belong to the old set
-        self.thumbs_gen += 1;
+        // verdicts still being worked out belong to the old set
         self.eval_gen += 1;
         self.eval_running = false;
         self.eval_dirty = false;
@@ -1930,6 +1972,8 @@ impl App {
                 tw: 0,
                 th: 0,
                 tex: None,
+                restretch: false,
+                time: None,
                 align: None,
                 verdict: Verdict::default(),
                 manual: Manual::Auto,
@@ -1942,12 +1986,15 @@ impl App {
             .collect();
         self.ref_idx = None;
         self.ref_manual = false;
+        self.aligned_as = None;
         self.stack_after_align = false;
         self.night_switched = false;
         self.selected = None;
         self.thumb_stf = None;
         self.comet_marks.clear();
         self.comet_results = None;
+        self.comet_pics = None;
+        self.stack_pic = None;
         self.stack = None;
         self.cmp = None;
         self.cmp_rect = None;
@@ -2009,23 +2056,30 @@ impl App {
                 let mut m = miss.into_iter();
                 paths.retain(|_| m.next().unwrap_or(true));
             }
-            // limit parallelism by frame size (memory)
-            // the largest file decides (subs mixed with stacked RGB or drizzle results); the
-            // headers are small, reading them all is quick
-            let px = paths
-                .iter()
-                .filter_map(|p| fits::read_header(&p.1).ok())
-                .map(|(h, _)| {
-                    let planes = if h.get_i64("NAXIS").unwrap_or(2) >= 3 { h.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
-                    (h.get_i64("NAXIS1").unwrap_or(1).max(1) * h.get_i64("NAXIS2").unwrap_or(1).max(1) * planes.clamp(1, 4)) as usize
-                })
-                .max()
-                .unwrap_or(4_000_000);
-            let per = px * 4 * 4; // bytes per frame in flight (approx)
+            // limit parallelism by frame size (memory). Subs mixed with stacked or drizzle results:
+            // the large files on their own afterwards, with fewer threads, so that one of them does
+            // not slow the whole folder down. The size of a small file says enough (16 bits per
+            // value; an 8-bit or a float file is counted a little wrong); large ones by their header
             let cores = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let nthreads = (6_000_000_000usize / per.max(1)).clamp(1, cores);
+            let threads = |p: &PathBuf| {
+                let len = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+                let px = if len < 100_000_000 {
+                    len / 2
+                } else {
+                    fits::read_header(p).map_or(len / 2, |(h, _)| {
+                        let planes = if h.get_i64("NAXIS").unwrap_or(2) >= 3 { h.get_i64("NAXIS3").unwrap_or(1) } else { 1 };
+                        (h.get_i64("NAXIS1").unwrap_or(1).max(1) * h.get_i64("NAXIS2").unwrap_or(1).max(1) * planes.clamp(1, 4)) as usize
+                    })
+                };
+                // bytes per frame in flight (approx)
+                (6_000_000_000usize / (px * 4 * 4).max(1)).clamp(1, cores)
+            };
+            let mut by_threads: std::collections::BTreeMap<usize, Vec<(usize, PathBuf)>> = Default::default();
+            for (i, p) in paths {
+                by_threads.entry(threads(&p)).or_default().push((i, p));
+            }
             let one = |i: usize, p: &PathBuf| {
                 if cancel.load(Ordering::Relaxed) {
                     return;
@@ -2037,12 +2091,14 @@ impl App {
                 let _ = tx.send(Msg::Analyzed(i, Box::new(r), false));
                 ctx.request_repaint();
             };
-            match rayon::ThreadPoolBuilder::new().num_threads(nthreads).build() {
-                Ok(pool) => pool.install(|| paths.par_iter().for_each(|(i, p)| one(*i, p))),
-                Err(e) => {
-                    // no threads to be had: one frame at a time rather than stopping the app
-                    fitstack_core::gpu::log(&format!("analysis thread pool failed ({e}), analysing one frame at a time"));
-                    paths.iter().for_each(|(i, p)| one(*i, p));
+            for (nthreads, paths) in by_threads.iter().rev() {
+                match rayon::ThreadPoolBuilder::new().num_threads(*nthreads).build() {
+                    Ok(pool) => pool.install(|| paths.par_iter().for_each(|(i, p)| one(*i, p))),
+                    Err(e) => {
+                        // no threads to be had: one frame at a time rather than stopping the app
+                        fitstack_core::gpu::log(&format!("analysis thread pool failed ({e}), analysing one frame at a time"));
+                        paths.iter().for_each(|(i, p)| one(*i, p));
+                    }
                 }
             }
             if let Some(c) = &cache {
@@ -2287,43 +2343,11 @@ impl App {
                 (k, stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22))
             })
             .collect();
-        // the images themselves in the background: about 0.5 s for 1085 thumbnails on the UI
-        // thread (2 cores); the current ones stay until the new ones arrive
-        let indiv = self.individual_stretch;
-        let jobs: Vec<(usize, Arc<Vec<f32>>, usize, usize, stretch::Stf)> = self
-            .frames
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !f.thumb.is_empty())
-            .map(|(i, f)| {
-                let own = f
-                    .info
-                    .as_ref()
-                    .and_then(|x| self.filter_stf.get(&x.filter).copied())
-                    .unwrap_or(stf);
-                (i, f.thumb.clone(), f.tw, f.th, own)
-            })
-            .collect();
-        self.thumbs_gen += 1;
-        let gen = self.thumbs_gen;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let imgs: Vec<(usize, egui::ColorImage)> = jobs
-                .par_iter()
-                .map(|(i, t, w, h, own)| {
-                    let stf = if indiv {
-                        stretch::auto_stf(t, w * h, 3, false, 0.22)
-                    } else {
-                        *own
-                    };
-                    let rgba = stretch::to_rgba8(t, *w, *h, 3, &stf);
-                    (*i, egui::ColorImage::from_rgba_unmultiplied([*w, *h], &rgba))
-                })
-                .collect();
-            let _ = tx.send(Msg::Thumbs(gen, imgs));
-            ctx.request_repaint();
-        });
+        // the images themselves when they come into view (the old ones stay until then)
+        for f in &mut self.frames {
+            f.restretch = !f.thumb.is_empty();
+        }
+        ctx.request_repaint();
     }
 
     fn set_reference(&mut self, i: usize, ctx: &egui::Context) {
@@ -2458,7 +2482,7 @@ impl App {
                         } else {
                             trf!("途中経過  {}/{}枚", "In progress  {}/{} frames", done, total)
                         };
-                        Msg::LiveImage(rgba, w, h, label)
+                        Msg::LiveImage(pic(&rgba, w, h), label)
                     }
                 };
                 let _ = tx.lock().unwrap().send(msg);
@@ -2473,8 +2497,8 @@ impl App {
             let which = self.comet_view;
             self.show_comet_result(which, ctx);
         } else if let Some(res) = self.stack.clone() {
-            let (rgba, dw, dh) = stack_preview(&res);
-            self.stack_view.set(ctx, "stack", &rgba, dw, dh, true);
+            let img = self.stack_pic.clone().unwrap_or_else(|| stack_preview(&res));
+            self.stack_view.set(ctx, "stack", img, true);
             self.stack_view.full_w = res.w;
             self.stack_view.full_h = res.h;
             self.stack_view.crop = Some(self.crop_for(&res));
@@ -2515,7 +2539,7 @@ impl App {
                         .stf
                         .unwrap_or_else(|| stretch::auto_stf(&d, dw * dh, planes, false, 0.22));
                     let rgba = stretch::to_rgba8(&d, dw, dh, planes, &stf);
-                    let _ = tx.send(Msg::Preview(job.i, job.path, rgba, dw, dh));
+                    let _ = tx.send(Msg::Preview(job.i, job.path, pic(&rgba, dw, dh)));
                     ctx.request_repaint();
                 }
             });
@@ -2568,6 +2592,7 @@ impl App {
                     gain: self.frame_gain(f),
                     w: info.w,
                     h: info.h,
+                    planes: info.planes,
                     group: f.verdict.group,
                     weight: self.frame_weight(f),
                     level: [[0.0; 7]; 3],
@@ -2634,7 +2659,9 @@ impl App {
                 return;
             }
             self.sky_next = want;
-            if want != self.sky.is_some() && self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) {
+            // (or the last alignment was cancelled and holds only a part of the frames)
+            let redo = want != self.sky.is_some() || self.aligned_as.is_none();
+            if redo && self.ref_idx.is_some() && self.frames.iter().any(|f| f.included()) {
                 self.stack_after_align = true;
                 self.start_align(ctx);
                 return;
@@ -2813,7 +2840,7 @@ impl App {
         if let Some(cometf) = comet {
             set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
             std::thread::spawn(move || {
-                let r = (|| -> Result<[StackResult; 2], String> {
+                let r = (|| -> Result<([StackResult; 2], [Pic; 2]), String> {
                     let s1 = stack(
                         &frames,
                         &opts,
@@ -2842,7 +2869,9 @@ impl App {
                     if neutral {
                         fitstack_core::pipeline::neutralize_comet(&mut out);
                     }
-                    Ok(out)
+                    // the previews here, not on the UI thread at every change of the tab
+                    let pics = [stack_preview(&out[0]), stack_preview(&out[1])];
+                    Ok((out, pics))
                 })();
                 let _ = tx.send(Msg::CometDone(r));
                 ctx.request_repaint();
@@ -2865,8 +2894,8 @@ impl App {
             let res = run_stack_job(job, opts, do_levels, neutral, &send, &cancel);
             // the preview is made here, not on the UI thread
             let res = res.map(|r| {
-                let (rgba, dw, dh) = stack_preview(&r);
-                (r, rgba, dw, dh)
+                let p = stack_preview(&r);
+                (r, p)
             });
             let _ = tx.send(Msg::StackDone(Box::new(res)));
             ctx.request_repaint();
@@ -3309,16 +3338,6 @@ impl App {
                     self.status = s;
                 }
                 Msg::CompareVerdicts(v) => self.compare_verdicts(ctx, v),
-                Msg::Thumbs(gen, imgs) => {
-                    // older requests (another reference, a new folder) are dropped
-                    if gen == self.thumbs_gen {
-                        for (i, img) in imgs {
-                            if let Some(f) = self.frames.get_mut(i) {
-                                f.tex = Some(ctx.load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
-                            }
-                        }
-                    }
-                }
                 Msg::Evaluated(gen, v) => {
                     // an older request (superseded by an alignment or a new folder) is dropped
                     if gen == self.eval_gen {
@@ -3346,29 +3365,14 @@ impl App {
                             f.thumb = Arc::new(std::mem::take(&mut info.thumb));
                             f.tw = info.tw;
                             f.th = info.th;
+                            f.time = fitstack_core::pipeline::frame_time(&info);
                             f.info = Some(Arc::new(info));
-                            if let Some(stf) = &self.thumb_stf {
-                                let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, stf);
-                                let img =
-                                    egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
-                                f.tex = Some(ctx.load_texture(
-                                    format!("thumb{i}"),
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            } else {
+                            if self.thumb_stf.is_none() {
                                 // provisional stretch from this frame until reference is chosen
-                                let stf = stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22);
-                                self.thumb_stf = Some(stf);
-                                let rgba = stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf);
-                                let img =
-                                    egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &rgba);
-                                f.tex = Some(ctx.load_texture(
-                                    format!("thumb{i}"),
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                ));
+                                self.thumb_stf = Some(stretch::auto_stf(&f.thumb, f.tw * f.th, 3, true, 0.22));
                             }
+                            // stretched when it comes into view
+                            f.restretch = true;
                         }
                         Err(e) => f.err = Some(e),
                     }
@@ -3529,12 +3533,29 @@ impl App {
                 Msg::Aligned(res, dists, dinfo, verdicts, cfa_fix) => {
                     for (i, nf, _) in cfa_fix {
                         if let Some(f) = self.frames.get_mut(i) {
+                            f.time = fitstack_core::pipeline::frame_time(&nf);
                             f.info = Some(Arc::new(nf));
                         }
                     }
                     self.job = Job::None;
                     if self.open_pending(ctx) {
                         continue;
+                    }
+                    // cancelled on the way to a stack (while the catalogue was fetched or matched):
+                    // the frames keep the alignment they had. It was replaced by the part that was
+                    // done, and the next stack took those few frames without a word
+                    if self.cancel.load(Ordering::Relaxed) && self.stack_after_align {
+                        if let Some(a) = self.aligned_as.clone() {
+                            if Some(a.reference) == self.ref_idx && a.mosaic == self.mosaic {
+                                self.stack_after_align = false;
+                                self.align_used = a.used;
+                                self.sky = a.sky;
+                                self.sky_note = a.sky_note;
+                                self.status = tr("スタックを中止しました（位置合わせは元のままです）", "Stacking cancelled (the alignment is as it was)").into();
+                                self.progress = 1.0;
+                                continue;
+                            }
+                        }
                     }
                     for ((f, a), d) in self.frames.iter_mut().zip(res).zip(dists) {
                         f.align = a;
@@ -3549,6 +3570,13 @@ impl App {
                     // cancelled: frames not reached are None - they are not "far away", so the
                     // automatic mosaic decision must not run on a partial result
                     let cancelled = self.cancel.load(Ordering::Relaxed);
+                    self.aligned_as = self.ref_idx.filter(|_| !cancelled).map(|reference| AlignedAs {
+                        reference,
+                        mosaic: self.mosaic,
+                        used: self.align_used.clone(),
+                        sky: self.sky.clone(),
+                        sky_note: self.sky_note.clone(),
+                    });
                     if !self.mosaic && !self.mosaic_auto_checked && !cancelled {
                         self.mosaic_auto_checked = true;
                         let valid: Vec<&FrameEntry> =
@@ -3576,9 +3604,11 @@ impl App {
                     self.apply_verdicts(verdicts);
                     if cancelled {
                         self.stack_after_align = false;
+                        self.sky = None;
+                        self.sky_note = None;
                         self.status = tr(
-                            "位置合わせを中止しました（未処理のフレームは位置合わせ失敗の扱い）",
-                            "Alignment cancelled (frames not reached count as not aligned)",
+                            "位置合わせを中止しました（次のスタックの前に位置合わせし直します）",
+                            "Alignment cancelled (done again before the next stack)",
                         )
                         .into();
                         self.progress = 1.0;
@@ -3606,6 +3636,9 @@ impl App {
                             self.align_used[i] = now[i];
                         }
                     }
+                    if let Some(a) = &mut self.aligned_as {
+                        a.used = self.align_used.clone();
+                    }
                     if std::mem::take(&mut self.stack_after_align) {
                         self.stack_aligned = true;
                         self.start_stack(ctx);
@@ -3620,8 +3653,10 @@ impl App {
                     self.progress = 1.0;
                     let had_live = self.live_label.take().is_some();
                     match *r {
-                        Ok((res, rgba, dw, dh)) => {
-                            self.stack_view.set(ctx, "stack", &rgba, dw, dh, false);
+                        Ok((res, img)) => {
+                            self.stack_view.set(ctx, "stack", img.clone(), false);
+                            self.stack_pic = Some(img);
+                            self.comet_pics = None;
                             self.stack_view.full_w = res.w;
                             self.stack_view.full_h = res.h;
                             self.stack_view.crop = Some(self.crop_for(&res));
@@ -3679,10 +3714,11 @@ impl App {
                         }
                     }
                 }
-                Msg::LiveImage(rgba, w, h, label) => {
+                Msg::LiveImage(img, label) => {
                     if self.job == Job::Stack {
                         let first = self.live_label.is_none();
-                        self.stack_view.set(ctx, "stack_live", &rgba, w, h, first);
+                        let [w, h] = img.size;
+                        self.stack_view.set(ctx, "stack_live", img, first);
                         self.stack_view.full_w = w;
                         self.stack_view.full_h = h;
                         self.stack_view.crop = None;
@@ -3692,12 +3728,12 @@ impl App {
                         }
                     }
                 }
-                Msg::Preview(i, path, rgba, w, h) => {
+                Msg::Preview(i, path, img) => {
                     // ignore previews of a folder that has been replaced meanwhile
                     if self.selected == Some(i)
                         && self.frames.get(i).map(|f| f.path == path).unwrap_or(false)
                     {
-                        self.frame_view.set(ctx, "frame", &rgba, w, h, false);
+                        self.frame_view.set(ctx, "frame", img, false);
                         if let Some(info) = self.frames[i].info.as_ref() {
                             self.frame_view.full_w = info.w;
                             self.frame_view.full_h = info.h;
@@ -3735,8 +3771,9 @@ impl App {
                     self.progress = 1.0;
                     let had_live = self.live_label.take().is_some();
                     match r {
-                        Ok([a, b]) => {
+                        Ok(([a, b], pics)) => {
                             self.comet_results = Some([Arc::new(a), Arc::new(b)]);
+                            self.comet_pics = Some(pics);
                             self.wcs = None;
                             self.stack_view.crop = None;
                             let which = self.comet_view;
@@ -4115,19 +4152,15 @@ impl App {
     /// Notice when the adopted frames were taken through different filters (e.g. IRCUT + LP).
     fn mixed_filter_note(&self) -> Option<String> {
         let rf = self.ref_idx.and_then(|r| self.frames[r].info.as_ref())?;
-        let mut fs: Vec<String> = self
-            .frames
-            .iter()
-            .filter(|f| f.included())
-            .filter_map(|f| f.info.as_ref())
-            .map(|i| {
-                i.filter
-                    .clone()
-                    .unwrap_or_else(|| tr("なし", "none").into())
-            })
-            .collect();
+        // (at every repaint: nothing copied)
+        let mut fs: Vec<&str> = Vec::new();
+        for i in self.frames.iter().filter(|f| f.included()).filter_map(|f| f.info.as_ref()) {
+            let k = i.filter.as_deref().unwrap_or(tr("なし", "none"));
+            if !fs.contains(&k) {
+                fs.push(k);
+            }
+        }
         fs.sort();
-        fs.dedup();
         if fs.len() < 2 {
             return None;
         }
@@ -4146,12 +4179,7 @@ impl App {
             .frames
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| {
-                f.info
-                    .as_deref()
-                    .and_then(fitstack_core::pipeline::frame_time)
-                    .map(|t| (t, i))
-            })
+            .filter_map(|(i, f)| f.time.map(|t| (t, i)))
             .collect();
         ts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut out: Vec<Night> = Vec::new();
@@ -4527,7 +4555,7 @@ impl App {
                 if before != self.distortion_on && self.ref_idx.is_some() {
                     self.start_align(&ctx);
                 }
-                ui.checkbox(&mut self.low_memory, tr("省メモリ（大きいキャンバスを帯に分けて処理、約2.5GB）", "Low memory (large canvases in strips, about 2.5 GB)"))
+                ui.checkbox(&mut self.low_memory, tr("CPU処理の省メモリ（大きいキャンバスを帯に分け、作業用のメモリを約2.5GBに）", "Low memory on the CPU (large canvases in strips, about 2.5 GB of working memory)"))
                     .on_hover_text(tr("OFF: キャンバス全体を一度に処理（速いがモザイクでは数GB〜十数GB使用）", "OFF: whole canvas at once (faster, but mosaics can use several GB to over 10 GB)"));
                 let gname = match self.gpu_name.get() {
                     None => tr("確認中…", "checking…").to_string(),
@@ -4901,9 +4929,10 @@ impl App {
             .show(ui, |ui| {
                 let avail = ui.available_width();
                 self.thumb_cols = (((avail + 6.0) / (ts + 6.0)).floor() as usize).max(1);
+                let (shared, indiv) = (self.thumb_stf, self.individual_stretch);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for (i, f) in self.frames.iter().enumerate() {
+                    for (i, f) in self.frames.iter_mut().enumerate() {
                         if self.show_only_rejected
                             && (f.included() || (f.info.is_none() && f.err.is_none()))
                         {
@@ -4918,7 +4947,29 @@ impl App {
                             if self.scroll_to_sel && self.selected == Some(i) {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                             }
+                            // three screens away: its texture is let go (a thousand frames scrolled
+                            // through held 200 MB of VRAM)
+                            let view = ui.clip_rect();
+                            if f.tex.is_some() && !rect.intersects(view.expand2(Vec2::new(0.0, 3.0 * view.height()))) {
+                                f.tex = None;
+                                f.restretch = true;
+                            }
                             continue;
+                        }
+                        // its texture now, not for all the frames of the folder (a thousand of them
+                        // at once held the window up)
+                        if f.restretch && !f.thumb.is_empty() {
+                            let stf = if indiv {
+                                Some(stretch::auto_stf(&f.thumb, f.tw * f.th, 3, false, 0.22))
+                            } else {
+                                // its filter's own, else the shared one
+                                f.info.as_ref().and_then(|x| self.filter_stf.get(&x.filter).copied()).or(shared)
+                            };
+                            if let Some(stf) = stf {
+                                f.restretch = false;
+                                let img = egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf));
+                                f.tex = Some(ui.ctx().load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
+                            }
                         }
                         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                         let painter = &painter;
@@ -4932,8 +4983,6 @@ impl App {
                             let tint = if inc
                                 || f.align.is_none() && f.info.is_some() && self.job != Job::None
                             {
-                                Color32::WHITE
-                            } else if inc {
                                 Color32::WHITE
                             } else {
                                 Color32::from_gray(110)
@@ -5743,7 +5792,7 @@ impl eframe::App for App {
             } else {
                 dropped
             };
-            self.open_paths(paths, &ctx);
+            self.request_open(paths, &ctx);
         }
         egui::Panel::top("top")
             .frame(

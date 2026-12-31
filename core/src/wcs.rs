@@ -278,14 +278,38 @@ pub fn stack_stars(res: &StackResult) -> Result<Vec<Star>, String> {
 
 type P = (f64, f64);
 
+/// Hash for grid cells (two i32 or i64; for nothing else, other keys would collide a lot): a multiply
+/// instead of the standard library's keyed hash, which took most of the time of a match.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CellHash(u64);
+
+impl std::hash::Hasher for CellHash {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.write_i32(x as i32);
+        }
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.write_i64(v as u32 as i64);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0 = (self.0.rotate_left(23) ^ v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type Cells = HashMap<(i32, i32), Vec<u32>, std::hash::BuildHasherDefault<CellHash>>;
+
 struct Grid {
     cell: f64,
-    map: HashMap<(i32, i32), Vec<u32>>,
+    map: Cells,
 }
 
 impl Grid {
     fn new(p: &[P], cell: f64) -> Grid {
-        let mut map: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut map = Cells::default();
         for (i, q) in p.iter().enumerate() {
             map.entry(((q.0 / cell).floor() as i32, (q.1 / cell).floor() as i32)).or_default().push(i as u32);
         }
@@ -323,8 +347,12 @@ fn triangles(p: &[P], knn: usize, min_side: f64) -> Vec<Tri> {
     let mut out = Vec::new();
     for i in 0..p.len() {
         let mut nb: Vec<(f64, usize)> = (0..p.len()).filter(|&j| j != i).map(|j| (d(i, j), j)).filter(|x| x.0 >= min_side).collect();
+        // the nearest ones only, in order
+        if nb.len() > knn {
+            nb.select_nth_unstable_by(knn, |a, b| a.0.total_cmp(&b.0));
+            nb.truncate(knn);
+        }
         nb.sort_by(|a, b| a.0.total_cmp(&b.0));
-        nb.truncate(knn);
         for a in 0..nb.len() {
             for b in a + 1..nb.len() {
                 let mut id = [i, nb[a].1, nb[b].1];
@@ -439,7 +467,76 @@ pub fn solve_pairs(
     catalogue: &[CatStar],
     plain: bool,
 ) -> Result<(Wcs, Vec<(usize, usize)>), String> {
-    let cat = catalogue;
+    solve_in(stars, &Field::new((w, h), centre, scale, catalogue), plain)
+}
+
+/// The catalogue around a header position, made ready for matching a picture: the same for every
+/// frame with the same header position and size (all the frames of a target), so it is made once.
+pub struct Field {
+    dim: (usize, usize),
+    centre: P,
+    scale: f64,
+    /// the catalogue, brightest first, and the place of each in the list given
+    cat: Vec<CatStar>,
+    order: Vec<usize>,
+    /// on the tangent plane, in header pixels
+    cp: Vec<P>,
+    grid: Grid,
+    rmax: f64,
+    ratio: f64,
+    tol0: f64,
+    /// triangles of the brightest stars per round, sorted by their first side ratio, and that ratio
+    tri: [std::sync::OnceLock<(Vec<Tri>, Vec<f64>)>; ROUNDS.len()],
+}
+
+/// Rounds of a match: stars of the picture, neighbours of each.
+const ROUNDS: [(usize, usize); 4] = [(40, 8), (80, 8), (160, 8), (300, 7)];
+
+/// The catalogue on the tangent plane at `c`, in units of header pixels (only what is in front).
+fn project(cat: &[CatStar], c: P, scale: f64) -> Vec<P> {
+    cat.iter()
+        .map(|s| {
+            if crate::pipeline::ang_dist_deg(c, (s.ra, s.dec)) > 60.0 {
+                return (f64::MAX, f64::MAX);
+            }
+            let (x, y) = sky_to_plane(c, (s.ra, s.dec));
+            (x / scale, y / scale)
+        })
+        .collect()
+}
+
+impl Field {
+    pub fn new((w, h): (usize, usize), centre: P, scale: f64, catalogue: &[CatStar]) -> Field {
+        let mut order: Vec<usize> = (0..catalogue.len()).collect();
+        order.sort_by(|&a, &b| catalogue[a].mag.total_cmp(&catalogue[b].mag));
+        let cat: Vec<CatStar> = order.iter().map(|&i| catalogue[i]).collect();
+        let cp: Vec<P> = project(&cat, centre, scale).into_iter().filter(|p| p.0 < 1e8).collect();
+        // how much larger the catalogue's area is than the picture: as many times more stars are
+        // needed for the same depth
+        let rmax = cp.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max);
+        let ratio = (std::f64::consts::PI * rmax * rmax / (w * h) as f64).clamp(1.0, 60.0);
+        let tol0 = ((w as f64).hypot(h as f64) * 0.002).clamp(6.0, 20.0);
+        let grid = Grid::new(&cp, tol0);
+        Field { dim: (w, h), centre, scale, cat, order, cp, grid, rmax, ratio, tol0, tri: Default::default() }
+    }
+
+    fn triangles(&self, round: usize) -> &(Vec<Tri>, Vec<f64>) {
+        self.tri[round].get_or_init(|| {
+            let (ni, knn) = ROUNDS[round];
+            let diag = (self.dim.0 as f64).hypot(self.dim.1 as f64);
+            let nc = ((ni as f64 * self.ratio * 1.3) as usize).min(self.cp.len()).min(6000);
+            let mut t = triangles(&self.cp[..nc], knn, 0.0085 * diag.min(4000.0));
+            t.sort_by(|a, b| a.r[0].total_cmp(&b.r[0]));
+            let keys = t.iter().map(|t| t.r[0]).collect();
+            (t, keys)
+        })
+    }
+}
+
+/// `solve_pairs` in a field made ready.
+pub fn solve_in(stars: &[Star], field: &Field, plain: bool) -> Result<(Wcs, Vec<(usize, usize)>), String> {
+    let Field { dim: (w, h), centre, scale, cat, order, cp, grid, rmax, ratio, tol0, .. } = field;
+    let (w, h, centre, scale, rmax, ratio, tol0) = (*w, *h, *centre, *scale, *rmax, *ratio, *tol0);
     let few = || tr("星が足りません", "Too few stars").to_string();
     if stars.len() < 8 || cat.len() < 8 {
         return Err(few());
@@ -449,39 +546,14 @@ pub fn solve_pairs(
     }
     let mid = ((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0);
     let img: Vec<P> = stars.iter().map(|s| (s.x, s.y)).collect();
-    let mut order: Vec<usize> = (0..cat.len()).collect();
-    order.sort_by(|&a, &b| cat[a].mag.total_cmp(&cat[b].mag));
-    let cat: Vec<CatStar> = order.iter().map(|&i| catalogue[i]).collect();
-    // the catalogue on the tangent plane, in units of header pixels (only what is in front)
-    let project = |c: P| -> Vec<P> {
-        cat.iter()
-            .map(|s| {
-                if crate::pipeline::ang_dist_deg(c, (s.ra, s.dec)) > 60.0 {
-                    return (f64::MAX, f64::MAX);
-                }
-                let (x, y) = sky_to_plane(c, (s.ra, s.dec));
-                (x / scale, y / scale)
-            })
-            .collect()
-    };
-    let cp: Vec<P> = project(centre).into_iter().filter(|p| p.0 < 1e8).collect();
-    // how much larger the catalogue's area is than the picture: as many times more stars are needed
-    // for the same depth
-    let rmax = cp.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max);
-    let ratio = (std::f64::consts::PI * rmax * rmax / (w * h) as f64).clamp(1.0, 60.0);
     let diag = (w as f64).hypot(h as f64);
-    let tol0 = (diag * 0.002).clamp(6.0, 20.0);
-    let grid = Grid::new(&cp, tol0);
     let check: Vec<P> = img.iter().copied().take(150).collect();
     let chance0 = cp.len() as f64 / (std::f64::consts::PI * rmax * rmax).max(1.0) * std::f64::consts::PI * tol0 * tol0;
 
     let mut best: Option<([f64; 6], usize)> = None;
-    for (ni, knn) in [(40usize, 8usize), (80, 8), (160, 8), (300, 7)] {
-        let nc = ((ni as f64 * ratio * 1.3) as usize).min(cp.len()).min(6000);
+    for (round, (ni, knn)) in ROUNDS.into_iter().enumerate() {
         let ti = triangles(&img[..ni.min(img.len())], knn, 0.01 * diag.min(4000.0));
-        let mut tc = triangles(&cp[..nc], knn, 0.0085 * diag.min(4000.0));
-        tc.sort_by(|a, b| a.r[0].total_cmp(&b.r[0]));
-        let keys: Vec<f64> = tc.iter().map(|t| t.r[0]).collect();
+        let (tc, keys) = field.triangles(round);
         let eps = 0.006;
         for t in &ti {
             for c in &tc[keys.partition_point(|&k| k < t.r[0] - eps)..] {
@@ -502,10 +574,17 @@ pub fn solve_pairs(
                 let (m0, m1) = row(q[1].0 - q[0].0, q[2].0 - q[0].0);
                 let (m3, m4) = row(q[1].1 - q[0].1, q[2].1 - q[0].1);
                 let m = [m0, m1, q[0].0 - m0 * p[0].0 - m1 * p[0].1, m3, m4, q[0].1 - m3 * p[0].0 - m4 * p[0].1];
-                let hits = check
-                    .iter()
-                    .filter(|s| grid.nearest(&cp, (m[0] * s.0 + m[1] * s.1 + m[2], m[3] * s.0 + m[4] * s.1 + m[5]), tol0).is_some())
-                    .count();
+                // counted only as long as it can still beat the best so far
+                let need = best.map_or(0, |b| b.1 + 1);
+                let mut hits = 0;
+                for (k, s) in check.iter().enumerate() {
+                    if hits + (check.len() - k) < need {
+                        break;
+                    }
+                    if grid.nearest(cp, (m[0] * s.0 + m[1] * s.1 + m[2], m[3] * s.0 + m[4] * s.1 + m[5]), tol0).is_some() {
+                        hits += 1;
+                    }
+                }
                 if best.is_none_or(|b| hits > b.1) {
                     best = Some((m, hits));
                 }
@@ -523,9 +602,17 @@ pub fn solve_pairs(
     let s = diag / 2.0;
     // a star list much deeper than the other only adds chance pairs: same number per area
     let img_n = img.len().min((cat.len() as f64 / ratio * 1.5) as usize).max(40).min(img.len());
+    // from here on only the catalogue stars that can be in the picture (it is projected a dozen times)
+    let (order, cat) = {
+        let c = (m[0] * mid.0 + m[1] * mid.1 + m[2], m[3] * mid.0 + m[4] * mid.1 + m[5]);
+        let c = plane_to_sky(centre, (c.0 * scale, c.1 * scale));
+        let near = 1.3 * s * scale;
+        let keep: Vec<usize> = (0..cat.len()).filter(|&i| crate::pipeline::ang_dist_deg(c, (cat[i].ra, cat[i].dec)) <= near).collect();
+        (keep.iter().map(|&i| order[i]).collect::<Vec<usize>>(), keep.iter().map(|&i| cat[i]).collect::<Vec<CatStar>>())
+    };
     // pairs are (picture star, catalogue star)
     let pair_up = |tan: P, map: &Poly, tol: f64| -> (Vec<(usize, usize)>, usize) {
-        let cp = project(tan);
+        let cp = project(&cat, tan, scale);
         let g = Grid::new(&cp, tol);
         let mut used = std::collections::HashSet::new();
         let v = (0..img_n)
@@ -658,16 +745,17 @@ fn invert_sip(sp: &[[f64; 7]; 2], c: P, (w, h): (usize, usize)) -> Option<[[f64;
 /// Where the middle of a picture (`dim`: its size) is, scale and quality, for the status line.
 pub fn describe(w: &Wcs, dim: (usize, usize)) -> String {
     let (ra, dec) = w.px_to_sky((dim.0 as f64 - 1.0) / 2.0, (dim.1 as f64 - 1.0) / 2.0);
-    let rh = ra / 15.0;
-    let ad = dec.abs();
+    // rounded first: 59.97 minutes are the next hour, not "60.0"
+    let rm = (ra.rem_euclid(360.0) * 40.0).round() as u32 % 14400;
+    let am = (dec.abs() * 60.0).floor() as u32;
     trf!(
-        "中心 {:02}h{:04.1}m {}{:02}°{:02.0}′、{:.2}″/px、{}星 誤差{:.2}px",
-        "centre {:02}h{:04.1}m {}{:02}°{:02.0}′, {:.2}″/px, {} stars, error {:.2} px",
-        rh as u32,
-        rh.fract() * 60.0,
+        "中心 {:02}h{:04.1}m {}{:02}°{:02}′、{:.2}″/px、{}星 誤差{:.2}px",
+        "centre {:02}h{:04.1}m {}{:02}°{:02}′, {:.2}″/px, {} stars, error {:.2} px",
+        rm / 600,
+        (rm % 600) as f64 / 10.0,
         if dec < 0.0 { "−" } else { "+" },
-        ad as u32,
-        (ad.fract() * 60.0).floor(),
+        am / 60,
+        am % 60,
         w.scale_deg() * 3600.0,
         w.n_match,
         w.rms_px

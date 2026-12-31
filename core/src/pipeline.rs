@@ -433,29 +433,45 @@ pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<Frame
     };
 
     // luminance for detection + colour preview for thumbnail
-    let (lum, lw, lh, scale, col, cw, ch, cplanes) = if let Some(c) = cfa {
+    // (the image itself where nothing has to be made from it: a colour stack is hundreds of MB)
+    use std::borrow::Cow;
+    let (lum, lw, lh, scale, col, cw, ch, cplanes): (Cow<[f32]>, usize, usize, usize, Option<Cow<[f32]>>, usize, usize, usize) = if let Some(c) = cfa {
         let (l, lw, lh) = cfa::bin2(&img.data, w, h);
         let (sp, sw, sh) = cfa::superpixel(&img.data, w, h, c);
-        (l, lw, lh, 2usize, sp, sw, sh, 3usize)
+        (l.into(), lw, lh, 2, Some(sp.into()), sw, sh, 3)
     } else if img.planes >= 3 {
         let n = w * h;
-        let mut l = vec![0f32; n];
-        for i in 0..n {
-            l[i] = (img.data[i] + img.data[n + i] + img.data[2 * n + i]) / 3.0;
-        }
-        let col = img.data[..3 * n].to_vec();
+        let (r, g, b) = (&img.data[..n], &img.data[n..2 * n], &img.data[2 * n..3 * n]);
+        let at = |i: usize| (r[i] + g[i] + b[i]) / 3.0;
+        let col = Some(Cow::from(&img.data[..3 * n]));
         if n > 16_000_000 {
-            let (b, bw, bh) = cfa::bin2(&l, w, h);
-            (b, bw, bh, 2, col, w, h, 3)
+            // luminance and 2x2 mean in one go
+            let (hw, hh) = (w / 2, h / 2);
+            let mut l = vec![0f32; hw * hh];
+            l.par_chunks_mut(hw.max(1)).enumerate().for_each(|(y, row)| {
+                let (a, b) = (2 * y * w, (2 * y + 1) * w);
+                for (x, o) in row.iter_mut().enumerate() {
+                    *o = 0.25 * (at(a + 2 * x) + at(a + 2 * x + 1) + at(b + 2 * x) + at(b + 2 * x + 1));
+                }
+            });
+            (l.into(), hw, hh, 2, col, w, h, 3)
         } else {
-            (l, w, h, 1, col, w, h, 3)
+            let mut l = vec![0f32; n];
+            l.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                for (x, o) in row.iter_mut().enumerate() {
+                    *o = at(y * w + x);
+                }
+            });
+            (l.into(), w, h, 1, col, w, h, 3)
         }
     } else if w * h > 16_000_000 {
         let (b, bw, bh) = cfa::bin2(&img.data, w, h);
-        (b.clone(), bw, bh, 2, b, bw, bh, 1)
+        (b.into(), bw, bh, 2, None, bw, bh, 1)
     } else {
-        (img.data.clone(), w, h, 1, img.data.clone(), w, h, 1)
+        (Cow::from(&img.data[..]), w, h, 1, None, w, h, 1)
     };
+    // None: the preview is made from the luminance
+    let col: &[f32] = col.as_deref().unwrap_or(&lum);
 
     let det = detect_stars(&lum, lw, lh, sigma, 600);
     let s = scale as f64;
@@ -472,7 +488,7 @@ pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<Frame
         crate::stars::refine_centroids_cfa(&img.data, w, h, c, &mut stars);
     }
     let (fwhm, ell) = shape_stats(&stars);
-    let (thumb, tw, th) = crate::stretch::downsample(&col, cw, ch, cplanes, 256);
+    let (thumb, tw, th) = crate::stretch::downsample(col, cw, ch, cplanes, 256);
     let fd = ((cw.max(ch) as f64 / 256.0).ceil()).max(1.0);
     let col_scale = w as f64 / cw as f64;
     let tn = tw * th;
@@ -674,11 +690,15 @@ pub fn choose_reference<T: std::borrow::Borrow<FrameInfo>>(frames: &[Option<T>])
         return subs.iter().max_by(|a, b| quality_score(a.1).total_cmp(&quality_score(b.1))).map(|x| x.0);
     }
     // only stacked files: most common size first, native (camera / other software) over FitStack re-stacks
-    let mut sizes: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    // (equally common sizes: one with a native file, then the larger; it was left to chance, and two
+    // stacks of different sizes gave one or the other as the reference, differently at every start)
+    let mut sizes: std::collections::BTreeMap<(usize, usize), (usize, bool)> = Default::default();
     for (_, f) in &all {
-        *sizes.entry((f.w, f.h)).or_default() += 1;
+        let e = sizes.entry((f.w, f.h)).or_default();
+        e.0 += 1;
+        e.1 |= !f.by_fitstack;
     }
-    let common = sizes.iter().max_by_key(|(_, &c)| c).map(|(k, _)| *k).unwrap();
+    let common = sizes.iter().max_by_key(|(k, v)| (v.0, v.1, k.0 * k.1)).map(|(k, _)| *k)?;
     let mut pool: Vec<(usize, &FrameInfo)> = all.iter().copied().filter(|(_, f)| (f.w, f.h) == common && !f.by_fitstack).collect();
     if pool.is_empty() {
         pool = all.iter().copied().filter(|(_, f)| (f.w, f.h) == common).collect();
@@ -1805,7 +1825,7 @@ pub fn evaluate(
     // of different panels, while the finer haze value picks up the fixed sensor pattern (vignetting,
     // amp glow) shifted between panels and would flag clear frames.
     let xref_map: std::collections::HashMap<(usize, usize, Option<String>), usize> = if mosaic {
-        keys.iter()
+        keys.par_iter()
             .filter_map(|(g, nt, fl)| {
                 let m: Vec<usize> = (0..n).filter(|&i| usable(i, *nt, fl) && (group[i] == *g || overlap_with(i, *g) >= 0.5)).collect();
                 typical(m, None).map(|r| ((*g, *nt, fl.clone()), r))
@@ -1833,7 +1853,7 @@ pub fn evaluate(
     // cloudy against the other panels. usize::MAX: no usable frame in the panel (only the
     // cross-panel cloud check applies then).
     let bg_ref_map: std::collections::HashMap<(usize, usize, Option<String>), usize> = keys
-        .iter()
+        .par_iter()
         .map(|(g, nt, fl)| {
             let key = (*g, *nt, fl.clone());
             // a yardstick must be clear by the standard limit even when the user loosens the cloud
@@ -1877,6 +1897,7 @@ pub fn evaluate(
         })
         .collect();
     let out = (0..n)
+        .into_par_iter()
         .map(|i| {
             let mut v = Verdict { group: group[i], ..Default::default() };
             let Some(f) = frames[i].as_ref() else {
@@ -2418,6 +2439,8 @@ pub struct StackFrame {
     pub level: [[f32; 7]; 3],
     pub w: usize,
     pub h: usize,
+    /// colour planes of the file (1 = mono or Bayer)
+    pub planes: usize,
     pub group: usize,
     /// optical distortion of this frame (frame px -> undistorted), None = affine only
     pub dist: Option<std::sync::Arc<crate::distortion::Distortion>>,
@@ -2478,6 +2501,8 @@ struct Prepared {
     /// image held from (ox, oy) of a (fw x fh) image (cut from the cache): the mosaic feather is
     /// measured on the whole image. (0, 0, w, h) when the whole image is held
     fo: (f32, f32, f32, f32),
+    /// `canvas_box` of the frame
+    reach: [f64; 4],
 }
 
 /// A frame read, hot pixels fixed, debayered and (option) flattened: planar `planes` x w x h, image
@@ -2572,10 +2597,106 @@ pub fn preload_from(o: &StackOpts, mut img: fits::FitsImage, cfa: Option<Cfa>) -
     Ok(PreFrame { data: Arc::new(data), w: iw, h: ih, s, planes: src_planes, ox: 0, oy: 0, fw: iw, fh: ih })
 }
 
-fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine) -> Result<Prepared, String> {
+/// Frames read for a stack that will be needed again (second pass, further strips), kept in RAM up
+/// to a limit and let go after their last use. The ones read first stay when it is full: every
+/// round goes through the frames in the same order, and dropping the oldest would drop each frame
+/// just before it is needed again.
+pub(crate) struct Kept<T> {
+    m: std::sync::Mutex<KeptIn<T>>,
+}
+
+struct KeptIn<T> {
+    /// how often each file will still be asked for
+    left: std::collections::HashMap<PathBuf, usize>,
+    held: std::collections::HashMap<PathBuf, (T, usize)>,
+    bytes: usize,
+    limit: usize,
+    /// frames given from RAM, read from their files, and most bytes held (for the log)
+    hits: usize,
+    reads: usize,
+    most: usize,
+}
+
+impl<T: Clone> Kept<T> {
+    /// `uses`: every file as often as it will be read.
+    pub(crate) fn new<'a>(uses: impl Iterator<Item = &'a PathBuf>, limit: usize) -> Kept<T> {
+        let mut left: std::collections::HashMap<PathBuf, usize> = Default::default();
+        for p in uses {
+            *left.entry(p.clone()).or_default() += 1;
+        }
+        Kept { m: std::sync::Mutex::new(KeptIn { left, held: Default::default(), bytes: 0, limit, hits: 0, reads: 0, most: 0 }) }
+    }
+
+    /// The frame if it is held; counts as one use.
+    pub(crate) fn take(&self, p: &Path) -> Option<T> {
+        let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        let last = match g.left.get_mut(p) {
+            Some(n) => {
+                *n = n.saturating_sub(1);
+                *n == 0
+            }
+            None => true,
+        };
+        let v = if last {
+            g.held.remove(p).map(|(v, b)| {
+                g.bytes -= b;
+                v
+            })
+        } else {
+            g.held.get(p).map(|x| x.0.clone())
+        };
+        if v.is_some() {
+            g.hits += 1;
+        } else {
+            g.reads += 1;
+        }
+        v
+    }
+
+    /// One line for the log.
+    pub(crate) fn note(&self) -> String {
+        let g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        format!("frames kept for the next round: {} from RAM, {} read, at most {} MB (limit {} MB)", g.hits, g.reads, g.most >> 20, g.limit >> 20)
+    }
+
+    /// Keep a frame just read, if it is needed again and there is room.
+    pub(crate) fn put(&self, p: &Path, v: &T, bytes: usize) {
+        let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        if g.left.get(p).is_some_and(|&n| n > 0) && g.bytes + bytes <= g.limit && !g.held.contains_key(p) {
+            // other programs may have taken the RAM since the limit was set
+            if g.bytes > g.limit / 2 && crate::sysmem::available().is_some_and(|a| (a.0 as usize) < bytes + (1 << 30)) {
+                g.limit = g.bytes;
+                return;
+            }
+            g.bytes += bytes;
+            g.most = g.most.max(g.bytes);
+            g.held.insert(p.to_path_buf(), (v.clone(), bytes));
+        }
+    }
+}
+
+/// RAM for frames kept that way: a third of what is free, at most 16 GB (2 GB when it cannot be
+/// read). No floor: with little free RAM, reading again is better than running out of memory.
+pub(crate) fn kept_limit() -> usize {
+    match crate::sysmem::available() {
+        Some(a) => (a.0 as usize / 3).min(16 << 30),
+        None => 2 << 30,
+    }
+}
+
+fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine, kept: Option<&Kept<PreFrame>>) -> Result<Prepared, String> {
     let pre = match o.cache.as_ref().and_then(|c| c.get(&sf.path)) {
         Some(p) => p.clone(),
-        None => preload(sf, o)?,
+        None => match kept.and_then(|k| k.take(&sf.path)) {
+            Some(p) => p,
+            None => {
+                let p = preload(sf, o)?;
+                if let Some(k) = kept {
+                    k.put(&sf.path, &p, p.data.len() * 4);
+                }
+                p
+            }
+        },
     };
     let PreFrame { data, w: iw, h: ih, s, planes: src_planes, ox, oy, fw: imw, fh: imh } = pre;
     let n = iw * ih;
@@ -2640,7 +2761,7 @@ fn prepare(sf: &StackFrame, o: &StackOpts, planes: usize, canvas_to_ref: &Affine
         .filter(|d| d.w == sf.w && d.h == sf.h && !d.is_identity())
         .map(|d| (*canvas_to_ref, sf.t.inverse(), finv, d.clone()));
     let fo = (ox as f32, oy as f32, imw as f32, imh as f32);
-    Ok(Prepared { img: inter, w: iw, h: ih, m, weight: sf.weight.max(1e-6), feather: if o.mosaic { FEATHER } else { 0.0 }, dist, fo })
+    Ok(Prepared { img: inter, w: iw, h: ih, m, weight: sf.weight.max(1e-6), feather: if o.mosaic { FEATHER } else { 0.0 }, dist, fo, reach: canvas_box(sf, &canvas_to_ref.inverse()) })
 }
 
 /// Fit and subtract a plane (keeping the mean level) using star-free tile medians.
@@ -2744,7 +2865,45 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     Some(r)
 }
 
+/// The corners of a frame on the canvas, and how far the distortion moves its edge there (px).
+fn canvas_corners(f: &StackFrame, r2c: &Affine) -> ([(f64, f64); 4], f64, f64) {
+    let m = r2c.compose(&f.t);
+    let scale = (m.m[0] * m.m[4] - m.m[1] * m.m[3]).abs().sqrt();
+    let (w, h) = (f.w as f64, f.h as f64);
+    ([(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|p| m.apply(p.0, p.1)), f.dist.as_ref().map_or(0.0, |d| d.max_shift) * scale, scale)
+}
+
+/// Rows of the canvas a frame reaches (which strips it is part of).
+pub(crate) fn canvas_rows(f: &StackFrame, r2c: &Affine) -> (f64, f64) {
+    let (c, bend, _) = canvas_corners(f, r2c);
+    let y = c.map(|p| p.1);
+    (y.into_iter().fold(f64::MAX, f64::min) - bend, y.into_iter().fold(f64::MIN, f64::max) + bend)
+}
+
+/// Canvas pixels a frame can reach (x0, y0, x1, y1), with a little room: only they are worked on.
+pub(crate) fn canvas_box(f: &StackFrame, r2c: &Affine) -> [f64; 4] {
+    let (c, bend, scale) = canvas_corners(f, r2c);
+    let mg = bend + 2.0 * scale + 2.0;
+    let (x, y) = (c.map(|p| p.0), c.map(|p| p.1));
+    let lo = |v: [f64; 4]| (v.into_iter().fold(f64::MAX, f64::min) - mg).floor();
+    let hi = |v: [f64; 4]| (v.into_iter().fold(f64::MIN, f64::max) + mg).ceil();
+    [lo(x), lo(y), hi(x), hi(y)]
+}
+
 impl Prepared {
+    /// The columns to work on in canvas row `v` (none if the frame does not reach it).
+    #[inline]
+    fn columns(&self, v: usize, cw: usize) -> std::ops::Range<usize> {
+        let [x0, y0, x1, y1] = self.reach;
+        // (written so that numbers that are none mean the whole row)
+        if (v as f64) < y0 || v as f64 > y1 {
+            return 0..0;
+        }
+        let a = if x0 > 0.0 { (x0 as usize).min(cw) } else { 0 };
+        let b = if x1 < cw as f64 { x1.max(0.0) as usize } else { cw };
+        a..b.max(a)
+    }
+
     #[inline]
     fn map(&self, u: f64, v: f64) -> (f64, f64) {
         match &self.dist {
@@ -2824,21 +2983,9 @@ pub fn stack(
     if frames.is_empty() {
         return Err(tr("スタック対象のフレームがありません", "No frames to stack").into());
     }
-    let planes = if frames.iter().any(|f| f.cfa.is_some()) {
-        3
-    } else {
-        // colour as soon as one frame is: the first frame alone decided before, and with a mono
-        // one there, only the red of the colour frames was stacked
-        let mut colour = false;
-        for f in frames {
-            let (h, _) = fits::read_header(&f.path)?;
-            if h.get_i64("NAXIS").unwrap_or(2) >= 3 && h.get_i64("NAXIS3").unwrap_or(1) >= 3 {
-                colour = true;
-                break;
-            }
-        }
-        if colour { 3 } else { 1 }
-    };
+    // colour as soon as one frame is: the first frame alone decided before, and with a mono one
+    // there, only the red of the colour frames was stacked
+    let planes = if frames.iter().any(|f| f.cfa.is_some() || f.planes >= 3) { 3 } else { 1 };
     let (cw, ch, c2r) = canvas_for(frames, o);
     let npx = cw * ch;
     // accumulators ~ planes*16 bytes + 2 per pixel (pass 1), similar in pass 2
@@ -2889,17 +3036,7 @@ pub fn stack(
     let mut cov = crate::sysmem::try_vec(npx, 0u16)?;
     let r2c = c2r.inverse();
     // vertical extent of each frame on the canvas
-    let extents: Vec<(f64, f64)> = frames
-        .iter()
-        .map(|f| {
-            let m = r2c.compose(&f.t);
-            let ys: Vec<f64> = [(0.0, 0.0), (f.w as f64, 0.0), (0.0, f.h as f64), (f.w as f64, f.h as f64)]
-                .iter()
-                .map(|&(x, y)| m.apply(x, y).1)
-                .collect();
-            (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max))
-        })
-        .collect();
+    let extents: Vec<(f64, f64)> = frames.iter().map(|f| canvas_rows(f, &r2c)).collect();
     // drizzle: each strip is computed with a few extra rows above and below (hole filling sees across
     // the edge), only its own rows are kept
     let margin = if o.drizzle && nstrips > 1 { crate::drizzle::STRIP_MARGIN } else { 0 };
@@ -2912,6 +3049,18 @@ pub fn stack(
         .collect();
     let total: f32 = work.iter().sum::<usize>().max(1) as f32;
     let mut done = 0usize;
+    // the frames are read once and kept for the second pass and the further strips, as far as the
+    // RAM goes (drizzle reads the raw files, `stack_region` the debayered frames)
+    let reach = |k: usize| {
+        let (ya, yb) = span(k);
+        extents.iter().enumerate().filter(move |(_, e)| e.1 >= ya as f64 - 2.0 && e.0 <= yb as f64 + 2.0).map(|(i, _)| i)
+    };
+    let kept: Option<Kept<PreFrame>> = (!o.drizzle && o.cache.is_none())
+        .then(|| {
+            let uses: Vec<&PathBuf> = (0..nstrips).flat_map(|k| (0..if region_passes(work[k], o) { 2 } else { 1 }).flat_map(move |_| reach(k)).collect::<Vec<_>>()).map(|i| &frames[i].path).collect();
+            (uses.len() > frames.len()).then(|| Kept::new(uses.into_iter(), kept_limit()))
+        })
+        .flatten();
     for k in 0..nstrips {
         let y0 = k * rows;
         let y1 = ((k + 1) * rows).min(ch);
@@ -2938,7 +3087,7 @@ pub fn stack(
         let (d, c) = if o.drizzle {
             crate::drizzle::drizzle_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, ya)))?
         } else {
-            stack_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, ya)))?
+            stack_region(&sel, o, planes, cw, sh, sub, &prog, p0, p1, cancel, live.map(|l| (l, ya)), kept.as_ref())?
         };
         let sn = cw * sh;
         let (i0, i1) = ((y0 - ya) * cw, (y1 - ya) * cw);
@@ -2949,6 +3098,10 @@ pub fn stack(
     }
     #[cfg(feature = "gpu")]
     crate::gpu::log(&format!("CPU stack done in {:.2}s (canvas {cw}x{ch}, {} frames, drizzle {})", t_cpu.elapsed().as_secs_f64(), frames.len(), o.drizzle));
+    #[cfg(feature = "gpu")]
+    if let Some(k) = &kept {
+        crate::gpu::log(&k.note());
+    }
     let _ = t_cpu;
     drizzle_gaps(frames, o, c2r, cw, ch, planes, &mut data);
     progress(1.0, tr("完了", "Done"));
@@ -4111,6 +4264,11 @@ pub fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     Some(x)
 }
 
+/// Does a strip with `n` frames need two passes (statistics, then the clipped mean)?
+fn region_passes(n: usize, o: &StackOpts) -> bool {
+    o.sigma_clip && n >= 3 && o.kappa.is_finite()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stack_region(
     frames: &[&StackFrame],
@@ -4124,6 +4282,7 @@ fn stack_region(
     p1: f32,
     cancel: &AtomicBool,
     live: Option<(&crate::live::LiveCanvas, usize)>,
+    kept: Option<&Kept<PreFrame>>,
 ) -> Result<(Vec<f32>, Vec<u16>), String> {
     let npx = cw * ch;
     let mut cnt = vec![0u16; npx];
@@ -4131,7 +4290,7 @@ fn stack_region(
     let kappa = if o.sigma_clip && frames.len() >= 3 { o.kappa } else { f32::INFINITY };
     // with a finite kappa, pass 2 clips against the pass-1 statistics; without clipping the
     // weighted mean is accumulated in a single pass (no second read / debayer / warp)
-    let two_pass = clip && kappa.is_finite();
+    let two_pass = region_passes(frames.len(), o);
     let passes = if two_pass { 2 } else { 1 };
     let total = (frames.len() * passes) as f32;
     // statistics are accumulated relative to the reference sky level: f32 sums of squares of values
@@ -4158,7 +4317,7 @@ fn stack_region(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(crate::i18n::cancelled());
                 }
-                let prepared: Vec<Result<Prepared, String>> = part.par_iter().map(|fr| prepare(fr, o, planes, &c2r)).collect();
+                let prepared: Vec<Result<Prepared, String>> = part.par_iter().map(|fr| prepare(fr, o, planes, &c2r, None)).collect();
                 for (j, p) in prepared.into_iter().enumerate() {
                     let k = c * chunk + j;
                     f(&p?, k);
@@ -4175,7 +4334,7 @@ fn stack_region(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    if tx.send(prepare(fr, o, planes, &c2r)).is_err() {
+                    if tx.send(prepare(fr, o, planes, &c2r, kept)).is_err() {
                         break;
                     }
                 }
@@ -4213,7 +4372,7 @@ fn stack_region(
                 .enumerate()
                 .for_each(|(v, (((ur, sr), nr), cr))| {
                     let mut px = [0f32; 4];
-                    for u in 0..cw {
+                    for u in p.columns(v, cw) {
                         let (x, y) = p.map(u as f64, v as f64);
                         if sample(p, planes, x, y, &mut px) {
                             cr[u] = cr[u].saturating_add(1);
@@ -4279,7 +4438,7 @@ fn stack_region(
             .enumerate()
             .for_each(|(v, ((((sr, qr), lo), hi), nr))| {
                 let mut px = [0f32; 4];
-                for u in 0..cw {
+                for u in p.columns(v, cw) {
                     let (x, y) = p.map(u as f64, v as f64);
                     if sample(p, planes, x, y, &mut px) {
                         nr[u] = nr[u].saturating_add(1);
@@ -4349,7 +4508,7 @@ fn stack_region(
                 .for_each(|(v, (sr, nr))| {
                     let mut px = [0f32; 4];
                     let base = v * cw * planes;
-                    for u in 0..cw {
+                    for u in p.columns(v, cw) {
                         let (x, y) = p.map(u as f64, v as f64);
                         if sample(p, planes, x, y, &mut px) {
                             let wf = p.weight * feather_w(x as f32 + p.fo.0, y as f32 + p.fo.1, p.fo.2, p.fo.3, p.feather);

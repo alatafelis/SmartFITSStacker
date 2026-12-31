@@ -146,7 +146,7 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
         let mut cx = px as f64;
         let mut cy = py as f64;
         let mut res = None;
-        for _ in 0..2 {
+        for round in 0..2 {
             let ix = cx.round() as i32;
             let iy = cy.round() as i32;
             if ix < r || iy < r || ix >= w as i32 - r || iy >= h as i32 - r {
@@ -179,6 +179,11 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
             }
             let mx = sx / s;
             let my = sy / s;
+            // the first round only centres the window
+            if round == 0 {
+                (cx, cy) = (mx, my);
+                continue;
+            }
             let (mut mxx, mut myy, mut mxy) = (0f64, 0f64, 0f64);
             for dy in -r..=r {
                 for dx in -r..=r {
@@ -213,8 +218,6 @@ pub fn detect_stars(img: &[f32], w: usize, h: usize, sigma_thresh: f32, max_keep
                 }
             }
             let s = flux.max(s);
-            cx = mx;
-            cy = my;
             res = Some(Star { x: mx, y: my, flux: s as f32, fwhm: fwhm as f32, ell: ell as f32, peak, snr: peak / noise });
         }
         res.filter(|s| s.fwhm > 0.8 && s.fwhm < 2.0 * r as f32 && s.ell < 4.0)

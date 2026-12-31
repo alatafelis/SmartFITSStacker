@@ -403,15 +403,28 @@ pub fn align(frame: &[Star], reference: &[Star], o: &AlignOpts) -> Option<AlignR
     Some(measure(frame, reference, t, &pairs))
 }
 
+/// The stars of a reference frame, ready for looking up the nearest one.
+pub struct Lookup {
+    ar: Vec<(f64, f64)>,
+    grid: Grid,
+}
+
+impl Lookup {
+    /// `tol`: the largest distance that will be asked for.
+    pub fn new(reference: &[Star], tol: f64) -> Lookup {
+        let ar: Vec<(f64, f64)> = reference.iter().map(|s| (s.x, s.y)).collect();
+        Lookup { grid: Grid::new(&ar, tol.max(8.0)), ar }
+    }
+}
+
 /// The pairs (frame star, reference star) of a placement that is known: nearest stars within `tol`.
-pub fn pairs_at(frame: &[Star], reference: &[Star], t: &Affine, tol: f64) -> Vec<(usize, usize)> {
-    let ar: Vec<(f64, f64)> = reference.iter().map(|s| (s.x, s.y)).collect();
-    let grid = Grid::new(&ar, tol.max(8.0));
+pub fn pairs_at(frame: &[Star], reference: &Lookup, t: &Affine, tol: f64) -> Vec<(usize, usize)> {
+    let Lookup { ar, grid } = reference;
     let mut used = vec![false; ar.len()];
     let mut pairs = Vec::new();
     for (i, s) in frame.iter().enumerate() {
         let (x, y) = t.apply(s.x, s.y);
-        if let Some((j, _)) = grid.nearest(&ar, x, y, tol) {
+        if let Some((j, _)) = grid.nearest(ar, x, y, tol) {
             if !used[j] {
                 used[j] = true;
                 pairs.push((i, j));

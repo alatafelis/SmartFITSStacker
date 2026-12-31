@@ -125,6 +125,24 @@ impl Distortion {
         d.fit_inverse();
         d
     }
+    /// A model with these terms; None if it cannot be inverted.
+    pub fn with_terms(w: usize, h: usize, a: [f64; NT], b: [f64; NT]) -> Option<Self> {
+        let mut d = Distortion { a, b, ..Distortion::identity(w, h) };
+        d.max_shift = d.largest_shift();
+        d.fit_inverse().then_some(d)
+    }
+    /// The furthest a pixel of the sensor is moved.
+    fn largest_shift(&self) -> f64 {
+        let mut mx = 0f64;
+        for iy in 0..=10 {
+            for ix in 0..=10 {
+                let (x, y) = (self.w as f64 * ix as f64 / 10.0, self.h as f64 * iy as f64 / 10.0);
+                let (ux, uy) = self.undistort(x, y);
+                mx = mx.max((ux - x).hypot(uy - y));
+            }
+        }
+        mx
+    }
     /// frame pixel -> undistorted pixel
     #[inline]
     pub fn undistort(&self, x: f64, y: f64) -> (f64, f64) {
@@ -304,25 +322,31 @@ pub fn refine_on(
         }
         delta = base.clone();
     }
-    let mut rms_hist = Vec::new();
     let mut last_pairs: Vec<Vec<((f64, f64), (f64, f64))>> = Vec::new();
     let tols = [3.0, 2.0, 1.5, 1.2];
     for (round, &tol) in tols.iter().enumerate() {
         progress(round as f32 / tols.len() as f32, &crate::trf!("歪み補正: 星カタログ作成 {}/{}", "Distortion: star catalogue {}/{}", round + 1, tols.len()));
         // ---- catalogue
         let cell = tol;
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>, std::hash::BuildHasherDefault<crate::wcs::CellHash>> = Default::default();
         let mut cat: Vec<Entry> = Vec::new();
         // per frame: (star frame pos, mapped pos, entry)
         let mut assign: Vec<Vec<((f64, f64), (f64, f64), usize)>> = vec![Vec::new(); idx.len()];
-        for (k, &fi) in idx.iter().enumerate() {
-            let f = frames[fi].as_ref().unwrap();
-            for s in &f.stars {
-                if s.snr < 8.0 {
-                    continue;
-                }
-                let (ux, uy) = undist_k(&dist, &delta[k], s.x, s.y);
-                let (rx, ry) = aff[k].apply(ux, uy);
+        let mapped: Vec<Vec<((f64, f64), (f64, f64))>> = idx
+            .par_iter()
+            .enumerate()
+            .map(|(k, &fi)| {
+                let stars = frames[fi].as_ref().unwrap().stars.iter().filter(|s| !(s.snr < 8.0));
+                stars
+                    .map(|s| {
+                        let u = undist_k(&dist, &delta[k], s.x, s.y);
+                        ((s.x, s.y), aff[k].apply(u.0, u.1))
+                    })
+                    .collect()
+            })
+            .collect();
+        for (k, stars) in mapped.iter().enumerate() {
+            for &(p, (rx, ry)) in stars {
                 let gx = (rx / cell).floor() as i64;
                 let gy = (ry / cell).floor() as i64;
                 let mut best: Option<(usize, f64)> = None;
@@ -357,12 +381,12 @@ pub fn refine_on(
                         cat.len() - 1
                     }
                 };
-                assign[k].push(((s.x, s.y), (rx, ry), e));
+                assign[k].push((p, (rx, ry), e));
             }
         }
         // ---- leave-one-out targets
         let mut pairs: Vec<Vec<((f64, f64), (f64, f64))>> = assign
-            .iter()
+            .par_iter()
             .map(|v| {
                 v.iter()
                     .filter(|(_, _, e)| cat[*e].n >= 2)
@@ -388,8 +412,7 @@ pub fn refine_on(
             (rx - q.0).hypot(ry - q.1)
         };
         let mut all: Vec<f32> =
-            pairs.iter().enumerate().flat_map(|(k, v)| v.iter().map(move |&(p, q)| (k, p, q))).map(|(k, p, q)| resid(&delta[k], p, q, &dist, &aff[k]) as f32).collect();
-        let rms_now = if all.is_empty() { 0.0 } else { (all.iter().map(|r| (*r as f64).powi(2)).sum::<f64>() / all.len() as f64).sqrt() };
+            pairs.par_iter().enumerate().map(|(k, v)| v.iter().map(|&(p, q)| resid(&delta[k], p, q, &dist, &aff[k]) as f32).collect::<Vec<f32>>()).collect::<Vec<_>>().concat();
         if round == 0 {
             let b: Vec<f64> = all.iter().map(|r| *r as f64).filter(|r| *r < 2.0).collect();
             dist.rms_before = if b.is_empty() { 0.0 } else { (b.iter().map(|r| r * r).sum::<f64>() / b.len() as f64).sqrt() };
@@ -414,22 +437,30 @@ pub fn refine_on(
             let mut ata = vec![0.0; NT * NT];
             let mut bx = vec![0.0; NT];
             let mut by = vec![0.0; NT];
-            for (k, v) in pairs.iter().enumerate() {
-                let ai = aff[k].inverse();
-                for &(p, q) in v {
-                    if resid(&delta[k], p, q, &dist, &aff[k]) >= clip {
-                        continue;
+            // (the rows in parallel, added up in one order: the same sum on every computer)
+            let rows: Vec<Vec<([f64; NT], f64, f64)>> = pairs
+                .par_iter()
+                .enumerate()
+                .map(|(k, v)| {
+                    let ai = aff[k].inverse();
+                    v.iter()
+                        .filter(|&&(p, q)| !(resid(&delta[k], p, q, &dist, &aff[k]) >= clip))
+                        .map(|&(p, q)| {
+                            let (tx, ty) = ai.apply(q.0, q.1);
+                            let f = phi((p.0 - dist.cx) / dist.s, (p.1 - dist.cy) / dist.s);
+                            let (ddx, ddy) = poly_eval(&delta[k], &f);
+                            (f, tx - p.0 - ddx, ty - p.1 - ddy)
+                        })
+                        .collect()
+                })
+                .collect();
+            for (f, ex, ey) in rows.iter().flatten() {
+                for i in 0..NT {
+                    for j in 0..NT {
+                        ata[i * NT + j] += f[i] * f[j];
                     }
-                    let (tx, ty) = ai.apply(q.0, q.1);
-                    let f = phi((p.0 - dist.cx) / dist.s, (p.1 - dist.cy) / dist.s);
-                    let (ddx, ddy) = poly_eval(&delta[k], &f);
-                    for i in 0..NT {
-                        for j in 0..NT {
-                            ata[i * NT + j] += f[i] * f[j];
-                        }
-                        bx[i] += f[i] * (tx - p.0 - ddx);
-                        by[i] += f[i] * (ty - p.1 - ddy);
-                    }
+                    bx[i] += f[i] * ex;
+                    by[i] += f[i] * ey;
                 }
             }
             for i in 0..NT {
@@ -484,7 +515,6 @@ pub fn refine_on(
                 delta = nd;
             }
         }
-        rms_hist.push(rms_now);
         last_pairs = pairs;
     }
     if !dist.fit_inverse() {
@@ -567,27 +597,20 @@ pub fn refine_on(
         cnt += 1;
     }
     let _ = (&mut sum2, cnt);
-    // maximum distortion shift over the sensor
-    let mut mx = 0f64;
-    for iy in 0..=10 {
-        for ix in 0..=10 {
-            let x = w as f64 * ix as f64 / 10.0;
-            let y = h as f64 * iy as f64 / 10.0;
-            let (ux, uy) = dist.undistort(x, y);
-            mx = mx.max((ux - x).hypot(uy - y));
-        }
-    }
-    dist.max_shift = mx;
+    dist.max_shift = dist.largest_shift();
     dist.rms_after = rms_final;
     let mut pf: Vec<Option<std::sync::Arc<Distortion>>> = vec![None; frames.len()];
-    for (k, &fi) in idx.iter().enumerate() {
+    let own: Vec<_> = idx.par_iter().enumerate().map(|(k, &fi)| {
         let mut d = dist.clone();
         for j in 0..NT {
             d.a[j] += delta[k].0[j];
             d.b[j] += delta[k].1[j];
         }
+        // (its own: the panels of a wide mosaic are bent more than the lens does. The stack takes
+        // the edge of a frame's place on the canvas from it)
+        d.max_shift = d.largest_shift();
         // a frame whose own inverse cannot be fitted gets the shared model
-        pf[fi] = Some(std::sync::Arc::new(if d.fit_inverse() {
+        std::sync::Arc::new(if d.fit_inverse() {
             d
         } else {
             #[cfg(feature = "gpu")]
@@ -595,7 +618,10 @@ pub fn refine_on(
             #[cfg(not(feature = "gpu"))]
             eprintln!("distortion: frame {fi} own inverse not solvable, shared model used");
             dist.clone()
-        }));
+        })
+    }).collect();
+    for (d, &fi) in own.into_iter().zip(&idx) {
+        pf[fi] = Some(d);
     }
     progress(1.0, crate::i18n::tr("歪み補正 完了", "Distortion done"));
     Some(Refined { shared: dist, per_frame: pf, aligns: out })

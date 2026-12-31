@@ -5,14 +5,16 @@
 //! The canvas is the plane of the reference frame. Frames the catalogue does not place (few stars,
 //! no position in the header) are placed by their stars on the others, as without the catalogue.
 
+use crate::align::{measure, pairs_at, Affine, AlignResult, Lookup};
 use crate::distortion::{expand, Sky};
-use crate::align::{measure, pairs_at, Affine, AlignResult};
 use crate::i18n::tr;
 use crate::mosaic::fit_affine;
 use crate::pipeline::{align_opts, ang_dist_deg, plane_to_sky, sky_to_plane, FrameInfo};
-use crate::wcs::{solve_pairs, CatQuery, CatStar, Wcs};
+use crate::wcs::{solve_in, CatQuery, CatStar, Field, Wcs};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// Grid of the catalogue fields (degrees): frames of one target ask for the same field on every
 /// night, however the pointing wandered, so the kept list serves again.
@@ -110,11 +112,54 @@ struct Solved {
     pairs: Vec<(usize, usize)>,
 }
 
-fn solve_frame(f: &FrameInfo, cat: &[CatStar], margin: f64) -> Result<Solved, String> {
+/// The catalogue around a header position (`Field`), and the place of its stars in the whole list.
+struct Around {
+    near: Vec<usize>,
+    field: Field,
+}
+
+/// The fields of the frames, each made once for all frames with the very same header position, scale
+/// and size (kept only where more than one frame has it).
+struct Fields<'a> {
+    cat: &'a [CatStar],
+    margin: f64,
+    shared: HashMap<[u64; 5], OnceLock<Around>>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(frames: &[Option<FrameInfo>], cat: &'a [CatStar], margin: f64) -> Fields<'a> {
+        let mut n: HashMap<[u64; 5], usize> = HashMap::new();
+        for k in frames.iter().flatten().filter_map(Self::key) {
+            *n.entry(k).or_default() += 1;
+        }
+        Fields { cat, margin, shared: n.into_iter().filter(|x| x.1 > 1).map(|x| (x.0, OnceLock::new())).collect() }
+    }
+
+    fn key(f: &FrameInfo) -> Option<[u64; 5]> {
+        let (c, _) = header_field(f)?;
+        Some([c.0.to_bits(), c.1.to_bits(), f.scale_deg?.to_bits(), f.w as u64, f.h as u64])
+    }
+
+    fn make(&self, f: &FrameInfo, c: (f64, f64), half: f64) -> Around {
+        let cat = self.cat;
+        let near: Vec<usize> = (0..cat.len()).filter(|&i| ang_dist_deg(c, (cat[i].ra, cat[i].dec)) <= half + self.margin).collect();
+        let sub: Vec<CatStar> = near.iter().map(|&i| cat[i]).collect();
+        Around { near, field: Field::new((f.w, f.h), c, f.scale_deg.unwrap_or(0.0), &sub) }
+    }
+}
+
+fn solve_frame(f: &FrameInfo, fields: &Fields) -> Result<Solved, String> {
     let (c, half) = header_field(f).ok_or_else(|| tr("ヘッダーに座標か焦点距離がありません", "no position or focal length in the header").to_string())?;
-    let near: Vec<usize> = (0..cat.len()).filter(|&i| ang_dist_deg(c, (cat[i].ra, cat[i].dec)) <= half + margin).collect();
-    let sub: Vec<CatStar> = near.iter().map(|&i| cat[i]).collect();
-    let (w, pairs) = solve_pairs(&f.stars, (f.w, f.h), c, f.scale_deg.unwrap_or(0.0), &sub, true)?;
+    let margin = fields.margin;
+    let own;
+    let Around { near, field } = match Fields::key(f).and_then(|k| fields.shared.get(&k)) {
+        Some(s) => s.get_or_init(|| fields.make(f, c, half)),
+        None => {
+            own = fields.make(f, c, half);
+            &own
+        }
+    };
+    let (w, pairs) = solve_in(&f.stars, field, true)?;
     // a camera shows the sky without a stretch, and points near where the header says
     let mid = w.px_to_sky((f.w as f64 - 1.0) / 2.0, (f.h as f64 - 1.0) / 2.0);
     if (Affine { m: [w.cd[0], w.cd[1], 0.0, w.cd[2], w.cd[3], 0.0] }).axis_ratio() < 0.985 || ang_dist_deg(mid, c) > margin + 0.5 {
@@ -174,9 +219,11 @@ pub struct Placed {
 pub fn place(frames: &[Option<FrameInfo>], ref_idx: usize, cat: &[CatStar], margin: f64, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool) -> Result<Placed, String> {
     let n = frames.len();
     let rf = frames.get(ref_idx).and_then(|f| f.as_ref()).ok_or("reference")?;
-    let rs = solve_frame(rf, cat, margin)?;
+    let fields = Fields::new(frames, cat, margin);
+    let rs = solve_frame(rf, &fields)?;
     let plane = Plane { w: rs.w.clone() };
     let zr = zero_point(rf, &rs, cat);
+    let look = Lookup::new(&rf.stars, 3.0);
     let done = AtomicUsize::new(1);
     type P = (f64, f64);
     type One = (AlignResult, Vec<(P, P)>, Option<(Affine, [f64; 7], [f64; 7])>);
@@ -191,7 +238,7 @@ pub fn place(frames: &[Option<FrameInfo>], ref_idx: usize, cat: &[CatStar], marg
             let s = if i == ref_idx {
                 &rs
             } else {
-                let r = solve_frame(f, cat, margin);
+                let r = solve_frame(f, &fields);
                 progress(done.fetch_add(1, Ordering::Relaxed) + 1, n);
                 match r {
                     Ok(s) => own = s,
@@ -219,7 +266,7 @@ pub fn place(frames: &[Option<FrameInfo>], ref_idx: usize, cat: &[CatStar], marg
             }
             // brightness: against the reference's stars where the two overlap, else through the catalogue
             let ex = f.exptime / rf.exptime;
-            let near = pairs_at(&f.stars, &rf.stars, &t, 3.0);
+            let near = pairs_at(&f.stars, &look, &t, 3.0);
             let a = if near.len() >= 40 {
                 let m = measure(&f.stars, &rf.stars, t, &near);
                 AlignResult { t, n_match: s.pairs.len(), rms, flux_ratio: m.flux_ratio / ex, flux_local_min: m.flux_local_min / ex }
@@ -245,7 +292,8 @@ pub fn place(frames: &[Option<FrameInfo>], ref_idx: usize, cat: &[CatStar], marg
 
 /// Align all frames on the star catalogue (`place`). The frames it does not place go by their stars
 /// onto the others, and are checked against them as without the catalogue; the ones it placed
-/// need no check by other frames. `mosaic` off: frames that miss the reference frame are left out.
+/// need no check by other frames. Left out: frames that miss the reference frame (`mosaic` off), or
+/// that lie apart from the mosaic it belongs to.
 pub fn align_on(
     frames: &[Option<FrameInfo>],
     ref_idx: usize,
@@ -274,6 +322,37 @@ pub fn align_on(
             }
         }
     }
+    // Mosaic: only what hangs together with the reference frame, each frame no further from the next
+    // than a frame's diagonal. The catalogue knows the place of any frame: two targets in one folder
+    // would otherwise share a canvas with the empty sky between them (60 degrees are 60 000 px)
+    if mosaic {
+        let at: Vec<Option<((f64, f64), f64)>> = (0..frames.len())
+            .map(|i| {
+                let (f, a) = (frames[i].as_ref()?, p.aligns[i]?);
+                Some((a.t.apply(f.w as f64 / 2.0, f.h as f64 / 2.0), (f.w as f64).hypot(f.h as f64) * a.t.scale()))
+            })
+            .collect();
+        let mut on = vec![false; frames.len()];
+        on[ref_idx] = true;
+        let mut todo = vec![ref_idx];
+        while let Some(i) = todo.pop() {
+            let Some((c, d)) = at[i] else { continue };
+            for j in 0..frames.len() {
+                if let Some((c1, d1)) = at[j].filter(|_| !on[j]) {
+                    if (c.0 - c1.0).hypot(c.1 - c1.1) <= (d + d1) / 2.0 {
+                        on[j] = true;
+                        todo.push(j);
+                    }
+                }
+            }
+        }
+        for i in 0..frames.len() {
+            if p.aligns[i].is_some() && !on[i] {
+                p.aligns[i] = None;
+                far += 1;
+            }
+        }
+    }
     let open: Vec<bool> = (0..frames.len()).map(|i| frames[i].is_some() && !p.solved[i]).collect();
     let mut by_stars = 0;
     if open.iter().any(|&o| o) && !cancel.load(Ordering::Relaxed) {
@@ -290,7 +369,7 @@ pub fn align_on(
         }
     }
     crate::gpu::log(&format!(
-        "star catalogue: {} of {} frames placed ({by_stars} more by the stars of other frames, {far} off the reference), {:.2}s; reference {}",
+        "star catalogue: {} of {} frames placed ({by_stars} more by the stars of other frames, {far} left out: another place in the sky), {:.2}s; reference {}",
         p.solved.iter().filter(|&&s| s).count(),
         frames.iter().flatten().count(),
         t0.elapsed().as_secs_f64(),
@@ -412,7 +491,7 @@ mod tests {
             .map(|_| CatStar { ra: (340.0 + 40.0 * r()).rem_euclid(360.0), dec: 58.0 + 16.0 * r(), mag: (12.0 + 2.5 * r().powf(1.0).max(1e-4).log10() * 0.8) as f32 })
             .collect();
         // panels that do not touch each other, one mirrored, one through thick cloud
-        let c = [(355.0, 65.0), (355.1, 65.1), (5.0, 66.0), (345.0, 68.0), (355.0, 71.0), (354.9, 65.0)];
+        let c = [(355.0, 65.0), (355.1, 65.1), (3.0, 66.5), (346.5, 67.0), (355.0, 69.2), (354.9, 65.0)];
         let mut f: Vec<Option<FrameInfo>> = c.iter().enumerate().map(|(i, &c)| frame(&format!("f{i}"), &cat, c, 3.0 * i as f64, i == 3, 12.0, &mut r)).collect();
         let few = f[5].as_mut().unwrap();
         few.stars.truncate(6);
@@ -454,9 +533,24 @@ mod tests {
         // without mosaic the panels that miss the reference are left out
         let q = align_on(&f, 0, false, &cat, 0.5, &|_, _| {}, &none).unwrap();
         assert_eq!(q.aligns.iter().map(|a| a.is_some()).collect::<Vec<_>>(), [true, true, false, false, false, false]);
+        // a second target far off in the same folder: matched, but not put on the canvas
+        let mut two = f.clone();
+        two[4] = frame("far", &cat, (15.0, 71.5), 10.0, false, 12.0, &mut r);
+        let q = align_on(&two, 0, true, &cat, 0.5, &|_, _| {}, &none).unwrap();
+        assert!(q.solved[4] && q.aligns[4].is_none() && q.aligns[3].is_some());
         // another part of the sky: nothing matches
         let away: Vec<CatStar> = cat.iter().map(|s| CatStar { ra: s.ra, dec: 132.0 - s.dec, mag: s.mag }).collect();
         assert!(align_on(&f, 0, true, &away, 0.5, &|_, _| {}, &none).is_err());
+    }
+
+    #[test]
+    fn reference_of_stacked_files_does_not_change_from_start_to_start() {
+        let f = |w: usize, h: usize, own: bool, n: usize| Some(FrameInfo { w, h, n_sub: 100, by_fitstack: own, n_stars: n, ..blank() });
+        // a camera's stack and a re-stack of another size: the camera's, however many stars
+        let v = [f(2002, 3601, true, 14000), f(2160, 3840, false, 12000)];
+        for _ in 0..50 {
+            assert_eq!(crate::pipeline::choose_reference(&v), Some(1));
+        }
     }
 
     #[test]

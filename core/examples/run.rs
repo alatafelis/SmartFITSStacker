@@ -283,6 +283,7 @@ fn main() {
                 gain: gain_of(f, &v[i]),
                 w: f.w,
                 h: f.h,
+                planes: f.planes,
                 group: v[i].group,
                 // EQUALW: every frame the same weight (to compare with the SNR weighting)
                 weight: if std::env::var("EQUALW").is_ok() { 1.0 } else { ((rf.noise / (f.noise * gain_of(f, &v[i])).max(1e-9)).powi(2)).clamp(0.02, 500.0) },

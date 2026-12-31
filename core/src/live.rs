@@ -162,7 +162,8 @@ impl<'a> LiveCanvas<'a> {
 /// Display stretch of a live image from its filled pixels only (strips not reached yet are 0
 /// and would pull the statistics down).
 pub fn live_stf(data: &[f32], n: usize, planes: usize) -> crate::stretch::Stf {
-    let idx: Vec<usize> = (0..n).filter(|&i| (0..planes).any(|c| data[c * n + i] != 0.0)).collect();
+    // (the statistics take 200 000 pixels at most: a sample of the filled ones is enough)
+    let idx: Vec<usize> = (0..n).step_by((n / 400_000).max(1)).filter(|&i| (0..planes).any(|c| data[c * n + i] != 0.0)).collect();
     if idx.is_empty() {
         return crate::stretch::auto_stf(data, n, planes, false, 0.22);
     }
