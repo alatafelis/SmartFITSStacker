@@ -374,9 +374,9 @@ fn main() {
             std::sync::Arc::new(fitstack_core::live::Live {
                 interval,
                 sink: Box::new(move |ev| {
-                    if let fitstack_core::live::LiveEvent::Image { w, h, planes, data, done, total, pass, passes } = ev {
-                        let stf = fitstack_core::live::live_stf(&data, w * h, planes);
-                        let rgba = fitstack_core::stretch::to_rgba8(&data, w, h, planes, &stf);
+                    if let fitstack_core::live::LiveEvent::Image { w, h, planes, data, done, total, pass, passes, .. } = ev {
+                        let stf = fitstack_core::live::live_stf(data, w * h, planes);
+                        let rgba = fitstack_core::stretch::to_rgba8(data, w, h, planes, &stf);
                         let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("live #{k} pass {}/{} {done}/{total} {w}x{h}", pass + 1, passes);
                         if let Ok(d) = std::env::var("LIVEDUMP") {
@@ -388,6 +388,7 @@ fn main() {
                         }
                     }
                 }),
+                ready: Box::new(|| true),
             })
         }),
     };

@@ -2677,11 +2677,11 @@ impl<T: Clone> Kept<T> {
     }
 }
 
-/// RAM for frames kept that way: a third of what is free, at most 16 GB (2 GB when it cannot be
+/// RAM for frames kept that way: a third of what is free (2 GB when it cannot be
 /// read). No floor: with little free RAM, reading again is better than running out of memory.
 pub(crate) fn kept_limit() -> usize {
     match crate::sysmem::available() {
-        Some(a) => (a.0 as usize / 3).min(16 << 30),
+        Some(a) => a.0 as usize / 3,
         None => 2 << 30,
     }
 }
@@ -3015,7 +3015,7 @@ pub fn stack(
     let nstrips = ch.div_ceil(rows);
     let out_gb = (npx * planes * 4 + npx * 2) as f64 / 1e9;
     progress(0.0, &trf!("キャンバス {cw}×{ch}（{nstrips}分割、出力 {out_gb:.1} GB）", "Canvas {cw}×{ch} ({nstrips} strips, output {out_gb:.1} GB)"));
-    let live = o.live.as_deref().map(|l| crate::live::LiveCanvas::new(l, cw, ch, planes));
+    let live = o.live.as_ref().map(|l| crate::live::LiveCanvas::new(l, cw, ch, planes));
     let live = live.as_ref();
 
     #[cfg(feature = "gpu")]
@@ -4305,7 +4305,8 @@ fn stack_region(
     // live view: after a frame, the image so far when due (`val` reads the running result)
     let snap = |pass: usize, k: usize, val: &(dyn Fn(usize, usize) -> Option<f32> + Sync)| {
         if let Some((l, y0)) = live {
-            if l.due() {
+            // (the last one always: a strip done within the interval stayed black until the end)
+            if l.due() || (pass + 1 == passes && k + 1 == frames.len()) {
                 l.image(y0, ch, k + 1, frames.len(), pass, passes, val);
             }
         }

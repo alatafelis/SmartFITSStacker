@@ -1082,6 +1082,15 @@ fn stack_canvas_plan(
                             t_wait += w;
                             t_live += tl.elapsed().as_secs_f64() - w;
                         }
+                        // the strip as it ends: done within the interval it stayed black on the
+                        // live view until the whole stack ended
+                        if let (Some(l), Some(rows)) = (live, dirty.take().filter(|_| pass_list.last() == Some(&pass))) {
+                            let tl = Instant::now();
+                            let pl = live_start(g, l, &bufs, (drizzle, pass, clip), o, (cw, sh, ya, planes), rows, (nrecv, sel.len()), npass - 1, npass);
+                            let w = live_finish(g, l, pl, cancel)?;
+                            t_wait += w;
+                            t_live += tl.elapsed().as_secs_f64() - w;
+                        }
                         break;
                     }
                     // accumulate in file order within the batch (the loaders finish in any order)

@@ -310,6 +310,15 @@ fn pic(rgba: &[u8], w: usize, h: usize) -> Pic {
     Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba))
 }
 
+/// A live image on its way to the window: the next one is made once this is dropped.
+struct Unseen(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Unseen {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 enum Msg {
     Progress(f32, String),
     /// frame index, result, whether it came from the analysis cache
@@ -335,7 +344,7 @@ enum Msg {
     Preview(usize, PathBuf, Pic),
     /// live view: the frame being added / the image so far, with a label
     LiveFrame(PathBuf),
-    LiveImage(Pic, String),
+    LiveImage(Pic, String, Unseen),
     Saved(Result<String, String>),
     /// something done in the background, for the status line
     Note(String),
@@ -846,6 +855,12 @@ struct App {
     live_mode: LiveMode,
     /// while the live image is shown: its label (pass, frames)
     live_label: Option<String>,
+    /// the frame view was on screen at the last drawing
+    frame_shown: bool,
+    /// the frame followed while it was not: its preview is still to be read
+    preview_late: bool,
+    /// when the preview being read was asked for
+    preview_at: Option<std::time::Instant>,
     frame_view: ImageView,
     stack: Option<Arc<StackResult>>,
     stack_info: String,
@@ -1384,6 +1399,9 @@ impl App {
             layout: Layout::Auto,
             live_mode: LiveMode::Off,
             live_label: None,
+            frame_shown: false,
+            preview_late: false,
+            preview_at: None,
             frame_view: ImageView::new(),
             stack: None,
             stack_info: String::new(),
@@ -2464,27 +2482,57 @@ impl App {
     /// stretched image so far to the UI.
     fn live_sink(&self, ctx: &egui::Context) -> Option<Arc<fitstack_core::live::Live>> {
         use fitstack_core::live::{Live, LiveEvent};
-        let interval = match self.live_mode {
+        let interval: f64 = match self.live_mode {
             LiveMode::Off => return None,
             LiveMode::Sec1 => 1.0,
             LiveMode::Every => 0.0,
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
         let tx = std::sync::Mutex::new(self.tx.clone());
         let ctx = ctx.clone();
+        // the frame being added is followed at most this often: every strip goes through all the
+        // frames (hundreds a second), and each one followed is read and shown
+        let frame_gap = Duration::from_secs_f64(interval.max(0.2));
+        let frame_at = std::sync::Mutex::new(None::<Instant>);
+        let unseen = Arc::new(AtomicBool::new(false));
+        let unseen2 = unseen.clone();
+        // the picture so far, its stretch, when that was worked out and for which pass
+        type Shown = (egui::ColorImage, stretch::Stf, Instant, usize);
+        let shown = std::sync::Mutex::new(None::<Shown>);
         Some(Arc::new(Live {
             interval,
+            ready: Box::new(move || !unseen2.load(Ordering::Acquire)),
             sink: Box::new(move |ev| {
                 let msg = match ev {
-                    LiveEvent::Frame(p) => Msg::LiveFrame(p),
-                    LiveEvent::Image { w, h, planes, data, done, total, pass, passes } => {
-                        let stf = fitstack_core::live::live_stf(&data, w * h, planes);
-                        let rgba = stretch::to_rgba8(&data, w, h, planes, &stf);
+                    LiveEvent::Frame(p) => {
+                        let mut at = frame_at.lock().unwrap();
+                        if at.is_some_and(|t| t.elapsed() < frame_gap) {
+                            return;
+                        }
+                        *at = Some(Instant::now());
+                        Msg::LiveFrame(p)
+                    }
+                    LiveEvent::Image { w, h, planes, data, rows, done, total, pass, passes } => {
+                        // the stretch is worked out now and then; in between only the rows that
+                        // changed are drawn again (one strip of many)
+                        let mut shown = shown.lock().unwrap();
+                        let (img, rows) = match shown.as_mut().filter(|s| s.0.size == [w, h] && s.3 == pass && s.2.elapsed() < Duration::from_millis(500)) {
+                            Some(s) => (s, rows),
+                            None => {
+                                let stf = fitstack_core::live::live_stf(data, w * h, planes);
+                                let img = shown.take().map(|s| s.0).filter(|i| i.size == [w, h]).unwrap_or_else(|| egui::ColorImage::filled([w, h], Color32::BLACK));
+                                (shown.insert((img, stf, Instant::now(), pass)), (0, h))
+                            }
+                        };
+                        stretch::rows_rgba8(data, w, h, planes, &img.1, rows.0, &mut img.0.as_raw_mut()[rows.0 * w * 4..rows.1 * w * 4]);
                         let label = if passes > 1 {
                             trf!("途中経過  パス{}/{}  {}/{}枚", "In progress  pass {}/{}  {}/{} frames", pass + 1, passes, done, total)
                         } else {
                             trf!("途中経過  {}/{}枚", "In progress  {}/{} frames", done, total)
                         };
-                        Msg::LiveImage(pic(&rgba, w, h), label)
+                        unseen.store(true, Ordering::Release);
+                        Msg::LiveImage(Arc::new(img.0.clone()), label, Unseen(unseen.clone()))
                     }
                 };
                 let _ = tx.lock().unwrap().send(msg);
@@ -2510,6 +2558,8 @@ impl App {
     }
 
     fn start_preview(&mut self, i: usize, ctx: &egui::Context) {
+        self.preview_late = false;
+        self.preview_at = Some(std::time::Instant::now());
         let path = self.frames[i].path.clone();
         let choice = self.cfa_sel.choice();
         let filt = self.frames[i].info.as_ref().map(|x| x.filter.clone());
@@ -3711,19 +3761,26 @@ impl App {
                     }
                 }
                 Msg::LiveFrame(path) => {
-                    // follow the frame being added (selection, thumbnail list, frame view)
-                    if self.job == Job::Stack {
+                    // follow the frame being added (selection, thumbnail list, frame view), once the
+                    // one before is on screen: moving on at every frame, the frame view stayed empty
+                    let reading = self.frame_shown && self.preview_at.is_some_and(|t| t.elapsed().as_secs() < 3);
+                    if self.job == Job::Stack && !reading {
                         if let Some(i) = self.frames.iter().position(|f| f.path == path) {
                             if self.selected != Some(i) {
                                 self.selected = Some(i);
                                 self.scroll_to_sel = true;
                                 self.update_frame_marks();
-                                self.start_preview(i, ctx);
+                                // (read and drawn only when it can be seen)
+                                if self.frame_shown {
+                                    self.start_preview(i, ctx);
+                                } else {
+                                    self.preview_late = true;
+                                }
                             }
                         }
                     }
                 }
-                Msg::LiveImage(img, label) => {
+                Msg::LiveImage(img, label, _unseen) => {
                     if self.job == Job::Stack {
                         let first = self.live_label.is_none();
                         let [w, h] = img.size;
@@ -3738,6 +3795,7 @@ impl App {
                     }
                 }
                 Msg::Preview(i, path, img) => {
+                    self.preview_at = None;
                     // ignore previews of a folder that has been replaced meanwhile
                     if self.selected == Some(i)
                         && self.frames.get(i).map(|f| f.path == path).unwrap_or(false)
@@ -5389,6 +5447,14 @@ impl App {
                 Layout::Single => false,
                 Layout::Auto => tall,
             };
+        self.frame_shown = split || self.view == View::Frame;
+        if self.frame_shown && self.preview_late {
+            self.preview_late = false;
+            if let Some(i) = self.selected.filter(|&i| i < self.frames.len()) {
+                let ctx = ui.ctx().clone();
+                self.start_preview(i, &ctx);
+            }
+        }
         // version at the right edge only when there is room for it: the buttons do not shrink,
         // and on a narrow window they were drawn over it ("スタック結果 ma選択フレームacker").
         // The window title carries the version too.

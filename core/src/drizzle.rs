@@ -225,7 +225,8 @@ pub fn drizzle_region(
     // live view: the image so far when due (`val` reads the running result)
     let snap = |pass: usize, k: usize, val: &(dyn Fn(usize, usize) -> Option<f32> + Sync)| {
         if let Some((l, y0)) = live {
-            if l.due() {
+            // (the last one always: a strip done within the interval stayed black until the end)
+            if l.due() || (pass + 1 == passes && k + 1 == frames.len()) {
                 l.image(y0, ch, k + 1, frames.len(), pass, passes, val);
             }
         }
