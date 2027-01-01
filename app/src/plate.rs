@@ -156,9 +156,8 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// `get` in a thread of its own, so that a cancel does not wait for the network. `wait`: seconds given
-/// to the server (`MAX_WAIT_S`, less when none answered a moment ago).
-fn get_text(url: String, wait: u64, cancel: &AtomicBool) -> Result<String, String> {
+/// `get` in a thread of its own, so that a cancel does not wait for the network.
+fn get_text(url: String, cancel: &AtomicBool) -> Result<String, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(get(&url));
@@ -169,65 +168,89 @@ fn get_text(url: String, wait: u64, cancel: &AtomicBool) -> Result<String, Strin
             Ok(r) => return r.map(|b| String::from_utf8_lossy(&b).into_owned()),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(net_err("-")),
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(cancelled()),
-            Err(_) if t.elapsed().as_secs() > wait => return Err(net_err("timeout")),
+            Err(_) if t.elapsed().as_secs() > MAX_WAIT_S => return Err(net_err("timeout")),
             Err(_) => {}
         }
     }
 }
 
-/// Servers that did not answer (index in `HOSTS`): asked last, as a large mosaic asks several times
-/// and each time out takes a minute. When none answers, the next alignment tries them all again.
-fn down() -> std::sync::MutexGuard<'static, Vec<usize>> {
-    static DOWN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    DOWN.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn down_add(k: usize) {
-    let mut d = down();
-    if !d.contains(&k) {
-        d.push(k);
-    }
-}
-
-/// The stars for `q`: from a kept list that covers it, else from the first server that has them
-/// (then kept).
-fn catalogue(q: CatQuery, year: f64, wait: u64, say: &dyn Fn(String), cancel: &AtomicBool) -> Result<Vec<CatStar>, String> {
-    let dir = catalogue_dir();
-    let mut kept: Vec<(CatQuery, PathBuf)> = std::fs::read_dir(&dir)
+/// The lists kept on disk.
+fn kept_lists() -> Vec<(CatQuery, PathBuf)> {
+    let mut v: Vec<(CatQuery, PathBuf)> = std::fs::read_dir(catalogue_dir())
         .map(|d| d.flatten().filter_map(|e| Some((CatQuery::from_file_name(&e.file_name().to_string_lossy())?, e.path()))).collect())
         .unwrap_or_default();
-    kept.retain(|k| k.0.covers(&q));
-    // the one with the least around the field
-    kept.sort_by(|a, b| a.0.radius.total_cmp(&b.0.radius));
-    for (_, p) in kept {
-        if let Ok(v) = std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| wcs::parse_stars(&t, year)) {
-            if !v.is_empty() {
-                log(&format!("plate solve: {} stars from {}", v.len(), p.display()));
-                return Ok(v);
-            }
+    v.sort_by(|a, b| a.1.cmp(&b.1));
+    v
+}
+
+/// A kept list. None: damaged (then it is deleted, to be fetched again).
+fn read_kept(p: &Path, year: f64) -> Option<Vec<CatStar>> {
+    let v = std::fs::read_to_string(p).ok().and_then(|t| wcs::parse_stars(&t, year).ok()).filter(|v| !v.is_empty());
+    match &v {
+        Some(v) => log(&format!("plate solve: {} stars from {}", v.len(), p.display())),
+        None => {
+            log(&format!("plate solve: {} is damaged, deleted", p.display()));
+            let _ = std::fs::remove_file(p);
         }
-        // damaged: fetched again
-        let _ = std::fs::remove_file(&p);
     }
+    v
+}
+
+/// Seconds before a field no server gave is asked for again.
+const AGAIN_S: u64 = 600;
+
+/// Fields that could not be fetched a moment ago, and when.
+fn failed() -> std::sync::MutexGuard<'static, Vec<(CatQuery, std::time::Instant)>> {
+    static FAILED: std::sync::Mutex<Vec<(CatQuery, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+    FAILED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ask for everything again at the next stack (the user switched plate solving on).
+pub fn retry() {
+    failed().clear();
+}
+
+/// The server is there but has too much to do.
+fn busy(e: &str) -> bool {
+    e.contains("503") || e.contains("429")
+}
+
+/// The stars for `q` from the first server that has them (then kept). `down`: servers (index in
+/// `HOSTS`) that gave nothing in this alignment, not asked again in it. `have`: there are stars of
+/// other parts of the frames' sky already; then only ESA is asked: the mirrors are slow (over a
+/// minute) or gone, and the frames of a missing part mostly match on the parts beside it.
+#[allow(clippy::too_many_arguments)]
+fn catalogue(q: CatQuery, year: f64, have: bool, down: &mut Vec<usize>, part: &str, say: &dyn Fn(String), cancel: &AtomicBool) -> Result<Vec<CatStar>, String> {
     let mut why = String::new();
-    let down = down().clone();
-    let mut order: Vec<_> = base_urls().into_iter().zip(HOSTS).enumerate().collect();
-    order.sort_by_key(|(k, _)| down.contains(k));
-    if down.len() == order.len() {
-        // all of them, a moment ago (no connection): not again for every part of the sky
-        return Err(net_err("-"));
-    }
-    for (k, ((base, esa), (host, _))) in order {
-        say(trf!("星表（Gaia DR3）を取得しています…（{host}）", "Fetching the star catalogue (Gaia DR3)… ({host})"));
-        match fetch(&base, esa, q, year, wait, cancel) {
+    for (k, ((base, esa), (host, _))) in base_urls().into_iter().zip(HOSTS).enumerate() {
+        if down.contains(&k) || have && !esa {
+            continue;
+        }
+        say(trf!("保存されていない範囲の星表（Gaia DR3）を取得しています {part}…（{host}）", "Fetching the star catalogue (Gaia DR3) for a part of the sky not kept yet {part}… ({host})"));
+        // ESA refuses for a moment after a few queries in a row: once more, after a pause
+        let mut r = fetch(&base, esa, q, year, cancel);
+        for pause in [4, 10] {
+            match &r {
+                Err(e) if esa && busy(e) => log(&format!("plate solve: {host}: {e}; again in {pause} s")),
+                _ => break,
+            }
+            for _ in 0..pause * 10 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r = fetch(&base, esa, q, year, cancel);
+        }
+        match r {
             Ok((q, txt, v)) => {
-                keep(&dir, &q, &txt);
+                keep(&catalogue_dir(), &q, &txt);
                 return Ok(v);
             }
             Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
             Err(e) => {
                 log(&format!("plate solve: {host}: {e}"));
-                down_add(k);
+                down.push(k);
                 // the first server is the one that matters to the user
                 if why.is_empty() {
                     why = e;
@@ -235,16 +258,16 @@ fn catalogue(q: CatQuery, year: f64, wait: u64, say: &dyn Fn(String), cancel: &A
             }
         }
     }
-    Err(why)
+    Err(if why.is_empty() { net_err("-") } else { why })
 }
 
 /// The stars for `q` from one server: what was asked in the end, the reply and its stars.
-fn fetch(base: &str, esa: bool, mut q: CatQuery, year: f64, wait: u64, cancel: &AtomicBool) -> Result<(CatQuery, String, Vec<CatStar>), String> {
+fn fetch(base: &str, esa: bool, mut q: CatQuery, year: f64, cancel: &AtomicBool) -> Result<(CatQuery, String, Vec<CatStar>), String> {
     for _ in 0..6 {
         let url = format!("{base}{}", if esa { q.esa_path() } else { q.vizier_path() });
         log(&format!("plate solve: GET {url}"));
         let t = std::time::Instant::now();
-        let txt = get_text(url, wait, cancel)?;
+        let txt = get_text(url, cancel)?;
         let v = wcs::parse_stars(&txt, year)?;
         log(&format!("plate solve: {} stars, {} bytes, {:.1} s", v.len(), txt.len(), t.elapsed().as_secs_f64()));
         if !esa && v.len() >= CAT_MAX_ROWS {
@@ -284,55 +307,52 @@ pub fn align(
     cancel: &AtomicBool,
 ) -> Result<(sky::Placed, Vec<CatStar>), String> {
     let year = frames[ref_idx].as_ref().and_then(frame_time).map_or(2026.0, |t| 1970.0 + t / 31_557_600.0);
-    // no server answered the last time (no connection): asked again, as it may be back, but without
-    // the long wait for each
-    static SILENT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    // (held for a moment only, never while the network is waited for)
-    let silent = || SILENT.lock().unwrap_or_else(|e| e.into_inner());
-    let short = silent().is_some_and(|t| t.elapsed().as_secs() < 600);
-    let wait = if short { 10 } else { MAX_WAIT_S };
-    if down().len() == HOSTS.len() {
-        down().clear();
-    }
+    let mut down = Vec::new();
     let mut last = tr("ヘッダーに座標か焦点距離がありません", "no position or focal length in the header").to_string();
     // the header's pointing is usually good to a fraction of a degree; once more, wider, if not
     for margin in sky::MARGINS {
-        let q = sky::fields(frames, margin);
         let mut cat = Vec::new();
-        // a few parts of a wide mosaic at a time (the first alone: it shows which server answers)
-        let next = std::sync::atomic::AtomicUsize::new(1);
-        let mut got: Vec<Result<Vec<CatStar>, String>> = q.first().map(|q| catalogue(*q, year, wait, say, cancel)).into_iter().collect();
-        std::thread::scope(|sc| {
-            let work = || {
-                let mut v = Vec::new();
-                while let Some(q) = q.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    v.push(catalogue(*q, year, wait, say, cancel));
-                }
-                v
-            };
-            let hands: Vec<_> = (0..q.len().saturating_sub(1).min(3)).map(|_| sc.spawn(work)).collect();
-            for h in hands {
-                match h.join() {
-                    Ok(v) => got.extend(v),
-                    Err(_) => log("plate solve: a thread fetching the star catalogue stopped"),
-                }
+        // the lists kept on disk first; only the parts of the sky that none of them holds are fetched
+        let q = loop {
+            let kept = kept_lists();
+            let (used, q) = sky::needed(frames, margin, &kept.iter().map(|k| k.0).collect::<Vec<_>>());
+            let lists: Vec<_> = used.iter().map(|&i| read_kept(&kept[i].1, year)).collect();
+            if lists.iter().all(|l| l.is_some()) {
+                cat.extend(lists.into_iter().flatten().flatten());
+                break q;
             }
-        });
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
+            // (one was damaged and is gone now: looked at again without it. One that cannot be
+            // deleted must not hold the stack here)
+            if used.iter().zip(&lists).any(|(&i, l)| l.is_none() && kept[i].1.exists()) {
+                cat.extend(lists.into_iter().flatten().flatten());
+                break q;
+            }
+        };
+        // what no server gave a moment ago is not asked for at every stack: its frames go by their stars
+        failed().retain(|f| f.1.elapsed().as_secs() < AGAIN_S);
+        let (skip, q): (Vec<_>, Vec<_>) = q.into_iter().partition(|q| failed().iter().any(|f| f.0.file_name() == q.file_name()));
+        if !skip.is_empty() {
+            log(&format!("plate solve: {} part(s) of the catalogue could not be fetched a moment ago, not asked for again yet", skip.len()));
+            last = tr("星表を取得できなかったので、10分間は問い合わせません。すぐ試すときはプレートソルブを入れ直してください", "the star catalogue could not be fetched; not asked for again for 10 minutes. To try at once, switch plate solving off and on").into();
         }
-        for r in got {
-            match r {
+        // one after another: ESA answered three requests at once with "service unavailable"
+        let n = q.len();
+        let mut told = false;
+        for (k, q) in q.into_iter().enumerate() {
+            let part = if n > 1 { format!("{}/{n}", k + 1) } else { String::new() };
+            match catalogue(q, year, !cat.is_empty(), &mut down, &part, say, cancel) {
                 Ok(v) => cat.extend(v),
-                // the frames of that part go by their stars
-                Err(e) => last = e,
+                Err(_) if cancel.load(Ordering::Relaxed) => return Err(cancelled()),
+                // the frames of that part go by the parts beside it, or by their stars
+                Err(e) => {
+                    failed().push((q, std::time::Instant::now()));
+                    // (the first one says why; the later ones only that nobody is left to ask)
+                    if !told {
+                        last = e;
+                        told = true;
+                    }
+                }
             }
-        }
-        // (counted from the first time: with short waits only, a slow server would never be heard)
-        if !(cat.is_empty() && down().len() == HOSTS.len()) {
-            *silent() = None;
-        } else if !short {
-            *silent() = Some(std::time::Instant::now());
         }
         if cat.is_empty() {
             break;
@@ -361,7 +381,7 @@ mod tests {
     fn fetch_from_test_server() {
         let q = CatQuery { ra: 38.75, dec: 61.58, radius: 1.5, mag: 11.0 };
         for (base, esa) in base_urls() {
-            let r = fetch(&base, esa, q, 2026.0, MAX_WAIT_S, &AtomicBool::new(false));
+            let r = fetch(&base, esa, q, 2026.0, &AtomicBool::new(false));
             println!("RESULT {base} {:?}", r.as_ref().map(|v| (v.2.len(), v.2[0])));
         }
     }

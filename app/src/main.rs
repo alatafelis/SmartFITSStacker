@@ -3,6 +3,7 @@
 use eframe::egui;
 
 mod compare_ui;
+mod letgo;
 mod plate;
 mod vram;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
@@ -103,13 +104,13 @@ pub fn files_bytes<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> u64 
 }
 
 /// Before a job: what to do if the free VRAM is short of what a GPU stack needs (`vram::make_room`:
-/// the user's command, stopped when the job is cancelled, and naming what holds VRAM).
-fn set_gpu_hook(use_gpu: bool, cmd: &str, cancel: &Arc<AtomicBool>) {
+/// the programs holding it are asked to let go when `take` is on, and named).
+fn set_gpu_hook(use_gpu: bool, take: bool, cancel: &Arc<AtomicBool>) {
     // the other GPU work (background level solve) follows the same setting
     fitstack_core::gpu::set_wanted(use_gpu);
     if use_gpu {
-        let (cmd, cancel) = (cmd.to_string(), cancel.clone());
-        fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(&cmd, &cancel))));
+        let cancel = cancel.clone();
+        fitstack_core::gpu::set_vram_hook(Some(Arc::new(move |_need, _free| vram::make_room(take, &cancel))));
         // the VRAM other programs hold (the driver's budget may not show it)
         fitstack_core::gpu::set_vram_probe(Some(Arc::new(vram::others_dedicated)));
     } else {
@@ -325,8 +326,8 @@ enum Msg {
     ),
     /// background re-evaluation finished (request number, verdicts)
     Evaluated(u64, Vec<Verdict>),
-    /// result + preview, both prepared in the worker
-    StackDone(Box<Result<(StackResult, Pic), String>>),
+    /// result, preview and crop, all prepared in the worker
+    StackDone(Box<Result<(StackResult, Pic, [f32; 4]), String>>),
     /// strictness comparison: the verdicts of the five choices (None: cancelled)
     CompareVerdicts(Option<Vec<Vec<Verdict>>>),
     /// strictness comparison finished
@@ -345,8 +346,8 @@ enum Msg {
     SearchProgress(usize, usize),
     Found(Vec<FoundFits>),
     CometMark(usize, PathBuf, Option<(f64, f64)>, (f64, f64)),
-    /// both results and their previews
-    CometDone(Result<([StackResult; 2], [Pic; 2]), String>),
+    /// both results, their previews and the crop for both
+    CometDone(Result<([StackResult; 2], [Pic; 2], [f32; 4]), String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -830,7 +831,6 @@ struct App {
     use_gpu: bool,
     /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
     /// whether to take RAM from idle programs when short (`vram::take_ram`)
-    gpu_free_cmd: String,
     unload_ai: bool,
     gpu_name: Arc<std::sync::OnceLock<Option<String>>>,
     /// zoom and pan both views had after the last sync in the side-by-side view
@@ -932,6 +932,8 @@ struct App {
     /// their previews, and the preview of `stack`
     comet_pics: Option<[Pic; 2]>,
     stack_pic: Option<Pic>,
+    /// the automatic crop of the result shown (comet mode: of both)
+    crop_auto: Option<[f32; 4]>,
     comet_view: usize,
     /// requests to the single preview worker (holding an arrow key must not start a thread and a
     /// full-resolution read per key repeat; the worker always takes the newest request)
@@ -969,7 +971,6 @@ struct Settings {
     distortion: Option<bool>,
     low_memory: Option<bool>,
     gpu: Option<bool>,
-    gpu_free_cmd: Option<String>,
     unload_ai: Option<bool>,
     /// since 0.8.3 (on by default): take RAM and VRAM from idle programs when short
     take_memory: Option<bool>,
@@ -1371,7 +1372,6 @@ impl App {
             night_switched: false,
             away_since: None,
             use_gpu: true,
-            gpu_free_cmd: String::new(),
             unload_ai: true,
             gpu_name: Arc::new(std::sync::OnceLock::new()),
             split_last: (1.0, Vec2::ZERO),
@@ -1448,6 +1448,7 @@ impl App {
             comet_results: None,
             comet_pics: None,
             stack_pic: None,
+            crop_auto: None,
             comet_view: 1,
             preview_tx: None,
             settings_checked: std::time::Instant::now(),
@@ -1518,7 +1519,6 @@ impl App {
             distortion: Some(self.distortion_on),
             low_memory: Some(self.low_memory),
             gpu: Some(self.use_gpu),
-            gpu_free_cmd: Some(self.gpu_free_cmd.clone()),
             unload_ai: Some(self.unload_ai),
             take_memory: Some(self.unload_ai),
             flatten: Some(self.flatten),
@@ -1658,9 +1658,6 @@ impl App {
         if let Some(v) = st.gpu {
             self.use_gpu = v;
         }
-        if let Some(c) = st.gpu_free_cmd {
-            self.gpu_free_cmd = c;
-        }
         // the old setting (off by default) is not carried over: on until turned off here
         if let Some(v) = st.take_memory {
             self.unload_ai = v;
@@ -1791,9 +1788,7 @@ impl App {
         self.stack_view.full_w = res.w;
         self.stack_view.full_h = res.h;
         if self.stack_view.crop.is_none() {
-            // one crop for both (so they can be layered), from the comet-aligned one: its frames
-            // are shifted against each other, so it is the smaller
-            self.stack_view.crop = Some(auto_crop(&rs[1], false));
+            self.stack_view.crop = Some(self.crop_for(&rs[1]));
         }
         self.stack = Some(res);
     }
@@ -1995,6 +1990,7 @@ impl App {
         self.comet_results = None;
         self.comet_pics = None;
         self.stack_pic = None;
+        self.crop_auto = None;
         self.stack = None;
         self.cmp = None;
         self.cmp_rect = None;
@@ -2166,6 +2162,12 @@ impl App {
                             p.solved.iter().filter(|&&s| s).count(),
                             infos.iter().flatten().count()
                         );
+                        // (said on the screen, too: otherwise they would only seem to have failed)
+                        let note = if p.elsewhere > 0 {
+                            trf!("{note}（離れた場所の {} 枚は使いません）", "{note} ({} frames elsewhere in the sky not used)", p.elsewhere)
+                        } else {
+                            note
+                        };
                         let _ = tx.send(Msg::Sky(Some(Arc::new((p.wcs.clone(), cat))), note));
                         Some(p)
                     }
@@ -2557,11 +2559,11 @@ impl App {
 
     /// Default crop of a result (usual auto crop).
     fn crop_for(&self, res: &StackResult) -> [f32; 4] {
-        match &self.comet_results {
-            // comet mode: the comet-aligned one's crop for both (see show_comet_result)
+        self.crop_auto.unwrap_or_else(|| match &self.comet_results {
+            // comet mode: the comet-aligned one's crop for both
             Some(rs) => auto_crop(&rs[1], false),
             None => auto_crop(res, self.mosaic),
-        }
+        })
     }
 
     /// Crop to the area every stacked frame covers.
@@ -2838,9 +2840,9 @@ impl App {
         let neutral = self.neutral_bg;
         let frames = frames;
         if let Some(cometf) = comet {
-            set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
+            set_gpu_hook(self.use_gpu, self.unload_ai, &self.cancel);
             std::thread::spawn(move || {
-                let r = (|| -> Result<([StackResult; 2], [Pic; 2]), String> {
+                let r = (|| -> Result<([StackResult; 2], [Pic; 2], [f32; 4]), String> {
                     let s1 = stack(
                         &frames,
                         &opts,
@@ -2871,7 +2873,10 @@ impl App {
                     }
                     // the previews here, not on the UI thread at every change of the tab
                     let pics = [stack_preview(&out[0]), stack_preview(&out[1])];
-                    Ok((out, pics))
+                    // one crop for both (so they can be layered), from the comet-aligned one: its
+                    // frames are shifted against each other, so it is the smaller
+                    let crop = auto_crop(&out[1], false);
+                    Ok((out, pics, crop))
                 })();
                 let _ = tx.send(Msg::CometDone(r));
                 ctx.request_repaint();
@@ -2879,8 +2884,9 @@ impl App {
             return;
         }
         let job = StackJob { frames, level_in, anchor, filt, filters, mixed };
-        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
+        set_gpu_hook(self.use_gpu, self.unload_ai, &self.cancel);
         let take = self.unload_ai;
+        let mosaic = self.mosaic;
         std::thread::spawn(move || {
             let send = |p: f32, m: String| {
                 let _ = tx.send(Msg::Progress(p, m));
@@ -2895,7 +2901,9 @@ impl App {
             // the preview is made here, not on the UI thread
             let res = res.map(|r| {
                 let p = stack_preview(&r);
-                (r, p)
+                // (0.8 s for a canvas of 13000 x 21000)
+                let crop = auto_crop(&r, mosaic);
+                (r, p, crop)
             });
             let _ = tx.send(Msg::StackDone(Box::new(res)));
             ctx.request_repaint();
@@ -3653,7 +3661,8 @@ impl App {
                     self.progress = 1.0;
                     let had_live = self.live_label.take().is_some();
                     match *r {
-                        Ok((res, img)) => {
+                        Ok((res, img, crop)) => {
+                            self.crop_auto = Some(crop);
                             self.stack_view.set(ctx, "stack", img.clone(), false);
                             self.stack_pic = Some(img);
                             self.comet_pics = None;
@@ -3771,7 +3780,8 @@ impl App {
                     self.progress = 1.0;
                     let had_live = self.live_label.take().is_some();
                     match r {
-                        Ok(([a, b], pics)) => {
+                        Ok(([a, b], pics, crop)) => {
+                            self.crop_auto = Some(crop);
                             self.comet_results = Some([Arc::new(a), Arc::new(b)]);
                             self.comet_pics = Some(pics);
                             self.wcs = None;
@@ -4543,11 +4553,14 @@ impl App {
                     ))
                     .changed()
                     && self.plate_solve
-                    && !self.net_ok
                 {
-                    // the only use of the network: asked for once, before anything is sent
-                    self.plate_solve = false;
-                    self.net_ask = true;
+                    // switched on again: servers that did not answer are asked again at once
+                    plate::retry();
+                    if !self.net_ok {
+                        // the only use of the network: asked for once, before anything is sent
+                        self.plate_solve = false;
+                        self.net_ask = true;
+                    }
                 }
                 ui.checkbox(&mut self.flatten, tr("フレームごとに背景の傾きを除去", "Remove the background gradient of each frame"));
                 let before = self.distortion_on;
@@ -4564,21 +4577,12 @@ impl App {
                 };
                 ui.checkbox(&mut self.use_gpu, trf!("GPUでスタック（{gname}）", "Stack on the GPU ({gname})"))
                     .on_hover_text(tr("失敗した場合は自動でCPU処理に切り替えます。ログ: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log", "Falls back to the CPU automatically if it fails. Log: %APPDATA%\\SmartFITSStacker\\SmartFITSStacker.log"));
-                ui.add_enabled_ui(self.use_gpu, |ui| {
-                    ui.checkbox(&mut self.unload_ai, tr("RAMが足りないとき、動いていないアプリのメモリを追い出す", "When RAM is short, push out the memory of idle programs"))
-                        .on_hover_text(tr(
-                            "読み込むファイルを置く分のRAMが足りないときだけ、1GB以上持っていて動いていないアプリ（どのアプリでも）のメモリを追い出します。消えるのではなくページファイルなどに移るだけで、そのアプリが次に使うとき戻ります。VRAMはWindowsがほかのアプリから取り上げないので、足りないときはVRAMを使っているアプリをログに出します。",
-                            "Only when there is not enough RAM for the files read: idle programs (any) holding 1 GB or more have their memory pushed out. It is not lost, only moved to the page file and the like, and comes back when they use it. Windows does not take VRAM from other programs; when VRAM is short, the programs holding it are named in the log.",
-                        ));
-                    ui.horizontal(|ui| {
-                        ui.label(tr("足りないときに実行", "When short, run"));
-                        ui.add(egui::TextEdit::singleline(&mut self.gpu_free_cmd).desired_width(220.0).hint_text(tr("例: ollama stop モデル名", "e.g. ollama stop model-name")))
-                            .on_hover_text(tr(
-                                "VRAMが足りないとき、ほかのアプリにVRAMを手放させるコマンド（上で外せないアプリ用。例: ollama stop モデル名、lms unload --all）。最長60秒待ちます。",
-                                "A command that makes another program let go of VRAM, run when it is short (for programs the option above cannot unload; e.g. ollama stop model-name, lms unload --all). Waits up to 60 s.",
-                            ));
-                    });
-                });
+                // (RAM is taken for stacks on the CPU, too)
+                ui.checkbox(&mut self.unload_ai, tr("メモリ（VRAM・RAM）が足りないとき、使っていないアプリから空ける", "When memory (VRAM, RAM) is short, take it from programs that are not using it"))
+                    .on_hover_text(tr(
+                        "足りないときだけ働きます。どのアプリが持っているかは自動で調べます。\nVRAM: 1GB以上持っているアプリがこのPCのローカルAIなら、モデルを外すよう頼みます。アプリは終了せず、次に使うときモデルを読み直します。回答中のAIと、AI以外のアプリには何もしません。\nRAM: 1GB以上持っていて動いていないアプリのメモリを追い出します。消えるのではなく、次に使うとき戻ります。",
+                        "Only when it is short. Which programs hold it is looked up automatically.\nVRAM: a program holding 1 GB or more that is a local AI on this PC is asked to drop its model. It is not closed, and loads the model again when it is used. An AI in the middle of an answer and all other programs are left alone.\nRAM: idle programs holding 1 GB or more have their memory pushed out. It is not lost and comes back when they use it.",
+                    ));
                 ui.horizontal(|ui| {
                     ui.label(tr("ベイヤー配列", "Bayer pattern"));
                     egui::ComboBox::from_id_salt("cfa").selected_text(self.cfa_sel.label()).show_ui(ui, |ui| {

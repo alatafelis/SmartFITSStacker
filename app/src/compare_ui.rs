@@ -182,7 +182,7 @@ impl App {
         let (kappa, sigma_clip, debayer, mosaic, choice, flatten) = (self.kappa, self.sigma_clip, self.debayer, self.mosaic, self.cfa_sel.choice(), self.flatten);
         // the five stacks of the region and of the shrunk field on the GPU too, when it stacks
         let gpu = self.use_gpu;
-        set_gpu_hook(self.use_gpu, &self.gpu_free_cmd, &self.cancel);
+        set_gpu_hook(self.use_gpu, self.unload_ai, &self.cancel);
         let mk_opts = move |cache: Option<Arc<compare::RegionCache>>| StackOpts {
             kappa,
             sigma_clip,

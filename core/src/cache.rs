@@ -515,6 +515,9 @@ fn decode(bytes: &[u8], key: &str) -> Option<FrameInfo> {
     if !r.0.is_empty() || thumb.len() != tw * th * 3 || lum_small.len() != sw * sh || bg_grid.len() != bg_gw * bg_gh {
         return None;
     }
+    if hot.iter().any(|&i| i as usize >= w * h) {
+        return None;
+    }
     if valid.is_some_and(|[x0, y0, x1, y1]| x0 >= x1 || y0 >= y1 || x1 > w || y1 > h) {
         return None;
     }

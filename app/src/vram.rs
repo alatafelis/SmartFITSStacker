@@ -2,59 +2,13 @@
 //!
 //! Windows does not let one program take the VRAM another holds: past this program's budget it
 //! moves this program's own buffers to system memory, where a stack crawls. So when the free VRAM
-//! is short of what a stack needs (`fitstack_core::gpu::set_vram_hook`), the user's command runs
-//! and what still holds VRAM is named in the log and the message. RAM: idle programs give up what
-//! they hold (`take_ram`). No program is assumed to be running.
+//! is short of what a stack needs (`fitstack_core::gpu::set_vram_hook`), the programs that hold it
+//! are looked up and asked to let go (`letgo`), and what still holds VRAM is named in the log and
+//! the message. RAM: idle programs give up what they hold (`take_ram`). No program is assumed to be
+//! running, and the user has nothing to name.
 
 use fitstack_core::gpu::log;
-use std::time::{Duration, Instant};
-
-/// Run the user's command (cmd /C on Windows, no window; sh -c elsewhere), up to a minute.
-pub fn run_cmd(cmd: &str, cancel: &std::sync::atomic::AtomicBool) {
-    let cmd = cmd.trim();
-    if cmd.is_empty() {
-        return;
-    }
-    let t = Instant::now();
-    #[cfg(windows)]
-    let mut c = {
-        use std::os::windows::process::CommandExt;
-        let mut c = std::process::Command::new("cmd");
-        // no console window; the command line as typed
-        c.creation_flags(0x0800_0000).arg("/C").raw_arg(cmd);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut c = {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(cmd);
-        c
-    };
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let how = match c.spawn() {
-        Ok(mut ch) => loop {
-            match ch.try_wait() {
-                Ok(Some(st)) => break format!("exit {}", st.code().map_or("-".into(), |c| c.to_string())),
-                Ok(None) if t.elapsed().as_secs() < 60 && !cancel.load(std::sync::atomic::Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(100)),
-                Ok(None) => {
-                    // cmd.exe and what it started
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("taskkill").creation_flags(0x0800_0000).args(["/T", "/F", "/PID", &ch.id().to_string()]).output();
-                    }
-                    let _ = ch.kill();
-                    let _ = ch.wait();
-                    break format!("stopped after {:.0} s", t.elapsed().as_secs_f64());
-                }
-                Err(e) => break format!("{e}"),
-            }
-        },
-        Err(e) => format!("could not start: {e}"),
-    };
-    log(&format!("VRAM: ran `{cmd}`: {how}, {:.1} s", t.elapsed().as_secs_f64()));
-}
-
+use std::time::Duration;
 
 /// Dedicated VRAM per process now (Windows: the "GPU Process Memory / Dedicated Usage" counters),
 /// only for the adapter with this LUID when it is given. None when the counters cannot be read.
@@ -127,14 +81,15 @@ pub fn others_dedicated(_luid: Option<[u8; 8]>) -> Option<u64> {
     None
 }
 
-/// Programs holding VRAM now, largest first: (program, bytes), 256 MB or more, this program left out.
+/// Programs holding VRAM now, largest first: (number, program, bytes), 256 MB or more, this program
+/// left out.
 #[cfg(windows)]
-pub fn holders() -> Vec<(String, u64)> {
+pub fn holders() -> Vec<(u32, String, u64)> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     let Some(per_pid) = dedicated_per_process(None) else { return Vec::new() };
     let me = std::process::id();
-    let mut out: Vec<(String, u64)> = per_pid
+    let mut out: Vec<(u32, String, u64)> = per_pid
         .into_iter()
         .filter(|&(pid, b)| pid != me && b >= 256 << 20)
         .map(|(pid, b)| {
@@ -153,33 +108,39 @@ pub fn holders() -> Vec<(String, u64)> {
                 }
                 s
             };
-            (name, b)
+            (pid, name, b)
         })
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by(|a, b| b.2.cmp(&a.2));
     out
 }
 
 #[cfg(not(windows))]
-pub fn holders() -> Vec<(String, u64)> {
+pub fn holders() -> Vec<(u32, String, u64)> {
     Vec::new()
 }
 
-/// The hook: the user's command when VRAM is short, then the programs still holding VRAM are named
-/// (log and message). No program is assumed: which ones run here is not known.
-pub fn make_room(cmd: &str, cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
-    if !cmd.trim().is_empty() {
-        run_cmd(cmd, cancel);
-        // the driver takes a moment to give the memory back
-        std::thread::sleep(Duration::from_millis(800));
-    }
+/// The hook: when VRAM is short, the programs that hold much of it are asked to let go (`take`: the
+/// user's setting), and what still holds VRAM is named (log and message).
+pub fn make_room(take: bool, cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let list = |h: &[(u32, String, u64)]| h.iter().take(5).map(|(_, n, b)| format!("{n} {:.1} GB", gb(*b))).collect::<Vec<_>>().join(", ");
     let h = holders();
     if h.is_empty() {
         return None;
     }
-    let list = h.iter().take(5).map(|(n, b)| format!("{n} {:.1} GB", *b as f64 / (1u64 << 30) as f64)).collect::<Vec<_>>().join(", ");
-    log(&format!("VRAM held by: {list}"));
-    Some(fitstack_core::trf!("VRAMを使っているアプリ: {}", "VRAM held by: {}", list))
+    log(&format!("VRAM held by: {}", list(&h)));
+    if take {
+        // (the desktop, browsers and the like hold less, and are not asked)
+        let who: Vec<(u32, String)> = h.iter().filter(|h| h.2 >= 1 << 30).take(6).map(|h| (h.0, h.1.clone())).collect();
+        let freed = crate::letgo::ask(&who, cancel);
+        if !freed.is_empty() {
+            // the driver takes a moment to give the memory back
+            std::thread::sleep(Duration::from_millis(800));
+            return Some(fitstack_core::trf!("VRAMを空けてもらいました: {}", "VRAM given back by: {}", freed.join(", ")));
+        }
+    }
+    Some(fitstack_core::trf!("VRAMを使っているアプリ: {}", "VRAM held by: {}", list(&h)))
 }
 
 // ---------------------------------------------------------------- RAM held by idle programs

@@ -406,7 +406,9 @@ pub fn choose_side(frames: &[StackFrame], cx: f64, cy: f64, s: f64, budget: u64)
             .map(|f| &f.path)
             .collect::<std::collections::HashSet<_>>()
             .len() as u64;
-        let px = (side as f64 / s + 2.0 * MARGIN).powi(2) as u64;
+        // (the margin of `region_rect`)
+        let bend = frames.iter().filter_map(|f| f.dist.as_ref()).map(|d| d.max_shift.ceil()).fold(0.0, f64::max);
+        let px = (side as f64 / s + 2.0 * (MARGIN + bend)).powi(2) as u64;
         need = n * px * 3 * 4;
         if need <= budget {
             return Ok(side);

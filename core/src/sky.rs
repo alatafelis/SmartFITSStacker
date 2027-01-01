@@ -33,8 +33,58 @@ fn header_field(f: &FrameInfo) -> Option<((f64, f64), f64)> {
 
 /// The parts of the catalogue that hold the frames, few of them, on a fixed grid of the sky.
 pub fn fields(frames: &[Option<FrameInfo>], margin: f64) -> Vec<CatQuery> {
-    let mut left: Vec<((f64, f64), f64)> = frames.iter().flatten().filter_map(header_field).collect();
-    let reach = 0.8 * STEP;
+    needed(frames, margin, &[]).1
+}
+
+/// Farthest a frame may lie from the centre of its catalogue field (degrees).
+const REACH: f64 = 0.8 * STEP;
+
+/// The field around `c` for frames of half diagonal `half`.
+fn field_at(c: (f64, f64), half: f64, margin: f64) -> CatQuery {
+    CatQuery::for_field(c, (half * 10.0).ceil() / 10.0, REACH + margin)
+}
+
+/// Share of a frame's area that the lists together must hold. The brightest stars of the rest are
+/// not missed: a mosaic of 781 frames was matched whole with 3 of its 14 fields lacking.
+const ENOUGH: f64 = 0.9;
+
+/// What the frames need: the lists `kept` that serve (indices), and the fields still to be fetched.
+/// The lists count together: a frame between two of them needs none of its own (a mosaic of 4 x 6
+/// degrees asked for 14 fields, each holding most of the others, and the server refused the last
+/// ones). And a kept list serves whatever centre it was fetched for: the centre is chosen by the
+/// frames of the folder, and with frames added another one asked for the same sky again.
+pub fn needed(frames: &[Option<FrameInfo>], margin: f64, kept: &[CatQuery]) -> (Vec<usize>, Vec<CatQuery>) {
+    let all: Vec<((f64, f64), f64)> = frames.iter().flatten().filter_map(header_field).collect();
+    let near = |c: (f64, f64)| all.iter().filter(move |f| ang_dist_deg(c, f.0) <= REACH).map(|f| f.1).fold(0.0, f64::max);
+    // points all over each frame's circle (wider where the header is not trusted), not yet held
+    let mut open: Vec<Vec<(f64, f64)>> = all
+        .iter()
+        .map(|&(c, half)| {
+            let r = half + margin - MARGINS[0];
+            let ring = |k: f64, n: usize| (0..n).map(move |i| (k * r, i as f64 * std::f64::consts::TAU / n as f64));
+            let at = std::iter::once((0.0, 0.0)).chain(ring(0.4, 6)).chain(ring(0.7, 10)).chain(ring(0.95, 14));
+            at.map(|(d, a)| plane_to_sky(c, (d.to_radians().tan().to_degrees() * a.cos(), d.to_radians().tan().to_degrees() * a.sin()))).collect()
+        })
+        .collect();
+    let total = open.first().map_or(1, |p| p.len()) as f64;
+    let take = |open: &mut Vec<Vec<(f64, f64)>>, q: &CatQuery| {
+        open.iter_mut().for_each(|p| p.retain(|&s| ang_dist_deg((q.ra, q.dec), s) > q.radius + 1e-3));
+    };
+    // lists as deep as one fetched for the frames around its centre now would be
+    let deep: Vec<bool> = kept.iter().map(|k| k.mag + 1e-6 >= field_at((k.ra, k.dec), Some(near((k.ra, k.dec))).filter(|h| *h > 0.0).unwrap_or_else(|| all.iter().map(|f| f.1).fold(0.0, f64::max)), margin).mag).collect();
+    let mut used = Vec::new();
+    loop {
+        // the one that holds most of what is left, the smallest of these
+        let gain = |k: &CatQuery| open.iter().flatten().filter(|&&s| ang_dist_deg((k.ra, k.dec), s) <= k.radius + 1e-3).count();
+        let best = (0..kept.len())
+            .filter(|i| deep[*i] && !used.contains(i))
+            .map(|i| (gain(&kept[i]), i))
+            .filter(|x| x.0 > 0)
+            .max_by(|a, b| a.0.cmp(&b.0).then(kept[b.1].radius.total_cmp(&kept[a.1].radius)));
+        let Some((_, i)) = best else { break };
+        take(&mut open, &kept[i]);
+        used.push(i);
+    }
     let nodes = |p: (f64, f64)| -> Vec<(i32, i32)> {
         let mut v = Vec::new();
         let j0 = (p.1 / STEP).round() as i32;
@@ -47,7 +97,7 @@ pub fn fields(frames: &[Option<FrameInfo>], margin: f64) -> Vec<CatQuery> {
             let i0 = (p.0 / 360.0 * n as f64).round() as i32;
             for i in i0 - 1..=i0 + 1 {
                 let k = (i.rem_euclid(n), j);
-                if ang_dist_deg(node(k), p) <= reach && !v.contains(&k) {
+                if ang_dist_deg(node(k), p) <= REACH && !v.contains(&k) {
                     v.push(k);
                 }
             }
@@ -55,22 +105,24 @@ pub fn fields(frames: &[Option<FrameInfo>], margin: f64) -> Vec<CatQuery> {
         v
     };
     let mut out = Vec::new();
-    while !left.is_empty() {
+    loop {
+        let left: Vec<usize> = (0..all.len()).filter(|&i| open[i].len() as f64 > (1.0 - ENOUGH) * total).collect();
         let mut count: std::collections::BTreeMap<(i32, i32), usize> = Default::default();
-        for f in &left {
-            for k in nodes(f.0) {
+        for &i in &left {
+            for k in nodes(all[i].0) {
                 *count.entry(k).or_default() += 1;
             }
         }
         // (every point has a node within 0.71 steps)
         let Some((&k, _)) = count.iter().max_by_key(|(k, n)| (**n, std::cmp::Reverse(**k))) else { break };
         let c = node(k);
-        let (mine, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|f| ang_dist_deg(c, f.0) <= reach);
-        left = rest;
-        let half = mine.iter().map(|f| f.1).fold(0.0, f64::max);
-        out.push(CatQuery::for_field(c, (half * 10.0).ceil() / 10.0, reach + margin));
+        let q = field_at(c, near(c), margin);
+        take(&mut open, &q);
+        // (made to hold them: done, whatever the rounding says, or this would never end)
+        (0..all.len()).filter(|&i| ang_dist_deg(c, all[i].0) <= REACH).for_each(|i| open[i].clear());
+        out.push(q);
     }
-    out
+    (used, out)
 }
 
 fn cells(j: i32) -> i32 {
@@ -208,6 +260,8 @@ pub struct Placed {
     pub aligns: Vec<Option<AlignResult>>,
     /// per frame: placed by the catalogue
     pub solved: Vec<bool>,
+    /// frames left out because they lie elsewhere in the sky
+    pub elsewhere: usize,
     /// what the distortion correction needs (`distortion::refine_on`)
     pub sky: Sky,
     /// reference frame -> sky
@@ -287,7 +341,7 @@ pub fn place(frames: &[Option<FrameInfo>], ref_idx: usize, cat: &[CatStar], marg
             sky.start[i] = s;
         }
     }
-    Ok(Placed { aligns, solved, sky, wcs: rs.w })
+    Ok(Placed { aligns, solved, elsewhere: 0, sky, wcs: rs.w })
 }
 
 /// Align all frames on the star catalogue (`place`). The frames it does not place go by their stars
@@ -323,7 +377,8 @@ pub fn align_on(
         }
     }
     // Mosaic: only what hangs together with the reference frame, each frame no further from the next
-    // than a frame's diagonal. The catalogue knows the place of any frame: two targets in one folder
+    // than one and a half diagonals of a frame (panels with a gap of more than half a frame between
+    // them in any direction still belong together). The catalogue knows the place of any frame: two targets in one folder
     // would otherwise share a canvas with the empty sky between them (60 degrees are 60 000 px)
     if mosaic {
         let at: Vec<Option<((f64, f64), f64)>> = (0..frames.len())
@@ -339,7 +394,7 @@ pub fn align_on(
             let Some((c, d)) = at[i] else { continue };
             for j in 0..frames.len() {
                 if let Some((c1, d1)) = at[j].filter(|_| !on[j]) {
-                    if (c.0 - c1.0).hypot(c.1 - c1.1) <= (d + d1) / 2.0 {
+                    if (c.0 - c1.0).hypot(c.1 - c1.1) <= 1.5 * (d + d1) / 2.0 {
                         on[j] = true;
                         todo.push(j);
                     }
@@ -353,6 +408,7 @@ pub fn align_on(
             }
         }
     }
+    p.elsewhere = far;
     let open: Vec<bool> = (0..frames.len()).map(|i| frames[i].is_some() && !p.solved[i]).collect();
     let mut by_stars = 0;
     if open.iter().any(|&o| o) && !cancel.load(Ordering::Relaxed) {
@@ -535,9 +591,13 @@ mod tests {
         assert_eq!(q.aligns.iter().map(|a| a.is_some()).collect::<Vec<_>>(), [true, true, false, false, false, false]);
         // a second target far off in the same folder: matched, but not put on the canvas
         let mut two = f.clone();
-        two[4] = frame("far", &cat, (15.0, 71.5), 10.0, false, 12.0, &mut r);
+        two[4] = frame("far", &cat, (17.5, 72.5), 10.0, false, 12.0, &mut r);
         let q = align_on(&two, 0, true, &cat, 0.5, &|_, _| {}, &none).unwrap();
-        assert!(q.solved[4] && q.aligns[4].is_none() && q.aligns[3].is_some());
+        assert!(q.solved[4] && q.aligns[4].is_none() && q.aligns[3].is_some() && q.elsewhere == 1);
+        // a panel half a frame off the next one belongs to the mosaic
+        two[4] = frame("gap", &cat, (355.0, 65.0 + 1.45 * H as f64 * SCALE), 0.0, false, 12.0, &mut r);
+        let q = align_on(&[two[0].clone(), two[4].clone()], 0, true, &cat, 0.5, &|_, _| {}, &none).unwrap();
+        assert!(q.aligns[1].is_some() && q.elsewhere == 0);
         // another part of the sky: nothing matches
         let away: Vec<CatStar> = cat.iter().map(|s| CatStar { ra: s.ra, dec: 132.0 - s.dec, mag: s.mag }).collect();
         assert!(align_on(&f, 0, true, &away, 0.5, &|_, _| {}, &none).is_err());
@@ -553,6 +613,62 @@ mod tests {
         }
     }
 
+    /// The mosaic of 781 frames that asked for 14 fields (6 kept already): NGC 2251, frames of
+    /// 2.2 x 3.9 degrees with centres over 4 x 7 degrees.
+    #[test]
+    fn a_wide_mosaic_asks_for_few_fields() {
+        let mut r = rng(11);
+        let f: Vec<Option<FrameInfo>> = (0..781).map(|_| frame("a", &[], (99.05 + 4.2 * (r() - 0.5), 6.9 + 6.6 * (r() - 0.5)), 0.0, false, 0.0, &mut r)).collect();
+        let (_, half) = header_field(f[0].as_ref().unwrap()).unwrap();
+        let q = needed(&f, 0.5, &[]).1;
+        assert!(q.len() <= 6, "{} fields (half {half:.2}): {q:?}", q.len());
+        let kept: Vec<CatQuery> = [(100.1124, 8.0), (99.1011, 9.0), (99.5531, 6.0), (100.3944, 10.0), (99.2758, 4.0), (98.0899, 8.0)]
+            .iter()
+            .map(|c| CatQuery { ra: c.0, dec: c.1, radius: q[0].radius, mag: q[0].mag })
+            .collect();
+        let more = needed(&f, 0.5, &kept).1;
+        assert!(more.len() <= 2, "{more:?}");
+    }
+
+    /// What was fetched for a folder (its lists come back from their file names) serves it again, also
+    /// with frames taken away or, near the same places, added; nothing else counts as kept.
+    #[test]
+    fn a_kept_list_is_not_fetched_again() {
+        let (cat, mut r) = (Vec::new(), rng(5));
+        let mut fetched = 0;
+        for n in 0..60 {
+            let at = (r() * 360.0, r() * 170.0 - 85.0);
+            let spread = if n % 2 == 0 { 0.3 } else { 4.0 };
+            let mut f: Vec<Option<FrameInfo>> = (0..40)
+                .map(|i| {
+                    let mut x = frame("f", &cat, (at.0 + (r() - 0.5) * spread / at.1.to_radians().cos(), at.1 + (r() - 0.5) * spread), 0.0, false, 12.0, &mut r)?;
+                    // stacked files beside the subs, cut to other sizes
+                    if i % 5 == 0 {
+                        x.w = (x.w as f64 * (0.4 + r())) as usize;
+                    }
+                    Some(x)
+                })
+                .collect();
+            for margin in MARGINS {
+                let kept: Vec<CatQuery> = fields(&f, margin).iter().map(|q| CatQuery::from_file_name(&q.file_name()).unwrap()).collect();
+                fetched += kept.len();
+                let (used, more) = needed(&f, margin, &kept);
+                assert!(more.is_empty() && !used.is_empty(), "case {n}: {more:?} asked for again");
+                for _ in 0..10 {
+                    let i = (r() * f.len() as f64) as usize % f.len();
+                    let x = f[i].clone();
+                    f.push(x);
+                }
+                assert!(needed(&f, margin, &kept).1.is_empty(), "case {n}: asked for again with more frames");
+                assert!(needed(&f[..25], margin, &kept).1.len() <= kept.len());
+                // another place in the sky is still asked for
+                let far = vec![frame("g", &cat, (at.0 + 180.0, -at.1), 0.0, false, 12.0, &mut r)];
+                assert_eq!(needed(&far, margin, &kept), (vec![], fields(&far, margin)));
+            }
+        }
+        assert!(fetched > 200, "{fetched}");
+    }
+
     #[test]
     fn one_target_asks_for_one_field() {
         let mut r = rng(7);
@@ -565,7 +681,7 @@ mod tests {
             let q = fields(&f, 0.5);
             for f in f.iter().flatten() {
                 let (p, half) = header_field(f).unwrap();
-                assert!(q.iter().any(|q| ang_dist_deg((q.ra, q.dec), p) + half + 0.5 <= q.radius + 1e-9), "{p:?} in {q:?}");
+                assert!(q.iter().any(|q| ang_dist_deg((q.ra, q.dec), p) <= q.radius - half * 0.4), "{p:?} in {q:?}");
             }
             assert!(q.len() <= 16, "{} fields", q.len());
             // a kept list serves again, whatever its name rounds off

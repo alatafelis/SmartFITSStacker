@@ -562,7 +562,8 @@ pub fn fill_gaps(data: &mut [f32], cw: usize, ch: usize, planes: usize, quads: &
             *v = f32::NAN;
         }
     });
-    let mut inside = vec![false; npx];
+    // (1: inside; 2: empty in the plane at hand. One buffer for both: it is 280 MB for 13000 x 21000)
+    let mut inside = vec![0u8; npx];
     inside.par_chunks_mut(cw).enumerate().for_each(|(y, row)| {
         let yc = y as f64 + 0.5;
         for q in quads {
@@ -579,7 +580,7 @@ pub fn fill_gaps(data: &mut [f32], cw: usize, ch: usize, planes: usize, quads: &
                 let x0 = (lo - 0.5).ceil().max(0.0) as usize;
                 let x1 = ((hi - 0.5).floor() + 1.0).clamp(0.0, cw as f64) as usize;
                 for v in row.iter_mut().take(x1).skip(x0) {
-                    *v = true;
+                    *v = 1;
                 }
             }
         }
@@ -587,12 +588,12 @@ pub fn fill_gaps(data: &mut [f32], cw: usize, ch: usize, planes: usize, quads: &
     for c in 0..planes {
         let p = &mut data[c * npx..(c + 1) * npx];
         // empty outside every frame stays empty (0), whatever push-pull put there
-        let outside: Vec<bool> = p.par_iter().zip(inside.par_iter()).map(|(v, &i)| !i && v.is_nan()).collect();
-        if p.par_iter().zip(inside.par_iter()).any(|(v, &i)| i && v.is_nan()) {
+        inside.par_iter_mut().zip(p.par_iter()).for_each(|(i, v)| *i = *i & 1 | (v.is_nan() as u8) << 1);
+        if inside.par_iter().any(|&i| i == 3) {
             push_pull(p, cw, ch);
         }
-        p.par_iter_mut().zip(outside.par_iter()).for_each(|(v, &o)| {
-            if o || !v.is_finite() {
+        p.par_iter_mut().zip(inside.par_iter()).for_each(|(v, &i)| {
+            if i == 2 || !v.is_finite() {
                 *v = 0.0;
             }
         });

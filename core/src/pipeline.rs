@@ -147,7 +147,9 @@ pub fn sky_to_plane(c: (f64, f64), p: (f64, f64)) -> (f64, f64) {
 pub fn plane_to_sky(c: (f64, f64), q: (f64, f64)) -> (f64, f64) {
     let (a0, d0, xi, eta) = (c.0.to_radians(), c.1.to_radians(), q.0.to_radians(), q.1.to_radians());
     let da = xi.atan2(d0.cos() - eta * d0.sin());
-    let d = ((d0.sin() + eta * d0.cos()) * da.cos()).atan2(d0.cos() - eta * d0.sin());
+    let (up, out) = (d0.sin() + eta * d0.cos(), d0.cos() - eta * d0.sin());
+    // (beyond the pole `out` is negative)
+    let d = if out > 0.0 { (up * da.cos()).atan2(out) } else { up.atan2(xi.hypot(out)) };
     ((a0 + da).to_degrees().rem_euclid(360.0), d.to_degrees())
 }
 
@@ -5057,6 +5059,21 @@ mod tests {
             v.push(MountPt { i, scope: None, rot: wrap_deg(parity * up + 17.0 + extra, 360.0), eq, q: parallactic_deg(t, p.0, p.1, lat, lon), ra: p.0, dec: p.1, t });
         }
         (v, c)
+    }
+
+    #[test]
+    fn plane_and_sky_are_inverse_across_the_pole() {
+        for c in [(10.0, 89.0), (200.0, -89.5), (83.8, -5.4), (359.9, 60.0)] {
+            for q in [(2.0, 1.5), (-1.0, 3.0), (0.5, -3.0), (0.0, 2.0)] {
+                let s = plane_to_sky(c, q);
+                let p = sky_to_plane(c, s);
+                assert!((p.0 - q.0).hypot(p.1 - q.1) < 1e-9, "{c:?} {q:?} {p:?}");
+                // (the plane does not tell a point from the one opposite on the sphere: the distance
+                // from the centre does)
+                let far = q.0.hypot(q.1).to_radians().atan().to_degrees();
+                assert!((-90.0..=90.0).contains(&s.1) && (ang_dist_deg(c, s) - far).abs() < 1e-6, "{c:?} {q:?} -> {s:?}");
+            }
+        }
     }
 
     #[test]

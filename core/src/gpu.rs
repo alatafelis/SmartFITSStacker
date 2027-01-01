@@ -501,7 +501,11 @@ fn vram_now(g: &Gpu) -> Option<(u64, u64)> {
     if let Some(others) = probe.and_then(|p| p(adapter_luid(g))) {
         let real = h.size.saturating_sub(others + h.usage);
         if real < free {
-            log(&format!("GPU VRAM: other programs hold {} MB of {} MB; free {} MB (the driver said {} MB)", others >> 20, h.size >> 20, real >> 20, free >> 20));
+            // (looked at four times a second while other programs let go: one line per change)
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            if SAID.swap(real >> 26, Ordering::Relaxed) != real >> 26 {
+                log(&format!("GPU VRAM: other programs hold {} MB of {} MB; free {} MB (the driver said {} MB)", others >> 20, h.size >> 20, real >> 20, free >> 20));
+            }
             free = real;
         }
     }
@@ -792,8 +796,10 @@ fn stack_canvas_plan(
             if let Some(h) = hook {
                 log(&format!("GPU VRAM short before the stack: need {} MB, free {} MB; asking other programs to let go", full >> 20, free >> 20));
                 holders = h(full, free);
-                // the driver gives the memory back over a moment
+                // the driver gives the memory back over a moment (not waited for when nothing moves
+                // for two seconds: nobody let go)
                 let t = Instant::now();
+                let mut moved = (free, Instant::now());
                 loop {
                     vram = fake("VRAMFREE2").or_else(|| fake("VRAMFREE")).or_else(|| vram_now(g));
                     // a retry stays within what fitted last time
@@ -801,7 +807,10 @@ fn stack_canvas_plan(
                         v.0 = v.0.min(c);
                     }
                     let f2 = vram.map_or(0, |v| v.0);
-                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 || cancel.load(Ordering::Relaxed) {
+                    if f2 > moved.0 + (64 << 20) {
+                        moved = (f2, Instant::now());
+                    }
+                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 || moved.1.elapsed().as_secs_f64() >= 2.0 || cancel.load(Ordering::Relaxed) {
                         log(&format!("GPU VRAM free now {} MB", f2 >> 20));
                         break;
                     }
@@ -1575,6 +1584,12 @@ mod tests {
                     // (two neighbours for the interpolation, one more for the debayering)
                     let ok = |q: f64, a: usize, b: usize, n: usize| (a == 0 || q - 2.0 >= a as f64) && (b == n || q + 3.0 <= b as f64);
                     assert!(ok(q.0, x0, x1, w) && ok(q.1, y0, y1, h), "case {n}: raw {q:?} outside {x0},{y0}..{x1},{y1}");
+                    // half-size debayering: a pixel is a cell of 2 x 2, the part is taken in cells
+                    let half = |q: f64, a: usize, b: usize, n: usize| {
+                        let (i, a, b, n) = (((q - 0.5) / 2.0).floor(), a / 2, b.div_ceil(2).min(n / 2), n / 2);
+                        i.max(0.0) >= a as f64 && (i + 1.0).min(n as f64 - 1.0) < b as f64
+                    };
+                    assert!(half(q.0, x0, x1, w) && half(q.1, y0, y1, h), "case {n}: half-size raw {q:?} outside {x0},{y0}..{x1},{y1}");
                 }
             }
         }
