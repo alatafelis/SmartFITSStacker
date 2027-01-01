@@ -388,6 +388,8 @@ struct Upload {
     buf: wgpu::Buffer,
     ptr: *mut u8,
     size: u64,
+    /// the submission that reads what is in it
+    read_by: Option<wgpu::SubmissionIndex>,
 }
 
 impl Upload {
@@ -399,7 +401,7 @@ impl Upload {
         let host = F::HOST_VISIBLE | F::HOST_COHERENT;
         // (a GPU without memory of its own has only the one kind)
         let (buf, ptr) = own_buffer(g, "upload", size, wgpu::BufferUsages::COPY_SRC, host, F::DEVICE_LOCAL).or_else(|| own_buffer(g, "upload", size, wgpu::BufferUsages::COPY_SRC, host, F::empty()))?;
-        (!ptr.is_null()).then(|| Upload { size: buf.size(), buf, ptr })
+        (!ptr.is_null()).then(|| Upload { size: buf.size(), buf, ptr, read_by: None })
     }
 
     /// Write at a byte offset (the GPU must be done with what was there).
@@ -1128,11 +1130,13 @@ fn stack_canvas_plan(
     let mut batch_frames = BATCH_FRAMES;
     // one batch is filled while the GPU works on the other
     let batch_bytes = BATCH_BYTES.max(raw_max).min((raw_max * BATCH_MOST as u64).max(16));
-    let uploads: Option<[Upload; 2]> = Upload::new(g, batch_bytes).zip(Upload::new(g, batch_bytes)).map(|(a, b)| [a, b]);
+    let mut uploads: Option<[Upload; 2]> = Upload::new(g, batch_bytes).zip(Upload::new(g, batch_bytes)).map(|(a, b)| [a, b]);
     if uploads.is_none() {
         log("GPU: frames go through the library's own transfer buffers");
     }
     let mut turn = 0usize;
+    // times a batch had to wait for its transfer buffer (for the log)
+    let mut held_up = 0usize;
     let mut deb_buf: Option<(wgpu::Buffer, u64)> = (!drizzle && deb_need > 0).then(|| (vram_storage(g, "deb", deb_need.min(g.max_binding)), deb_need.min(g.max_binding)));
     let mut staging: Vec<wgpu::Buffer> = Vec::new();
     for k in 0..nstrips {
@@ -1310,8 +1314,23 @@ fn stack_canvas_plan(
                         }
                         break;
                     }
-                    let upload = uploads.as_ref().map(|u| &u[turn % 2]);
                     turn += 1;
+                    // The GPU must have read what is in the buffer before it is written again.
+                    // (The first 0.9.3 trusted the one-batch-in-flight wait below, which starts anew with
+                    // every pass: the last frames of a pass were overwritten while a busy GPU
+                    // still had them to add, and came out as other frames: dark and green blocks,
+                    // different ones each time.)
+                    if let Some(u) = uploads.as_mut() {
+                        if let Some(idx) = u[turn % 2].read_by.take() {
+                            let tw = Instant::now();
+                            wait_gpu_for(g, Some(idx), Some(cancel), "the transfer buffer")?;
+                            let w = tw.elapsed().as_secs_f64();
+                            held_up += (w > 0.002) as usize;
+                            t_wait += w;
+                            t_gpu += w;
+                        }
+                    }
+                    let upload = uploads.as_ref().map(|u| &u[turn % 2]);
                     let mut at_up = 0u64;
                     let tg = Instant::now();
                     let mut enc = g.device.create_command_encoder(&Default::default());
@@ -1389,6 +1408,9 @@ fn stack_canvas_plan(
                         }
                     }
                     let idx = g.queue.submit([enc.finish()]);
+                    if let Some(u) = uploads.as_mut() {
+                        u[turn % 2].read_by = Some(idx.clone());
+                    }
                     t_up += tg.elapsed().as_secs_f64();
                     // one batch in flight: the GPU works on this one while the next is collected
                     // and handed over (the queue keeps the order: uploads into the slots happen
@@ -1534,7 +1556,7 @@ fn stack_canvas_plan(
         log(&c.note());
     }
     let (nk, bk) = crate::fits::file_cache_size();
-    log(&format!("batches of up to {largest} frames, longest {slowest:.2} s; {}", crate::fits::disk_use()));
+    log(&format!("batches of up to {largest} frames, longest {slowest:.2} s, {held_up} waited for their transfer buffer; {}", crate::fits::disk_use()));
     log(&format!("files kept in RAM: {nk} ({:.1} GB)", bk as f64 / 1e9));
     if cancel.load(Ordering::Relaxed) {
         return Err(crate::i18n::cancelled());
