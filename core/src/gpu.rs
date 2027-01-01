@@ -53,6 +53,8 @@ pub struct Gpu {
     pub max_binding: u64,
     layout: wgpu::BindGroupLayout,
     pipes: HashMap<&'static str, wgpu::ComputePipeline>,
+    /// the driver takes priorities for memory (Vulkan, VK_EXT_memory_priority)
+    priority: bool,
 }
 
 /// The device while stacking. Made when a stack needs it and given back afterwards (`release`):
@@ -66,6 +68,17 @@ static GPU_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// return a line on who still holds it. Windows does not let one program take another's VRAM.
 type VramHook = Arc<dyn Fn(u64, u64) -> Option<String> + Send + Sync>;
 static VRAM_HOOK: Mutex<Option<VramHook>> = Mutex::new(None);
+
+/// What the app found out about the GPU during a stack (who else is using it), for the progress line.
+static GPU_NOTE: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_gpu_note(s: String) {
+    *GPU_NOTE.lock().unwrap() = s;
+}
+
+fn gpu_note() -> String {
+    GPU_NOTE.lock().unwrap().clone()
+}
 
 /// Set (or clear) the hook called when VRAM is short (see `VRAM_HOOK`).
 pub fn set_vram_hook(f: Option<VramHook>) {
@@ -98,7 +111,7 @@ pub fn get() -> Option<Arc<Gpu>> {
     }
     match init() {
         Ok(g) => {
-            log(&format!("GPU: {} ({}), max storage binding {} MB", g.name, g.backend, g.max_binding >> 20));
+            log(&format!("GPU: {} ({}), max storage binding {} MB{}", g.name, g.backend, g.max_binding >> 20, if g.priority { ", memory priority" } else { "" }));
             let _ = GPU_INFO.set(Some(format!("{} ({})", g.name, g.backend)));
             let g = Arc::new(g);
             *slot = Some(g.clone());
@@ -165,13 +178,14 @@ fn init() -> Result<Gpu, String> {
     limits.max_storage_buffer_binding_size = al.max_storage_buffer_binding_size;
     limits.max_buffer_size = al.max_buffer_size;
     limits.max_compute_workgroups_per_dimension = al.max_compute_workgroups_per_dimension.min(65535);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("fitstack"),
-        required_features: wgpu::Features::empty(),
-        required_limits: limits.clone(),
-        ..Default::default()
-    }))
-    .map_err(|e| format!("device: {e}"))?;
+    let desc = wgpu::DeviceDescriptor { label: Some("fitstack"), required_features: wgpu::Features::empty(), required_limits: limits.clone(), ..Default::default() };
+    let (device, queue, priority) = match device_with_priority(&adapter, &desc) {
+        Some((d, q)) => (d, q, true),
+        None => {
+            let (d, q) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("device: {e}"))?;
+            (d, q, false)
+        }
+    };
     device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
         let mut g = ERR.lock().unwrap();
         if g.is_none() {
@@ -227,7 +241,174 @@ fn init() -> Result<Gpu, String> {
         max_binding: (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size),
         layout,
         pipes,
+        priority,
     })
+}
+
+/// A Vulkan device that may say how much its memory matters (VK_EXT_memory_priority and, where
+/// there, VK_EXT_pageable_device_local_memory): when the programs on the GPU want more VRAM than
+/// there is, Windows moves the less important to system memory. None: the usual device is made.
+fn device_with_priority(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Option<(wgpu::Device, wgpu::Queue)> {
+    use ash::{ext, vk};
+    use wgpu::hal::api::Vulkan;
+    if adapter.get_info().backend != wgpu::Backend::Vulkan || std::env::var_os("SFS_NOPRIO").is_some() {
+        return None;
+    }
+    // SAFETY: the extensions are added only where the driver offers them and has the feature, and
+    // nothing wgpu asked for is changed; the device goes back to the adapter it came from
+    unsafe {
+        let open = {
+            let ha = adapter.as_hal::<Vulkan>()?;
+            let caps = ha.physical_device_capabilities();
+            if !caps.supports_extension(ext::memory_priority::NAME) {
+                return None;
+            }
+            let pageable = caps.supports_extension(ext::pageable_device_local_memory::NAME);
+            let (mut has1, mut has2) = (vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default(), vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default());
+            {
+                let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut has1);
+                if pageable {
+                    f = f.push_next(&mut has2);
+                }
+                ha.shared_instance().raw_instance().get_physical_device_features2(ha.raw_physical_device(), &mut f);
+            }
+            if has1.memory_priority == 0 {
+                return None;
+            }
+            let pageable = pageable && has2.pageable_device_local_memory != 0;
+            let mut f1 = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+            let mut f2 = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
+            let (r1, r2) = (&mut f1, &mut f2);
+            ha.open_with_callback(
+                desc.required_features,
+                &desc.required_limits,
+                &desc.memory_hints,
+                Some(Box::new(move |args| {
+                    args.extensions.push(ext::memory_priority::NAME);
+                    *args.create_info = args.create_info.push_next(r1);
+                    if pageable {
+                        args.extensions.push(ext::pageable_device_local_memory::NAME);
+                        *args.create_info = args.create_info.push_next(r2);
+                    }
+                })),
+            )
+        };
+        match open.map_err(|e| e.to_string()).and_then(|o| adapter.create_device_from_hal::<Vulkan>(o, desc).map_err(|e| e.to_string())) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log(&format!("GPU: no device with memory priorities ({e})"));
+                None
+            }
+        }
+    }
+}
+
+/// A Vulkan buffer with memory of its own, of a type that has `want` and none of `not`, mapped when
+/// it can be (pointer, else null). None when it cannot be had.
+fn own_buffer(g: &Gpu, label: &str, size: u64, usage: wgpu::BufferUsages, want: ash::vk::MemoryPropertyFlags, not: ash::vk::MemoryPropertyFlags) -> Option<(wgpu::Buffer, *mut u8)> {
+    use ash::vk;
+    use wgpu::hal::api::Vulkan;
+    let size = size.max(16).next_multiple_of(4);
+    let mut vu = vk::BufferUsageFlags::empty();
+    for (w, v) in [
+        (wgpu::BufferUsages::STORAGE, vk::BufferUsageFlags::STORAGE_BUFFER),
+        (wgpu::BufferUsages::COPY_SRC, vk::BufferUsageFlags::TRANSFER_SRC),
+        (wgpu::BufferUsages::COPY_DST, vk::BufferUsageFlags::TRANSFER_DST),
+    ] {
+        if usage.contains(w) {
+            vu |= v;
+        }
+    }
+    // SAFETY: buffer and memory are made on wgpu's own device and handed over to it (it frees
+    // both); everything is undone on an error
+    unsafe {
+        let (buf, mem, ptr) = {
+            let hd = g.device.as_hal::<Vulkan>()?;
+            let dev = hd.raw_device();
+            let mp = hd.shared_instance().raw_instance().get_physical_device_memory_properties(hd.raw_physical_device());
+            let buf = dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vu).sharing_mode(vk::SharingMode::EXCLUSIVE), None).ok()?;
+            let req = dev.get_buffer_memory_requirements(buf);
+            let ty = (0..mp.memory_type_count).find(|&i| {
+                let f = mp.memory_types[i as usize].property_flags;
+                req.memory_type_bits & (1 << i) != 0 && f.contains(want) && !f.intersects(not)
+            });
+            let Some(ty) = ty else {
+                dev.destroy_buffer(buf, None);
+                return None;
+            };
+            let mut pr = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            if g.priority {
+                ai = ai.push_next(&mut pr);
+            }
+            let Ok(mem) = dev.allocate_memory(&ai, None) else {
+                dev.destroy_buffer(buf, None);
+                return None;
+            };
+            let mut ptr = std::ptr::null_mut();
+            let mut ok = dev.bind_buffer_memory(buf, mem, 0).is_ok();
+            if ok && want.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+                match dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
+                    Ok(p) => ptr = p as *mut u8,
+                    Err(_) => ok = false,
+                }
+            }
+            if !ok {
+                dev.destroy_buffer(buf, None);
+                dev.free_memory(mem, None);
+                return None;
+            }
+            (buf, mem, ptr)
+        };
+        let hb = wgpu::hal::vulkan::Buffer::from_raw_managed(buf, mem, 0, size);
+        Some((g.device.create_buffer_from_hal::<Vulkan>(hb, &wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false }), ptr))
+    }
+}
+
+/// A large buffer of the stack: in VRAM with the highest priority where the driver takes one.
+fn vram_storage(g: &Gpu, label: &str, size: u64) -> wgpu::Buffer {
+    use ash::vk::MemoryPropertyFlags as F;
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+    if g.priority && size >= 1 << 20 {
+        if let Some((b, _)) = own_buffer(g, label, size, usage, F::DEVICE_LOCAL, F::HOST_VISIBLE | F::LAZILY_ALLOCATED) {
+            // (new memory holds anything; wgpu clears only the buffers it makes itself)
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            enc.clear_buffer(&b, 0, None);
+            g.queue.submit([enc.finish()]);
+            return b;
+        }
+    }
+    storage(&g.device, label, size)
+}
+
+/// Where the frames of a batch wait for the GPU: system memory the GPU can read. wgpu's own
+/// transfer buffers are put in VRAM where the whole VRAM can be written by the CPU (resizable
+/// BAR): hundreds of MB that no plan counted, in a card that was full.
+struct Upload {
+    buf: wgpu::Buffer,
+    ptr: *mut u8,
+    size: u64,
+}
+
+impl Upload {
+    fn new(g: &Gpu, size: u64) -> Option<Upload> {
+        use ash::vk::MemoryPropertyFlags as F;
+        if g.backend != "Vulkan" {
+            return None;
+        }
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        // (a GPU without memory of its own has only the one kind)
+        let (buf, ptr) = own_buffer(g, "upload", size, wgpu::BufferUsages::COPY_SRC, host, F::DEVICE_LOCAL).or_else(|| own_buffer(g, "upload", size, wgpu::BufferUsages::COPY_SRC, host, F::empty()))?;
+        (!ptr.is_null()).then(|| Upload { size: buf.size(), buf, ptr })
+    }
+
+    /// Write at a byte offset (the GPU must be done with what was there).
+    fn put(&self, at: u64, data: &[f32]) {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        assert!(at + bytes.len() as u64 <= self.size);
+        // SAFETY: inside the mapping, which lives as long as the buffer held here
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(at as usize), bytes.len()) }
+    }
 }
 
 // ---------------------------------------------------------------- frame loading (with optional RAM cache)
@@ -250,8 +431,18 @@ type Cache = crate::pipeline::Kept<Arc<Raw>>;
 /// bytes of raw data. Every submit has a fixed cost when the video memory is full (an LLM loaded
 /// beside, say): Windows makes all the buffers resident again, about 0.3-0.6 s on an RTX 5090
 /// with 32 GB taken, against 0.04 s of work per frame. Batching spreads that cost.
+///
+/// The frames wait in system memory and go through one raw frame's VRAM one after another, so a
+/// large batch takes no more VRAM than a small one. (Before 0.9.3 every frame of a batch had a
+/// place in VRAM, and the plan went down to 2 frames when VRAM was short: eight times as many
+/// submits exactly where each cost most; 993 frames took 0.24 s per submit.)
 const BATCH_FRAMES: usize = 16;
+/// The batch grows up to this while the GPU is done with one quickly (see `BATCH_S`).
+const BATCH_MOST: usize = 64;
 const BATCH_BYTES: u64 = 512 << 20;
+/// GPU seconds a batch may take to grow, and above which it shrinks (Windows resets a GPU that is
+/// busy with one piece of work for two seconds).
+const BATCH_S: (f64, f64) = (0.5, 1.2);
 
 fn drizzle_with_cache(o: &StackOpts) -> bool {
     o.drizzle && o.cache.is_some()
@@ -743,6 +934,7 @@ fn stack_canvas_plan(
     }
     let _ = ERR.lock().unwrap().take();
     let t_all = Instant::now();
+    crate::fits::disk_use_start();
     let drizzle = o.drizzle;
     let nbuf = if drizzle { 7 } else { 4 };
     // strip height from the per-buffer limit
@@ -757,9 +949,8 @@ fn stack_canvas_plan(
     // Short of it, the stack stays on the GPU (the CPU is several times slower):
     // 1. other programs are asked to let go (the app's hook: local AI models, the user's command),
     //    and the free VRAM is looked at again for a few seconds while the driver takes it back;
-    // 2. the plan shrinks to fit: fewer frames per batch (8, 4, 2), then more strips, at most about
-    //    16 (each strip sends and debayers every frame that reaches it again: 420 strips of 16
-    //    rows took over 10 minutes where one took 45 s);
+    // 2. the plan shrinks to fit: more strips, at most about
+    //    64 (420 strips of 16 rows took over 10 minutes where one took 45 s);
     // 3. if even that does not fit, that plan runs beyond the budget (some buffers in system
     //    memory: slower, still faster than the CPU).
     let fmax = frames.iter().map(|f| (f.w * f.h) as u64).max().unwrap_or(0);
@@ -767,13 +958,10 @@ fn stack_canvas_plan(
     // debayered one: as many as the result has
     let raw_max = frames.iter().map(|f| (f.w * f.h * if f.cfa.is_some() { 1 } else { f.planes.clamp(1, 4) } * 4) as u64).max().unwrap_or(0);
     let deb_need = if drizzle { 16 } else { fmax * planes as u64 * 4 };
-    let batch_cap = BATCH_BYTES;
-    let mut batch_frames = BATCH_FRAMES;
-    let slots_for = |bf: usize| bf.min((batch_cap / raw_max.max(1)) as usize + 1).max(1);
     let per_row_all = cw as u64 * (nbuf as u64 * planes as u64 * 4 + 4);
     // drizzle strips carry a few extra rows above and below
     let extra_rows = if drizzle { 2 * crate::drizzle::STRIP_MARGIN } else { 0 };
-    let need_of = |r: usize, bf: usize| (r + extra_rows).min(ch) as u64 * per_row_all + slots_for(bf) as u64 * raw_max + deb_need + (64 << 20);
+    let need_of = |r: usize| (r + extra_rows).min(ch) as u64 * per_row_all + raw_max + deb_need + (64 << 20);
     // test: env VRAMFREE (MB) stands in for the free VRAM (VRAMFREE2: after the hook)
     let fake = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| (mb << 20, mb << 20));
     let mut vram = fake("VRAMFREE").or_else(|| vram_now(g));
@@ -781,7 +969,7 @@ fn stack_canvas_plan(
     let used0 = vram_heap(g).map(|h| (h.usage, h.usage_other));
     if shrink > 0 {
         // after a refusal: what fitted last time, or a fraction of what was free (or of the plan)
-        let base = vram.map_or(need_of(rows, batch_frames), |v| v.0);
+        let base = vram.map_or(need_of(rows), |v| v.0);
         vram = Some((fit_cap.unwrap_or(base >> shrink), vram.map_or(base, |v| v.1)));
     }
     // test: env GPUOOM makes the first try fail as if the GPU had refused memory
@@ -790,7 +978,7 @@ fn stack_canvas_plan(
     }
     let mut holders: Option<String> = None;
     if let Some((free, _)) = vram.filter(|_| shrink <= 1) {
-        let full = need_of(rows, batch_frames);
+        let full = need_of(rows);
         let hook = VRAM_HOOK.lock().unwrap().clone();
         if free / 10 * 8 < full {
             if let Some(h) = hook {
@@ -821,21 +1009,19 @@ fn stack_canvas_plan(
     }
     if let Some((free, budget)) = vram {
         let usable = free / 10 * 8;
-        if need_of(rows, batch_frames) > usable {
-            let rows_fit = |bf: usize| (usable.saturating_sub(need_of(0, bf)) / per_row_all.max(1)) as usize;
+        if need_of(rows) > usable {
+            let rows_fit = (usable.saturating_sub(need_of(0)) / per_row_all.max(1)) as usize;
             let min_rows = 256.max(ch.div_ceil(16)).min(rows);
-            let mut plan = [8, 4, 2].into_iter().find(|&bf| need_of(rows, bf) <= usable).map(|bf| (rows, bf));
-            if plan.is_none() && rows_fit(2) >= min_rows {
-                plan = Some((rows_fit(2).min(rows), 2));
-            }
-            let short = plan.is_none();
-            (rows, batch_frames) = plan.unwrap_or((min_rows, 2));
+            // (up to about 64 strips: the frames are in RAM and only the rows a strip reads are
+            // sent, so a strip more costs little, buffers in system memory a lot: 17 strips that
+            // needed 1.5 GB took 27 s of GPU time with 0.8 GB free and 1.3 s with 1.5 GB free)
+            let short = rows_fit < 128.max(ch.div_ceil(64)).min(rows);
+            rows = if short { min_rows } else { rows_fit.min(rows) };
             log(&format!(
-                "GPU VRAM: free {} MB of budget {} MB; plan cut to {} rows per strip, batch {}{}",
+                "GPU VRAM: free {} MB of budget {} MB; plan cut to {} rows per strip{}",
                 free >> 20,
                 budget >> 20,
                 rows,
-                batch_frames,
                 if short { ", still over: running beyond the budget" } else { "" }
             ));
             let who = holders.as_deref().map(|h| format!(" {h}")).unwrap_or_default();
@@ -866,15 +1052,15 @@ fn stack_canvas_plan(
         nbuf,
         (rows as u64 * per_row) >> 20
     ));
-    let need = (rows + 2 * margin).min(ch) as u64 * per_row_all + slots_for(batch_frames) as u64 * raw_max + deb_need;
+    let need = (rows + 2 * margin).min(ch) as u64 * per_row_all + raw_max + deb_need;
     match vram {
         Some((free, budget)) => log(&format!(
-            "GPU VRAM: need {} MB (batch {batch_frames}), free {} MB of budget {} MB",
+            "GPU VRAM: need {} MB, free {} MB of budget {} MB",
             need >> 20,
             free >> 20,
             budget >> 20
         )),
-        None => log(&format!("GPU VRAM: need {} MB (batch {batch_frames}), free unknown", need >> 20)),
+        None => log(&format!("GPU VRAM: need {} MB, free unknown", need >> 20)),
     }
     let npx = cw * ch;
     let mut data = crate::sysmem::try_vec(npx * planes, 0f32)?;
@@ -920,27 +1106,34 @@ fn stack_canvas_plan(
     // the live image, the final read-back
     let (mut t_up, mut t_wait, mut t_live, mut t_back) = (0f64, 0f64, 0f64, 0f64);
     let mut nsubmit = 0usize;
+    // the largest batch and the longest time the GPU took for one (for the log)
+    let (mut largest, mut slowest) = (0usize, 0f64);
     let mut sent = 0u64;
     // the placement of the buffers is checked once, on the first strip
     let mut placed_checked = false;
     // the buffers are made once, for the tallest strip and the largest frame, and serve all strips
     // and passes (each strip clears what it uses)
-    let batch_bytes = BATCH_BYTES;
     let sh_max = (0..nstrips).map(|k| span(k).1 - span(k).0).max().unwrap_or(1);
     let bufs = Bufs {
-        acc: (0..7).map(|i| storage(&g.device, "acc", if i < nbuf { (cw * sh_max * planes * 4) as u64 } else { 16 })).collect(),
-        cnt: storage(&g.device, "cnt", (cw * sh_max * 4) as u64),
+        acc: (0..7).map(|i| vram_storage(g, "acc", if i < nbuf { (cw * sh_max * planes * 4) as u64 } else { 16 })).collect(),
+        cnt: vram_storage(g, "cnt", (cw * sh_max * 4) as u64),
     };
     let pmax = NP + frames.iter().map(|f| f.bgcorr.as_ref().map(|g| 3 * g.gw * g.gh).unwrap_or(0)).max().unwrap_or(0);
     let pbuf = storage(&g.device, "params", (pmax * 4) as u64);
-    // per batch slot: parameters and raw frame (one buffer each, so no offset alignment)
-    let slot_p: Vec<wgpu::Buffer> = (0..batch_frames).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
-    // the raw frames of a batch and the debayered frame, at the largest frame size (they only grow
+    // parameters per frame of a batch (one buffer each, so no offset alignment)
+    let slot_p: Vec<wgpu::Buffer> = (0..BATCH_MOST).map(|_| storage(&g.device, "params", (pmax * 4) as u64)).collect();
+    // the raw frame being added and the debayered one, at the largest frame size (they only grow
     // if a frame is larger after all)
-    let nslots = slots_for(batch_frames);
-    let mut raw_bufs: Vec<Option<(wgpu::Buffer, u64)>> =
-        (0..batch_frames).map(|i| (i < nslots && raw_max > 0).then(|| (storage(&g.device, "raw", raw_max.min(g.max_binding)), raw_max.min(g.max_binding)))).collect();
-    let mut deb_buf: Option<(wgpu::Buffer, u64)> = (!drizzle && deb_need > 0).then(|| (storage(&g.device, "deb", deb_need.min(g.max_binding)), deb_need.min(g.max_binding)));
+    let mut raw_buf: Option<(wgpu::Buffer, u64)> = (raw_max > 0).then(|| (vram_storage(g, "raw", raw_max.min(g.max_binding)), raw_max.min(g.max_binding)));
+    let mut batch_frames = BATCH_FRAMES;
+    // one batch is filled while the GPU works on the other
+    let batch_bytes = BATCH_BYTES.max(raw_max).min((raw_max * BATCH_MOST as u64).max(16));
+    let uploads: Option<[Upload; 2]> = Upload::new(g, batch_bytes).zip(Upload::new(g, batch_bytes)).map(|(a, b)| [a, b]);
+    if uploads.is_none() {
+        log("GPU: frames go through the library's own transfer buffers");
+    }
+    let mut turn = 0usize;
+    let mut deb_buf: Option<(wgpu::Buffer, u64)> = (!drizzle && deb_need > 0).then(|| (vram_storage(g, "deb", deb_need.min(g.max_binding)), deb_need.min(g.max_binding)));
     let mut staging: Vec<wgpu::Buffer> = Vec::new();
     for k in 0..nstrips {
         let y0 = k * rows;
@@ -1012,6 +1205,13 @@ fn stack_canvas_plan(
                 }
                 drop(tx);
                 let mut nrecv = 0usize;
+                // frames read before their turn: they are added in file order, whichever thread
+                // was first, so a stack gives the same numbers every time
+                let mut early: std::collections::BTreeMap<usize, Arc<Raw>> = Default::default();
+                let mut next_i = 0usize;
+                // when the last batch went to the GPU, and how many frames were in it
+                let mut went: Option<(Instant, usize)> = None;
+                let mut free_since = Instant::now();
                 // strip rows changed since the last live image
                 let mut dirty: Option<(usize, usize)> = None;
                 // the batch the GPU may still be working on
@@ -1042,13 +1242,31 @@ fn stack_canvas_plan(
                     // collect a batch: wait for the next frame, then take more up to the limits
                     let mut batch = Vec::new();
                     let mut bytes = 0u64;
-                    while batch.len() < batch_frames && bytes < batch_bytes {
+                    let mut first: Option<Instant> = None;
+                    while batch.len() < batch_frames {
+                        // (what the frame takes of the batch's memory: its rows, at most all)
+                        if let Some(raw) = early.get(&next_i) {
+                            let b = (raw.data.len() * 4) as u64;
+                            if !batch.is_empty() && bytes + b > batch_bytes {
+                                break;
+                            }
+                            bytes += b;
+                            batch.push((next_i, early.remove(&next_i).unwrap()));
+                            next_i += 1;
+                            first.get_or_insert_with(Instant::now);
+                            continue;
+                        }
+                        // files come slowly: on with what is there
+                        if first.is_some_and(|t| t.elapsed().as_secs_f64() > 0.3) {
+                            break;
+                        }
                         // a second at a time: a cancel must not wait for a file that is slow to read
                         let mut waited = 0u64;
                         let got = loop {
-                            match rx.recv_timeout(Duration::from_secs(1)) {
+                            match rx.recv_timeout(if first.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) }) {
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if first.is_some() => break Err(false),
                                 Ok(v) => break Ok(v),
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(()),
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(true),
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         return Err(crate::i18n::cancelled());
@@ -1063,11 +1281,10 @@ fn stack_canvas_plan(
                         match got {
                             Ok((i, r, tr)) => {
                                 t_read += tr;
-                                let raw = r?;
-                                bytes += (raw.data.len() * 4) as u64;
-                                batch.push((i, raw));
+                                early.insert(i, r?);
                             }
-                            Err(_) => break,
+                            Err(true) => break,
+                            Err(false) => {}
                         }
                     }
                     // cancel first: the loaders stop on cancel, so an empty batch can also mean
@@ -1093,8 +1310,9 @@ fn stack_canvas_plan(
                         }
                         break;
                     }
-                    // accumulate in file order within the batch (the loaders finish in any order)
-                    batch.sort_by_key(|b| b.0);
+                    let upload = uploads.as_ref().map(|u| &u[turn % 2]);
+                    turn += 1;
+                    let mut at_up = 0u64;
                     let tg = Instant::now();
                     let mut enc = g.device.create_command_encoder(&Default::default());
                     for (slot, (i, raw)) in batch.iter().enumerate() {
@@ -1120,17 +1338,17 @@ fn stack_canvas_plan(
                         if raw_bytes > g.max_binding {
                             return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", raw_bytes >> 20));
                         }
-                        if raw_bufs[slot].as_ref().map(|b| b.1 < raw_bytes).unwrap_or(true) {
-                            raw_bufs[slot] = Some((storage(&g.device, "raw", raw_bytes), raw_bytes));
+                        if raw_buf.as_ref().map(|b| b.1 < raw_bytes).unwrap_or(true) {
+                            raw_buf = Some((vram_storage(g, "raw", raw_bytes), raw_bytes));
                         }
                         let deb_bytes = if drizzle { 16 } else { (iw * ih * planes * 4) as u64 };
                         if deb_bytes > g.max_binding {
                             return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", deb_bytes >> 20));
                         }
                         if deb_buf.as_ref().map(|b| b.1 < deb_bytes).unwrap_or(true) {
-                            deb_buf = Some((storage(&g.device, "deb", deb_bytes), deb_bytes));
+                            deb_buf = Some((vram_storage(g, "deb", deb_bytes), deb_bytes));
                         }
-                        let (rb, _) = raw_bufs[slot].as_ref().unwrap();
+                        let (rb, _) = raw_buf.as_ref().unwrap();
                         let (db, _) = deb_buf.as_ref().unwrap();
                         // (a held part is small and has its own rows: sent whole)
                         let (c0, r0, c1, r1) = if raw.cut.is_some() { (0, 0, raw.w, raw.h) } else { raw_part(fr, &sub, boxes[*i], raw.w, raw.h) };
@@ -1143,7 +1361,21 @@ fn stack_canvas_plan(
                         g.queue.write_buffer(&slot_p[slot], 0, bytemuck::cast_slice(&p));
                         for pl in 0..if r1 > r0 { raw.planes } else { 0 } {
                             let at = (pl * raw.h + r0) * raw.w;
-                            g.queue.write_buffer(rb, (at * 4) as u64, bytemuck::cast_slice(&raw.data[at..at + (r1 - r0) * raw.w]));
+                            let part = &raw.data[at..at + (r1 - r0) * raw.w];
+                            let nb = (part.len() * 4) as u64;
+                            match upload {
+                                Some(u) if at_up + nb <= u.size => {
+                                    u.put(at_up, part);
+                                    enc.copy_buffer_to_buffer(&u.buf, at_up, rb, (at * 4) as u64, nb);
+                                    at_up += nb;
+                                }
+                                _ => {
+                                    let st = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("upload"), size: nb, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+                                    st.get_mapped_range_mut(..).map_err(|e| format!("range: {e:?}"))?.copy_from_slice(bytemuck::cast_slice(part));
+                                    st.unmap();
+                                    enc.copy_buffer_to_buffer(&st, 0, rb, (at * 4) as u64, nb);
+                                }
+                            }
                         }
                         sent += ((r1 - r0) * raw.w * raw.planes * 4) as u64;
                         let bg = bind(g, &slot_p[slot], rb, db, &bufs);
@@ -1168,6 +1400,19 @@ fn stack_canvas_plan(
                     }
                     take_err()?;
                     t_wait += tw.elapsed().as_secs_f64();
+                    // how long the GPU had the batch that is done now: the size of the next ones
+                    let now = Instant::now();
+                    if let Some((t, n)) = went.replace((now, batch.len())) {
+                        let dt = now.duration_since(t.max(free_since)).as_secs_f64();
+                        slowest = slowest.max(dt);
+                        if dt < BATCH_S.0 && n >= batch_frames {
+                            batch_frames = (batch_frames * 2).min(BATCH_MOST);
+                        } else if dt > BATCH_S.1 {
+                            batch_frames = (n / 2).max(4);
+                        }
+                    }
+                    free_since = now;
+                    largest = largest.max(batch.len());
                     if let (Some(l), Some(pl)) = (live, pending.take()) {
                         let tl = Instant::now();
                         let w = live_finish(g, l, pl, cancel)?;
@@ -1192,17 +1437,15 @@ fn stack_canvas_plan(
                             t_live += tl.elapsed().as_secs_f64();
                         }
                     }
-                    progress(
-                        done as f32 / total_work as f32,
-                        &trf!(
+                    let say = trf!(
                             "{}GPU パス{}/{} : {}/{}", "{}GPU pass {}/{} : {}/{}",
                             if nstrips > 1 { trf!("帯{}/{} ", "strip {}/{} ", k + 1, nstrips) } else { String::new() },
                             pass_list.iter().position(|&q| q == pass).unwrap_or(0) + 1,
                             npass,
                             nrecv,
                             sel.len()
-                        ),
                     );
+                    progress(done as f32 / total_work as f32, &format!("{say}{}{}", crate::fits::disk_note(), gpu_note()));
                 }
                 Ok(())
             });
@@ -1291,6 +1534,7 @@ fn stack_canvas_plan(
         log(&c.note());
     }
     let (nk, bk) = crate::fits::file_cache_size();
+    log(&format!("batches of up to {largest} frames, longest {slowest:.2} s; {}", crate::fits::disk_use()));
     log(&format!("files kept in RAM: {nk} ({:.1} GB)", bk as f64 / 1e9));
     if cancel.load(Ordering::Relaxed) {
         return Err(crate::i18n::cancelled());

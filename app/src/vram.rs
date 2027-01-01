@@ -14,6 +14,12 @@ use std::time::Duration;
 /// only for the adapter with this LUID when it is given. None when the counters cannot be read.
 #[cfg(windows)]
 fn dedicated_per_process(luid: Option<[u8; 8]>) -> Option<std::collections::HashMap<u32, u64>> {
+    memory_per_process("Dedicated", luid)
+}
+
+/// "Dedicated" (VRAM) or "Shared" (system memory the GPU uses).
+#[cfg(windows)]
+fn memory_per_process(kind: &str, luid: Option<[u8; 8]>) -> Option<std::collections::HashMap<u32, u64>> {
     use std::collections::HashMap;
     use windows_sys::Win32::System::Performance::*;
     // the counter instances are named "pid_1234_luid_0xHIGH_0xLOW_phys_0"
@@ -29,7 +35,7 @@ fn dedicated_per_process(luid: Option<[u8; 8]>) -> Option<std::collections::Hash
         if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
             return None;
         }
-        let path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
+        let path: Vec<u16> = format!("\\GPU Process Memory(*)\\{kind} Usage\0").encode_utf16().collect();
         let mut c: PDH_HCOUNTER = std::ptr::null_mut();
         let mut ok = false;
         if PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) == 0 && PdhCollectQueryData(q) == 0 {
@@ -85,31 +91,12 @@ pub fn others_dedicated(_luid: Option<[u8; 8]>) -> Option<u64> {
 /// left out.
 #[cfg(windows)]
 pub fn holders() -> Vec<(u32, String, u64)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     let Some(per_pid) = dedicated_per_process(None) else { return Vec::new() };
     let me = std::process::id();
     let mut out: Vec<(u32, String, u64)> = per_pid
         .into_iter()
         .filter(|&(pid, b)| pid != me && b >= 256 << 20)
-        .map(|(pid, b)| {
-            // SAFETY: a query-only handle, closed after reading the image name
-            let name = unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                let mut s = format!("pid {pid}");
-                if !h.is_null() {
-                    let mut w = [0u16; 520];
-                    let mut n = w.len() as u32;
-                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, w.as_mut_ptr(), &mut n) != 0 {
-                        let full = String::from_utf16_lossy(&w[..n as usize]);
-                        s = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
-                    }
-                    CloseHandle(h);
-                }
-                s
-            };
-            (pid, name, b)
-        })
+        .map(|(pid, b)| (pid, program(pid), b))
         .collect();
     out.sort_by(|a, b| b.2.cmp(&a.2));
     out
@@ -118,6 +105,148 @@ pub fn holders() -> Vec<(u32, String, u64)> {
 #[cfg(not(windows))]
 pub fn holders() -> Vec<(u32, String, u64)> {
     Vec::new()
+}
+
+/// How much of the GPU each program uses over a second, largest first: (number, percent of its
+/// busiest engine).
+#[cfg(windows)]
+fn busy_per_process() -> Vec<(u32, f64)> {
+    use windows_sys::Win32::System::Performance::*;
+    let mut per: std::collections::HashMap<(u32, String), f64> = Default::default();
+    // SAFETY: PDH calls with buffers sized as PDH asks; the query is closed below
+    unsafe {
+        let mut q: PDH_HQUERY = std::ptr::null_mut();
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+            return Vec::new();
+        }
+        let path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0".encode_utf16().collect();
+        let mut c: PDH_HCOUNTER = std::ptr::null_mut();
+        if PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) == 0 && PdhCollectQueryData(q) == 0 {
+            std::thread::sleep(Duration::from_secs(1));
+            let (mut size, mut count) = (0u32, 0u32);
+            if PdhCollectQueryData(q) == 0 && PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut()) == PDH_MORE_DATA && size > 0 {
+                // u64 words: the items need 8-byte alignment
+                let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, items) == 0 {
+                    for k in 0..count as usize {
+                        let it = &*items.add(k);
+                        let mut len = 0;
+                        while *it.szName.add(len) != 0 {
+                            len += 1;
+                        }
+                        // "pid_1234_luid_0x..._0x..._phys_0_eng_3_engtype_Compute_0"
+                        let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, len));
+                        let Some((pid, engine)) = name.strip_prefix("pid_").and_then(|r| r.split_once('_')) else { continue };
+                        let Ok(pid) = pid.parse::<u32>() else { continue };
+                        let v = it.FmtValue.Anonymous.doubleValue;
+                        if v.is_finite() && v > 0.0 {
+                            *per.entry((pid, engine.to_string())).or_default() += v;
+                        }
+                    }
+                }
+            }
+        }
+        PdhCloseQuery(q);
+    }
+    let mut most: std::collections::HashMap<u32, f64> = Default::default();
+    for ((pid, _), v) in per {
+        let m = most.entry(pid).or_default();
+        *m = m.max(v);
+    }
+    let mut out: Vec<(u32, f64)> = most.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// Who uses the GPU while a stack runs, until `stop`: in the log (with where this program's own GPU
+/// memory is), and in the progress line when another program takes a good part of it.
+#[cfg(windows)]
+pub fn watch(stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let me = std::process::id();
+    let rest = |s: u32| (0..s * 10).all(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        !stop.load(Relaxed)
+    });
+    let mut wait = 4;
+    for _ in 0..12 {
+        if !rest(wait) {
+            break;
+        }
+        wait = 20;
+        let busy = busy_per_process();
+        if stop.load(Relaxed) {
+            break;
+        }
+        let mine = busy.iter().find(|b| b.0 == me).map_or(0.0, |b| b.1);
+        let others: Vec<(String, f64)> = busy.iter().filter(|b| b.0 != me && b.1 >= 3.0).take(4).map(|b| (program(b.0), b.1)).collect();
+        let held = |k: &str| memory_per_process(k, None).and_then(|m| m.get(&me).copied()).unwrap_or(0) >> 20;
+        log(&format!(
+            "GPU use: this program {mine:.0} %, {}; its GPU memory: {} MB in VRAM, {} MB in system memory",
+            if others.is_empty() { "no other".to_string() } else { others.iter().map(|(n, v)| format!("{n} {v:.0} %")).collect::<Vec<_>>().join(", ") },
+            held("Dedicated"),
+            held("Shared")
+        ));
+        let big: Vec<String> = others.iter().filter(|o| o.1 >= 15.0).map(|(n, v)| format!("{n} {v:.0}%")).collect();
+        fitstack_core::gpu::set_gpu_note(if big.is_empty() { String::new() } else { fitstack_core::trf!("　GPUを使っている他のアプリ: {}", "  also using the GPU: {}", big.join(", ")) });
+    }
+    while rest(1) {}
+    fitstack_core::gpu::set_gpu_note(String::new());
+}
+
+#[cfg(not(windows))]
+pub fn watch(_stop: &std::sync::atomic::AtomicBool) {}
+
+/// While a stack runs, its work comes a little before that of other programs on the GPU (the step
+/// that needs no administrator); back to normal afterwards.
+#[cfg(windows)]
+pub fn ahead(on: bool) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // D3DKMT_SCHEDULINGPRIORITYCLASS
+    const NORMAL: i32 = 2;
+    const ABOVE_NORMAL: i32 = 3;
+    // SAFETY: looked up by name (a system without it goes on without it) and called with its
+    // documented signature and this process's own pseudo handle
+    let st = unsafe {
+        let m = LoadLibraryA(c"gdi32.dll".as_ptr() as *const u8);
+        if m.is_null() {
+            return;
+        }
+        let Some(f) = GetProcAddress(m, c"D3DKMTSetProcessSchedulingPriorityClass".as_ptr() as *const u8) else { return };
+        let f: unsafe extern "system" fn(HANDLE, i32) -> i32 = std::mem::transmute(f);
+        f(GetCurrentProcess(), if on { ABOVE_NORMAL } else { NORMAL })
+    };
+    if st != 0 && on {
+        log(&format!("GPU scheduling priority not raised ({st:#x})"));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ahead(_on: bool) {}
+
+/// The program's file name.
+#[cfg(windows)]
+fn program(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a query-only handle, closed after reading the image name
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut s = format!("pid {pid}");
+        if !h.is_null() {
+            let mut w = [0u16; 520];
+            let mut n = w.len() as u32;
+            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, w.as_mut_ptr(), &mut n) != 0 {
+                let full = String::from_utf16_lossy(&w[..n as usize]);
+                s = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+            }
+            CloseHandle(h);
+        }
+        s
+    }
 }
 
 /// The hook: when VRAM is short, the programs that hold much of it are asked to let go (`take`: the

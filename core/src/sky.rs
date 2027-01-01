@@ -498,6 +498,7 @@ mod tests {
             by_fitstack: false,
             is_dwarf: false,
             stack_kind: 0,
+            mount: None,
         }
     }
 

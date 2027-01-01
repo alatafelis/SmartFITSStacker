@@ -389,6 +389,10 @@ impl App {
         let scroll_to = self.cmp_scroll.take();
         let mut drag_dx = 0.0f32;
         let mut next_scroll: Option<f32> = None;
+        // the reference's thumbnail: the list makes only those on screen, and lets the others go
+        if let Some(r) = self.ref_idx.filter(|&r| r < self.frames.len()) {
+            crate::make_thumb(&mut self.frames[r], r, self.individual_stretch, &self.filter_stf, self.thumb_stf, ctx);
+        }
         let refd = self.ref_idx.and_then(|r| Some((self.frames[r].path.clone(), self.frames[r].info.clone()?, r)));
         let cur = if self.accept_all { Some(0) } else { self.th.which_preset().map(|p| p + 1) };
         egui::Window::new(tr("判定の厳しさを比較", "Compare strictness"))

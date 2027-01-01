@@ -15,6 +15,10 @@ bytemuck = { version = "1.25", features = ["derive"], optional = true }
 # the Vulkan memory budget (free VRAM) through wgpu's hal: the version wgpu-hal uses
 ash = { version = "=0.38.0", optional = true, default-features = false }
 
+# what kind of disk the frames are on
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [features]
 default = ["gpu"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:ash"]

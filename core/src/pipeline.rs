@@ -79,6 +79,24 @@ pub struct FrameInfo {
     pub is_dwarf: bool,
     /// which program made a stacked file: 1 = camera (STACKCNT: Seestar, DWARF), 2 = other (NCOMBINE/WZNSUBS)
     pub stack_kind: u8,
+    /// how the mount stood (None: saved by a version before 0.9.3, to be read from the header)
+    pub mount: Option<Mount>,
+}
+
+/// Header values of the mount (Seestar), for `mount_rotation_outliers`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mount {
+    /// EQMODE: 1 = equatorial
+    pub eqmode: Option<i64>,
+    /// SITELAT, SITELONG (degrees)
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+impl Mount {
+    pub fn of(h: &crate::fits::Header) -> Mount {
+        Mount { eqmode: h.get_i64("EQMODE"), lat: h.get_f64("SITELAT"), lon: h.get_f64("SITELONG") }
+    }
 }
 
 fn parse_sexa(s: &str, hours: bool) -> Option<f64> {
@@ -545,6 +563,7 @@ pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<Frame
         sh: th,
         small_px: fd * col_scale,
         valid,
+        mount: Some(Mount::of(hd)),
         stack_kind: if n_sub <= 1 { 0 } else if hd.get_i64("STACKCNT").is_some() { 1 } else { 2 },
         by_fitstack: hd.get_str("CREATOR").map(|c| is_own_creator(&c)).unwrap_or(false) || hd.get_str("STACKMTH").map(|m| m.trim() == "KAPPA-SIGMA").unwrap_or(false),
         is_dwarf: dwarf,
@@ -1043,13 +1062,14 @@ pub fn mount_rotation_outliers(frames: &[Option<FrameInfo>], res: &[Option<Align
             if m[0] * m[4] - m[1] * m[3] < 0.0 {
                 return None; // mirrored: not from such a mount
             }
-            let (h, _) = crate::fits::read_header(&f.path).ok()?;
-            let eq = h.get_i64("EQMODE")? == 1;
+            // (kept with the analysis: reading 1448 headers from a USB disk took 30 s)
+            let h = f.mount.or_else(|| crate::fits::read_header(&f.path).ok().map(|(h, _)| Mount::of(&h)))?;
+            let eq = h.eqmode? == 1;
             let (ra, dec, t) = (f.ra?, f.dec?, frame_time(f)?);
             if ang_dist_deg(c, (ra, dec)) > 60.0 {
                 return None; // no sensible tangent plane
             }
-            let q = if eq { 0.0 } else { parallactic_deg(t, ra, dec, h.get_f64("SITELAT")?, h.get_f64("SITELONG")?) };
+            let q = if eq { 0.0 } else { parallactic_deg(t, ra, dec, h.lat?, h.lon?) };
             Some(MountPt { i, scope: f.instrument.clone(), rot: m[3].atan2(m[0]).to_degrees(), eq, q, ra, dec, t })
         })
         .collect();

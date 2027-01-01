@@ -119,6 +119,32 @@ fn set_gpu_hook(use_gpu: bool, take: bool, cancel: &Arc<AtomicBool>) {
     }
 }
 
+/// While it lives (a stack on the GPU): this program's GPU work comes first, and who else uses the
+/// GPU is looked at.
+struct GpuWatch(Option<Arc<AtomicBool>>);
+
+impl GpuWatch {
+    fn start(on: bool) -> GpuWatch {
+        if !on {
+            return GpuWatch(None);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        vram::ahead(true);
+        let s = stop.clone();
+        std::thread::spawn(move || vram::watch(&s));
+        GpuWatch(Some(stop))
+    }
+}
+
+impl Drop for GpuWatch {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            s.store(true, Ordering::Relaxed);
+            vram::ahead(false);
+        }
+    }
+}
+
 /// Level solve (mosaic), local background matching, the stack (per filter and merged when the
 /// filters are mixed) and background neutralization. `send`: progress (0..1, text).
 fn run_stack_job(
@@ -308,6 +334,24 @@ type Pic = Arc<egui::ColorImage>;
 
 fn pic(rgba: &[u8], w: usize, h: usize) -> Pic {
     Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba))
+}
+
+/// A frame's thumbnail texture, made when it is missing or its stretch changed.
+fn make_thumb(f: &mut FrameEntry, i: usize, individual: bool, filter_stf: &std::collections::HashMap<Option<String>, stretch::Stf>, shared: Option<stretch::Stf>, ctx: &egui::Context) {
+    if !f.restretch || f.thumb.is_empty() {
+        return;
+    }
+    let stf = if individual {
+        Some(stretch::auto_stf(&f.thumb, f.tw * f.th, 3, false, 0.22))
+    } else {
+        // its filter's own, else the shared one
+        f.info.as_ref().and_then(|x| filter_stf.get(&x.filter).copied()).or(shared)
+    };
+    if let Some(stf) = stf {
+        f.restretch = false;
+        let img = egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf));
+        f.tex = Some(ctx.load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
+    }
 }
 
 /// A live image on its way to the window: the next one is made once this is dropped.
@@ -837,6 +881,8 @@ struct App {
     /// since when the window is in the background with nothing running (the files kept in RAM
     /// are let go after a while)
     away_since: Option<std::time::Instant>,
+    /// the files being read ahead of the stack: (which, stop, how many are there, how many wanted)
+    ahead: Option<(u64, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>, usize)>,
     use_gpu: bool,
     /// when VRAM is short for a GPU stack: a command that makes other programs let go of it, and
     /// whether to take RAM from idle programs when short (`vram::take_ram`)
@@ -1386,6 +1432,7 @@ impl App {
             sky_note: None,
             night_switched: false,
             away_since: None,
+            ahead: None,
             use_gpu: true,
             unload_ai: true,
             gpu_name: Arc::new(std::sync::OnceLock::new()),
@@ -2380,6 +2427,48 @@ impl App {
         self.start_align(ctx);
     }
 
+    /// Frames judged and nothing running: their files are read into RAM while the user looks at
+    /// them, so the stack does not wait for the disk (993 frames from a USB disk: two minutes).
+    fn read_ahead(&mut self, ctx: &egui::Context) {
+        let stop = |a: &mut Option<(u64, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>, usize)>| {
+            if let Some(a) = a.take() {
+                a.1.store(true, Ordering::Relaxed);
+            }
+        };
+        if self.busy() || self.eval_running || self.ref_idx.is_none() {
+            stop(&mut self.ahead);
+            return;
+        }
+        if ctx.input(|i| i.viewport().focused == Some(false) || i.viewport().minimized == Some(true)) {
+            // (one that runs goes on; the files are let go after a while, see `release_when_away`)
+            return;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut n = 0;
+        for f in self.frames.iter().filter(|f| f.included()) {
+            f.path.hash(&mut h);
+            n += 1;
+        }
+        let key = h.finish();
+        if let Some((k, _, done, want)) = &self.ahead {
+            if *k == key {
+                if done.load(Ordering::Relaxed) < *want {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                return;
+            }
+        }
+        stop(&mut self.ahead);
+        if n < 2 {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.frames.iter().filter(|f| f.included()).map(|f| f.path.clone()).collect();
+        let (s, done) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        self.ahead = Some((key, s.clone(), done.clone(), n));
+        std::thread::spawn(move || fitstack_core::fits::read_ahead(&paths, &s, &done));
+    }
+
     /// The files kept in RAM (tens of GB with a big folder) are for stacking again quickly. While
     /// the window is in the background (minimised, or another app in front) with nothing running
     /// for 30 s, they are let go: the app in front may need the memory (AstroWizard could not get
@@ -2393,6 +2482,9 @@ impl App {
         }
         let since = *self.away_since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed() >= std::time::Duration::from_secs(30) {
+            if let Some(a) = self.ahead.take() {
+                a.1.store(true, Ordering::Relaxed);
+            }
             fitstack_core::fits::clear_file_cache();
             self.away_since = None;
             fitstack_core::gpu::log(&format!(
@@ -2947,7 +3039,9 @@ impl App {
                     send(0.0, m);
                 }
             }
+            let watch = GpuWatch::start(opts.gpu);
             let res = run_stack_job(job, opts, do_levels, neutral, &send, &cancel);
+            drop(watch);
             // the preview is made here, not on the UI thread
             let res = res.map(|r| {
                 let p = stack_preview(&r);
@@ -4468,6 +4562,9 @@ impl App {
                     .show_percentage();
                 ui.add(pb);
                 ui.label(&self.status);
+                if let Some((_, _, done, want)) = self.ahead.as_ref().filter(|a| a.2.load(Ordering::Relaxed) < a.3) {
+                    ui.label(egui::RichText::new(trf!("先読み {}/{}", "reading ahead {}/{}", done.load(Ordering::Relaxed), want)).color(pal::MUTED));
+                }
             };
             if lang_here {
                 status(ui);
@@ -5012,7 +5109,8 @@ impl App {
                             // three screens away: its texture is let go (a thousand frames scrolled
                             // through held 200 MB of VRAM)
                             let view = ui.clip_rect();
-                            if f.tex.is_some() && !rect.intersects(view.expand2(Vec2::new(0.0, 3.0 * view.height()))) {
+                            // (the comparison shows the reference's)
+                            if f.tex.is_some() && !(self.cmp_open && self.ref_idx == Some(i)) && !rect.intersects(view.expand2(Vec2::new(0.0, 3.0 * view.height()))) {
                                 f.tex = None;
                                 f.restretch = true;
                             }
@@ -5020,19 +5118,7 @@ impl App {
                         }
                         // its texture now, not for all the frames of the folder (a thousand of them
                         // at once held the window up)
-                        if f.restretch && !f.thumb.is_empty() {
-                            let stf = if indiv {
-                                Some(stretch::auto_stf(&f.thumb, f.tw * f.th, 3, false, 0.22))
-                            } else {
-                                // its filter's own, else the shared one
-                                f.info.as_ref().and_then(|x| self.filter_stf.get(&x.filter).copied()).or(shared)
-                            };
-                            if let Some(stf) = stf {
-                                f.restretch = false;
-                                let img = egui::ColorImage::from_rgba_unmultiplied([f.tw, f.th], &stretch::to_rgba8(&f.thumb, f.tw, f.th, 3, &stf));
-                                f.tex = Some(ui.ctx().load_texture(format!("thumb{i}"), img, egui::TextureOptions::LINEAR));
-                            }
-                        }
+                        make_thumb(f, i, indiv, &self.filter_stf, shared, ui.ctx());
                         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                         let painter = &painter;
                         let img_rect = Rect::from_min_size(rect.min, Vec2::new(ts, ts));
@@ -5815,6 +5901,7 @@ impl eframe::App for App {
         let _timer = FrameTimer(std::time::Instant::now(), dialog_ms);
         let ctx = ui.ctx().clone();
         self.release_when_away(&ctx);
+        self.read_ahead(&ctx);
         // while working the window keeps redrawing (spinner, progress); a gap of a second or more
         // means the UI thread was busy itself, which leaves the window "not responding"
         let now = std::time::Instant::now();

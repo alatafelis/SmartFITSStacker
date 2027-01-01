@@ -118,11 +118,15 @@ impl FrameCache {
                     let _ = std::fs::remove_file(old);
                     return None;
                 }
-                self.put(path, choice, sigma, &info);
+                let mut info = info;
+                if info.mount.is_some() || !self.add_mount(path, choice, sigma, &mut info) {
+                    self.put(path, choice, sigma, &info);
+                }
                 let _ = std::fs::remove_file(old);
                 return self.get_moved(path, info);
             }
         };
+        self.add_mount(path, choice, sigma, &mut info);
         // the path the folder was opened with (the key uses the canonical one)
         info.path = path.to_path_buf();
         info.name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -131,6 +135,17 @@ impl FrameCache {
             let _ = f.set_modified(SystemTime::now());
         }
         Some(info)
+    }
+
+    /// Entries of before 0.9.3 lack the mount's header values: read once and saved with the entry.
+    fn add_mount(&self, path: &Path, choice: CfaChoice, sigma: f32, info: &mut FrameInfo) -> bool {
+        if info.mount.is_some() {
+            return false;
+        }
+        let Ok((h, _)) = crate::fits::read_header(path) else { return false };
+        info.mount = Some(crate::pipeline::Mount::of(&h));
+        self.put(path, choice, sigma, info);
+        true
     }
 
     /// An entry just moved from an older tag: the opened path, as `get` gives it.
@@ -428,6 +443,12 @@ fn encode(f: &FrameInfo, key: &str) -> Vec<u8> {
     w.u8(f.by_fitstack as u8);
     w.u8(f.is_dwarf as u8);
     w.u8(f.stack_kind);
+    // (added in 0.9.3; entries without it stay valid)
+    if let Some(m) = &f.mount {
+        w.of64(m.eqmode.map(|v| v as f64));
+        w.of64(m.lat);
+        w.of64(m.lon);
+    }
 
     let body = miniz_oxide::deflate::compress_to_vec(&w.0, 3);
     let mut out = Vec::with_capacity(body.len() + key.len() + 32);
@@ -506,6 +527,7 @@ fn decode(bytes: &[u8], key: &str) -> Option<FrameInfo> {
     let by_fitstack = r.u8()? != 0;
     let is_dwarf = r.u8()? != 0;
     let stack_kind = r.u8()?;
+    let mount = if r.0.is_empty() { None } else { Some(crate::pipeline::Mount { eqmode: r.of64()?.map(|v| v as i64), lat: r.of64()?, lon: r.of64()? }) };
     // sizes a damaged file could have zeroed or blown up (the analysis never writes these); checked
     // first, so that the products below cannot overflow
     let sized = |v: usize| (1..=1_000_000).contains(&v);
@@ -563,6 +585,7 @@ fn decode(bytes: &[u8], key: &str) -> Option<FrameInfo> {
         by_fitstack,
         is_dwarf,
         stack_kind,
+        mount,
     })
 }
 
@@ -640,6 +663,11 @@ mod analysis_tests {
         let p = dir.join("synthetic.fits");
         synthetic_fits(&p);
         let info = analyze_frame(&p, CfaChoice::Auto, 5.0).unwrap();
+        // the mount's header values came later (0.9.3) and are saved after the rest
+        let with = encode(&info, "t");
+        assert_eq!(decode(&with, "t").unwrap().mount, info.mount);
+        let info = crate::pipeline::FrameInfo { mount: None, ..info };
+        assert!(decode(&encode(&info, "t"), "t").unwrap().mount.is_none());
         let h = fnv1a(&encode(&info, "t"));
         if std::env::var_os("SFS_KEEP_SYNTH").is_none() {
             let _ = std::fs::remove_dir_all(&dir);

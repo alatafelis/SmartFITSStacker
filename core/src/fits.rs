@@ -221,37 +221,154 @@ pub fn file_cache_size() -> (usize, u64) {
     FILES.lock().unwrap().as_ref().map_or((0, 0), |c| (c.map.len(), c.bytes))
 }
 
+/// Bytes the files kept may take, `free` bytes being free with `kept` of them in RAM.
+fn room_for_files(free: u64, kept: u64) -> u64 {
+    // free RAM counts what is kept already
+    let pool = free + kept;
+    // (test: env SFS_KEEP_FREE_MB in place of the 8 GB)
+    let keep_free = std::env::var("SFS_KEEP_FREE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(KEEP_FREE, |mb| mb << 20);
+    ((pool as f64 * 0.6) as u64).min(pool.saturating_sub(keep_free))
+}
+
+/// What came from the disk (not from RAM) since `disk_note_start`.
+struct DiskUse {
+    files: usize,
+    bytes: u64,
+    /// time at least one file was being read
+    busy: std::time::Duration,
+    active: usize,
+    since: Option<std::time::Instant>,
+    /// end of the last read
+    last: Option<std::time::Instant>,
+}
+
+static DISK: std::sync::Mutex<DiskUse> = std::sync::Mutex::new(DiskUse { files: 0, bytes: 0, busy: std::time::Duration::ZERO, active: 0, since: None, last: None });
+
+/// Counts one read while it is held.
+struct Reading(u64);
+
+impl Reading {
+    fn start() -> Reading {
+        let mut d = DISK.lock().unwrap();
+        d.active += 1;
+        if d.active == 1 {
+            d.since = Some(std::time::Instant::now());
+        }
+        Reading(0)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut d = DISK.lock().unwrap();
+        d.active -= 1;
+        d.files += (self.0 > 0) as usize;
+        d.bytes += self.0;
+        d.last = Some(std::time::Instant::now());
+        if d.active == 0 {
+            if let Some(t) = d.since.take() {
+                d.busy += t.elapsed();
+            }
+        }
+    }
+}
+
+/// Count the reads from the disk anew.
+pub fn disk_use_start() {
+    let mut d = DISK.lock().unwrap();
+    (d.files, d.bytes, d.busy) = (0, 0, std::time::Duration::ZERO);
+    if d.active > 0 {
+        d.since = Some(std::time::Instant::now());
+    }
+}
+
+impl DiskUse {
+    /// MB per second while reading
+    fn rate(&self) -> f64 {
+        let t = self.busy + self.since.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        self.bytes as f64 / 1e6 / t.as_secs_f64().max(1e-3)
+    }
+}
+
+/// Reads from the disk since `disk_use_start`, for the log.
+pub fn disk_use() -> String {
+    let d = DISK.lock().unwrap();
+    format!("{} files, {:.1} GB from the disk in {:.1} s ({:.0} MB/s)", d.files, d.bytes as f64 / 1e9, d.busy.as_secs_f64(), if d.files > 0 { d.rate() } else { 0.0 })
+}
+
+/// For the progress line: the speed of the disk while files are coming from it (so that it can be
+/// seen what a slow stack waits for), else nothing.
+pub fn disk_note() -> String {
+    let d = DISK.lock().unwrap();
+    if d.files < 4 || !(d.active > 0 || d.last.is_some_and(|t| t.elapsed().as_millis() < 500)) {
+        return String::new();
+    }
+    crate::trf!("　ディスクから読み込み中 {:.0} MB/s", "  reading from the disk, {:.0} MB/s", d.rate())
+}
+
+/// Read the files into RAM ahead of the stack, one after another, while there is room, until
+/// `stop`. `done` counts the files that are there.
+pub fn read_ahead(paths: &[std::path::PathBuf], stop: &std::sync::atomic::AtomicBool, done: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    disk_use_start();
+    for p in paths {
+        if stop.load(Relaxed) || !FILES_ON.load(Relaxed) {
+            break;
+        }
+        if kept(p).is_none() {
+            let len = std::fs::metadata(p).map_or(0, |m| m.len());
+            let have = file_cache_size().1;
+            // (nothing is thrown out for a file read ahead)
+            if crate::sysmem::available().is_none_or(|a| have + len > room_for_files(a.0, have)) {
+                // as far as it goes: nothing more is on its way
+                crate::gpu::log(&format!("read ahead: {} of {} files, no more room in RAM; {}", done.load(Relaxed), paths.len(), disk_use()));
+                done.store(paths.len(), Relaxed);
+                return;
+            }
+            let _ = file_bytes(p);
+        }
+        done.fetch_add(1, Relaxed);
+    }
+    crate::gpu::log(&format!("read ahead: {} of {} files in RAM; {}", done.load(Relaxed), paths.len(), disk_use()));
+}
+
+/// One large file at a time from a disk whose head has to move.
+static HEAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn file_bytes(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (len, mtime) = (meta.len(), meta.modified().ok());
     let on = FILES_ON.load(std::sync::atomic::Ordering::Relaxed);
-    if on {
+    let held = || {
         let mut g = FILES.lock().unwrap();
-        if let Some(c) = g.as_mut() {
-            c.tick += 1;
-            let t = c.tick;
-            if let Some(k) = c.map.get_mut(path) {
-                if k.len == len && k.mtime == mtime {
-                    k.used = t;
-                    return Ok(k.data.clone());
-                }
-            }
-        }
+        let c = g.as_mut()?;
+        c.tick += 1;
+        let t = c.tick;
+        let k = c.map.get_mut(path).filter(|k| k.len == len && k.mtime == mtime)?;
+        k.used = t;
+        Some(k.data.clone())
+    };
+    if let Some(d) = held().filter(|_| on) {
+        return Ok(d);
     }
+    let turn = crate::disk::one_at_a_time(path).then(|| HEAD.lock().unwrap_or_else(|e| e.into_inner()));
+    // (read by another thread while this one waited for its turn)
+    if let Some(d) = held().filter(|_| on && turn.is_some()) {
+        return Ok(d);
+    }
+    let mut reading = Reading::start();
     let mut v: Vec<u8> = Vec::new();
     v.try_reserve_exact(len as usize).map_err(|_| crate::trf!("メモリが足りません（{:.1} GB を確保できませんでした）", "Out of memory (could not allocate {:.1} GB)", len as f64 / 1e9))?;
     File::open(path).and_then(|mut f| f.read_to_end(&mut v)).map_err(|e| format!("{}: {e}", path.display()))?;
+    reading.0 = v.len() as u64;
+    drop(reading);
     let data = std::sync::Arc::new(v);
     if on {
         let free = crate::sysmem::available().map(|a| a.0);
         let mut g = FILES.lock().unwrap();
         let c = g.get_or_insert_with(|| FileCache { map: Default::default(), bytes: 0, tick: 0 });
         if let Some(free) = free {
-            // room with this file: free RAM counts what is kept already
-            let pool = free + c.bytes;
-            // (test: env SFS_KEEP_FREE_MB in place of the 8 GB)
-            let keep_free = std::env::var("SFS_KEEP_FREE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(KEEP_FREE, |mb| mb << 20);
-            let room = ((pool as f64 * 0.6) as u64).min(pool.saturating_sub(keep_free));
+            let room = room_for_files(free, c.bytes);
             let need = data.len() as u64;
             while c.bytes + need > room && !c.map.is_empty() {
                 let oldest = c.map.iter().min_by_key(|(_, k)| k.used).map(|(p, _)| p.clone()).unwrap();
