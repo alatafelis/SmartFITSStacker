@@ -221,13 +221,28 @@ pub fn file_cache_size() -> (usize, u64) {
     FILES.lock().unwrap().as_ref().map_or((0, 0), |c| (c.map.len(), c.bytes))
 }
 
+/// Let the files kept in RAM go because memory could not be had: called by the allocator (so it must
+/// not wait for a lock this thread may hold, nor write to the log). True when there were any.
+pub fn give_way() -> bool {
+    for _ in 0..50 {
+        if let Ok(mut g) = FILES.try_lock() {
+            let had = g.take();
+            drop(g);
+            return had.is_some_and(|c| !c.map.is_empty());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
 /// Bytes the files kept may take, `free` bytes being free with `kept` of them in RAM.
 fn room_for_files(free: u64, kept: u64) -> u64 {
     // free RAM counts what is kept already
     let pool = free + kept;
     // (test: env SFS_KEEP_FREE_MB in place of the 8 GB)
     let keep_free = std::env::var("SFS_KEEP_FREE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(KEEP_FREE, |mb| mb << 20);
-    ((pool as f64 * 0.6) as u64).min(pool.saturating_sub(keep_free))
+    let part = if crate::gpu::careful() { 0.3 } else { 0.6 };
+    ((pool as f64 * part) as u64).min(pool.saturating_sub(keep_free))
 }
 
 /// What came from the disk (not from RAM) since `disk_note_start`.
@@ -319,7 +334,7 @@ pub fn read_ahead(paths: &[std::path::PathBuf], stop: &std::sync::atomic::Atomic
             let len = std::fs::metadata(p).map_or(0, |m| m.len());
             let have = file_cache_size().1;
             // (nothing is thrown out for a file read ahead)
-            if crate::sysmem::available().is_none_or(|a| have + len > room_for_files(a.0, have)) {
+            if crate::sysmem::spare().is_none_or(|a| have + len > room_for_files(a, have)) {
                 // as far as it goes: nothing more is on its way
                 crate::gpu::log(&format!("read ahead: {} of {} files, no more room in RAM; {}", done.load(Relaxed), paths.len(), disk_use()));
                 done.store(paths.len(), Relaxed);
@@ -364,7 +379,7 @@ fn file_bytes(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
     drop(reading);
     let data = std::sync::Arc::new(v);
     if on {
-        let free = crate::sysmem::available().map(|a| a.0);
+        let free = crate::sysmem::spare();
         let mut g = FILES.lock().unwrap();
         let c = g.get_or_insert_with(|| FileCache { map: Default::default(), bytes: 0, tick: 0 });
         if let Some(free) = free {
@@ -392,7 +407,22 @@ fn file_bytes(path: &Path) -> Result<std::sync::Arc<Vec<u8>>, String> {
 /// Shortest side of an image that is read (pixels).
 const MIN_SIDE: i64 = 16;
 
-pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
+/// An image file in RAM with its header understood, its values not decoded yet.
+struct Opened {
+    header: Header,
+    w: usize,
+    h: usize,
+    planes: usize,
+    bitpix: i64,
+    bzero: f64,
+    bscale: f64,
+    file: std::sync::Arc<Vec<u8>>,
+    /// where the values begin, and how many bytes they are
+    start: usize,
+    bytes: usize,
+}
+
+fn open_image(path: &Path) -> Result<Opened, String> {
     let file = file_bytes(path)?;
     let mut f = std::io::Cursor::new(&file[..]);
     let (header, _) = read_header_from(&mut f)?;
@@ -437,6 +467,68 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     }
     let bzero = header.get_f64("BZERO").unwrap_or(0.0);
     let bscale = header.get_f64("BSCALE").unwrap_or(1.0);
+    Ok(Opened { header, w, h, planes, bitpix, bzero, bscale, file, start, bytes })
+}
+
+/// A 16-bit image as it is in its file: big-endian values, `table` gives what each stands for.
+pub struct Image16 {
+    pub header: Header,
+    pub w: usize,
+    pub h: usize,
+    pub planes: usize,
+    pub file: std::sync::Arc<Vec<u8>>,
+    /// first byte of the values
+    pub start: usize,
+    pub table: std::sync::Arc<Table16>,
+}
+
+/// The value (as `read_fits` gives it) of each of the 65536 16-bit numbers, for a BZERO and BSCALE.
+pub struct Table16 {
+    pub key: (u64, u64),
+    pub v: Vec<f32>,
+}
+
+impl Image16 {
+    /// The value at a position (planar).
+    pub fn at(&self, i: usize) -> f32 {
+        let b = self.start + 2 * i;
+        self.table.v[u16::from_be_bytes([self.file[b], self.file[b + 1]]) as usize]
+    }
+}
+
+fn value16(v: u16, bzero: f64, bscale: f64) -> f32 {
+    // unsigned 16 if BZERO=32768, otherwise signed
+    let range = if (bzero - 32768.0).abs() < 0.5 { 65535.0 } else { 32767.0 };
+    let x = ((v as i16 as f64 * bscale + bzero) / range) as f32;
+    if x.is_finite() { x } else { 0.0 }
+}
+
+fn table16(bzero: f64, bscale: f64) -> std::sync::Arc<Table16> {
+    // (the frames of a folder share one)
+    static LAST: std::sync::Mutex<Option<std::sync::Arc<Table16>>> = std::sync::Mutex::new(None);
+    let key = (bzero.to_bits(), bscale.to_bits());
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = g.as_ref().filter(|t| t.key == key) {
+        return t.clone();
+    }
+    let t = std::sync::Arc::new(Table16 { key, v: (0..=u16::MAX).map(|v| value16(v, bzero, bscale)).collect() });
+    *g = Some(t.clone());
+    t
+}
+
+/// The image undecoded; None when it is not one of 16 bits (`read_fits` reads those).
+pub fn read_fits16(path: &Path) -> Result<Option<Image16>, String> {
+    let o = open_image(path)?;
+    if o.bitpix != 16 {
+        return Ok(None);
+    }
+    let table = table16(o.bzero, o.bscale);
+    Ok(Some(Image16 { header: o.header, w: o.w, h: o.h, planes: o.planes, file: o.file, start: o.start, table }))
+}
+
+pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
+    let Opened { header, w, h, planes, bitpix, bzero, bscale, file, start, bytes } = open_image(path)?;
+    let n = w * h * planes;
     // the data straight from the file in RAM (no copy)
     let raw = &file[start..start + bytes];
 
@@ -449,16 +541,13 @@ pub fn read_fits(path: &Path) -> Result<FitsImage, String> {
     match bitpix {
         8 => data.extend(raw.iter().map(|&b| finite(((b as f64 * bscale + bzero) / 255.0) as f32))),
         16 => {
-            // unsigned 16 if BZERO=32768, otherwise signed
-            let range = if (bzero - 32768.0).abs() < 0.5 { 65535.0 } else { 32767.0 };
-            let value = |b: [u8; 2]| finite(((i16::from_be_bytes(b) as f64 * bscale + bzero) / range) as f32);
             if n >= 1 << 18 {
                 // a table of the 65536 possible values instead of a division per pixel
-                let table: Vec<f32> = (0..=u16::MAX).map(|v| value(v.to_be_bytes())).collect();
-                let table: &[f32; 65536] = table.as_slice().try_into().unwrap();
+                let table = table16(bzero, bscale);
+                let table: &[f32; 65536] = table.v.as_slice().try_into().unwrap();
                 data.extend(raw.chunks_exact(2).map(|c| table[u16::from_be_bytes([c[0], c[1]]) as usize]))
             } else {
-                data.extend(raw.chunks_exact(2).map(|c| value([c[0], c[1]])))
+                data.extend(raw.chunks_exact(2).map(|c| value16(u16::from_be_bytes([c[0], c[1]]), bzero, bscale)))
             }
         }
         32 => {

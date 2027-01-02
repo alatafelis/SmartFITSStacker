@@ -264,6 +264,7 @@ pub fn make_room(take: bool, cancel: &std::sync::atomic::AtomicBool) -> Option<S
         let who: Vec<(u32, String)> = h.iter().filter(|h| h.2 >= 1 << 30).take(6).map(|h| (h.0, h.1.clone())).collect();
         let freed = crate::letgo::ask(&who, cancel);
         if !freed.is_empty() {
+            fitstack_core::gpu::VRAM_LET_GO.store(true, std::sync::atomic::Ordering::Relaxed);
             // the driver takes a moment to give the memory back
             std::thread::sleep(Duration::from_millis(800));
             return Some(fitstack_core::trf!("VRAMを空けてもらいました: {}", "VRAM given back by: {}", freed.join(", ")));

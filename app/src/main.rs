@@ -121,24 +121,78 @@ fn set_gpu_hook(use_gpu: bool, take: bool, cancel: &Arc<AtomicBool>) {
 
 /// While it lives (a stack on the GPU): this program's GPU work comes first, and who else uses the
 /// GPU is looked at.
-struct GpuWatch(Option<Arc<AtomicBool>>);
+struct GpuWatch {
+    stop: Option<Arc<AtomicBool>>,
+    _mark: Option<StackMark>,
+}
+
+/// A file that is there, and locked, while a stack runs on the GPU. Found without a lock at the
+/// start, the program (or the PC) went down in the middle of one: this version then uses the GPU and
+/// the RAM cautiously from there on, without anybody having to send a log.
+struct StackMark(Option<std::fs::File>);
+
+fn stack_mark_path() -> PathBuf {
+    settings_path().with_file_name("stacking.tmp")
+}
+
+fn careful_path() -> PathBuf {
+    settings_path().with_file_name("careful.txt")
+}
+
+impl StackMark {
+    fn set() -> StackMark {
+        let f = std::fs::File::create(stack_mark_path()).ok();
+        StackMark(f.filter(|f| f.try_lock().is_ok()))
+    }
+
+    /// At the start of the program: was the last stack cut short? Sets the cautious way.
+    fn look() -> bool {
+        let down = match std::fs::File::open(stack_mark_path()) {
+            // (locked: another window of the program is stacking)
+            Ok(f) => f.try_lock().is_ok(),
+            Err(_) => false,
+        };
+        if down {
+            let _ = std::fs::write(careful_path(), VERSION);
+            // its log is the one before this start's; kept under a name of its own, since two more
+            // starts would have written over it
+            let log = |n: &str| settings_path().with_file_name(format!("{APP_DIR}{n}.log"));
+            let _ = std::fs::copy(log("_prev"), log("_crash"));
+            let _ = std::fs::remove_file(stack_mark_path());
+        }
+        let careful = std::fs::read_to_string(careful_path()).is_ok_and(|v| v.trim() == VERSION);
+        fitstack_core::gpu::set_careful(careful);
+        if careful {
+            fitstack_core::gpu::log("a GPU stack of this version did not end properly before: GPU and RAM are used cautiously");
+        }
+        down
+    }
+}
+
+impl Drop for StackMark {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            let _ = std::fs::remove_file(stack_mark_path());
+        }
+    }
+}
 
 impl GpuWatch {
     fn start(on: bool) -> GpuWatch {
         if !on {
-            return GpuWatch(None);
+            return GpuWatch { stop: None, _mark: None };
         }
         let stop = Arc::new(AtomicBool::new(false));
         vram::ahead(true);
         let s = stop.clone();
         std::thread::spawn(move || vram::watch(&s));
-        GpuWatch(Some(stop))
+        GpuWatch { stop: Some(stop), _mark: Some(StackMark::set()) }
     }
 }
 
 impl Drop for GpuWatch {
     fn drop(&mut self) {
-        if let Some(s) = &self.0 {
+        if let Some(s) = &self.stop {
             s.store(true, Ordering::Relaxed);
             vram::ahead(false);
         }
@@ -881,6 +935,8 @@ struct App {
     /// since when the window is in the background with nothing running (the files kept in RAM
     /// are let go after a while)
     away_since: Option<std::time::Instant>,
+    /// what is said at the start when the last stack was cut short
+    ended_badly: String,
     /// the files being read ahead of the stack: (which, stop, how many are there, how many wanted)
     ahead: Option<(u64, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>, usize)>,
     use_gpu: bool,
@@ -1432,6 +1488,7 @@ impl App {
             sky_note: None,
             night_switched: false,
             away_since: None,
+            ended_badly: String::new(),
             ahead: None,
             use_gpu: true,
             unload_ai: true,
@@ -1525,6 +1582,14 @@ impl App {
                 let _ = CRASH_LOG.set(f);
             }
             fitstack_core::gpu::log(&format!("{APP_NAME} {} start", env!("CARGO_PKG_VERSION")));
+            let down = StackMark::look();
+            if down {
+                app.ended_badly = tr(
+                    "前回のスタックが途中で終わったため、GPU とメモリを控えめに使います（結果は同じです）",
+                    "The last stack ended unexpectedly: GPU and memory are now used cautiously (the result is the same)",
+                )
+                .into();
+            }
             // a panic aborts the process (panic = "abort"): write where it happened first
             std::panic::set_hook(Box::new(|info| {
                 let th = std::thread::current();
@@ -1537,7 +1602,9 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        if !app.folder_text.is_empty() && std::env::args().nth(1).is_none() {
+        if !app.ended_badly.is_empty() && std::env::args().nth(1).is_none() {
+            app.status = app.ended_badly.clone();
+        } else if !app.folder_text.is_empty() && std::env::args().nth(1).is_none() {
             // last folder from the settings: only put it in the path box (a big folder takes a
             // while to analyse; "Reload" opens it)
             app.status = trf!(
@@ -2473,6 +2540,8 @@ impl App {
     /// the window is in the background (minimised, or another app in front) with nothing running
     /// for 30 s, they are let go: the app in front may need the memory (AstroWizard could not get
     /// 2 GB for a big stack while they were held). Opened again, the files are read from disk.
+    /// Only when RAM is getting short, though: with 80 GB free, 24 GB of files were let go and
+    /// read again each time the user looked at another window.
     fn release_when_away(&mut self, ctx: &egui::Context) {
         let (n, bytes) = fitstack_core::fits::file_cache_size();
         let away = ctx.input(|i| i.viewport().focused == Some(false) || i.viewport().minimized == Some(true));
@@ -2481,7 +2550,8 @@ impl App {
             return;
         }
         let since = *self.away_since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() >= std::time::Duration::from_secs(30) {
+        let short = fitstack_core::sysmem::available().is_none_or(|(ram, commit)| ram < 16 << 30 || commit < 24 << 30);
+        if since.elapsed() >= std::time::Duration::from_secs(30) && short {
             if let Some(a) = self.ahead.take() {
                 a.1.store(true, Ordering::Relaxed);
             }
@@ -5641,7 +5711,7 @@ fn auto_crop(res: &StackResult, mosaic: bool) -> [f32; 4] {
     } else {
         ((maxc as f32) * 0.5).ceil() as u16
     };
-    let (x, y, w, h) = crop_rect(&res.coverage, res.w, res.h, minc.max(1));
+    let (x, y, w, h) = auto_rect(&res.coverage, res.w, res.h, minc.max(1));
     [x as f32, y as f32, (x + w) as f32, (y + h) as f32]
 }
 
@@ -5881,6 +5951,10 @@ fn tile_tooltip(ui: &mut egui::Ui, f: &FrameEntry, is_ref: bool, weight: Option<
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings_if_changed();
+        // (closed during a stack: no accident)
+        if self.job == Job::Stack {
+            let _ = std::fs::remove_file(stack_mark_path());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -6031,6 +6105,26 @@ static CRASH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new(
 struct LoggingAlloc;
 
 impl LoggingAlloc {
+    /// `f` again after the files kept in RAM (up to tens of GB, only there to save time) were let
+    /// go: a program that is refused memory dies, whatever it was for.
+    fn again(size: usize, f: impl Fn() -> *mut u8) -> *mut u8 {
+        // (small ones too: they are refused when the large ones have taken everything)
+        if fitstack_core::fits::give_way() {
+            use std::io::Write;
+            if let Some(mut l) = CRASH_LOG.get() {
+                let _ = l.write_all(b"out of memory: files kept in RAM let go\n");
+            }
+        } else {
+            // another thread is letting them go, or has just done so
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let p = f();
+        if p.is_null() {
+            Self::failed(size);
+        }
+        p
+    }
+
     fn failed(size: usize) {
         use std::io::Write;
         if let Some(mut f) = CRASH_LOG.get() {
@@ -6057,14 +6151,14 @@ unsafe impl std::alloc::GlobalAlloc for LoggingAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc(l) };
         if p.is_null() {
-            Self::failed(l.size());
+            return Self::again(l.size(), || unsafe { std::alloc::System.alloc(l) });
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc_zeroed(l) };
         if p.is_null() {
-            Self::failed(l.size());
+            return Self::again(l.size(), || unsafe { std::alloc::System.alloc_zeroed(l) });
         }
         p
     }
@@ -6074,7 +6168,8 @@ unsafe impl std::alloc::GlobalAlloc for LoggingAlloc {
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         let q = unsafe { std::alloc::System.realloc(p, l, n) };
         if q.is_null() {
-            Self::failed(n);
+            // (the old block is still there)
+            return Self::again(n, || unsafe { std::alloc::System.realloc(p, l, n) });
         }
         q
     }
@@ -6164,5 +6259,33 @@ mod name_tests {
         assert_eq!(super::exposure_tag(797.0 * 60.0), "13h17min");
         assert_eq!(super::exposure_tag(60.0 * 60.0), "1h00min");
         assert_eq!(super::exposure_tag(45.0 * 60.0 + 20.0), "45min");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod oom_tests {
+    /// Refused memory: the files kept in RAM go, and the program lives. Run alone, with a folder of
+    /// FITS files in SFS_TEST_FITS: `cargo test -p fitstack refused -- --ignored`.
+    #[test]
+    #[ignore]
+    fn refused_memory_lets_the_files_go() {
+        #[repr(C)]
+        struct Lim(u64, u64);
+        extern "C" {
+            fn setrlimit(what: i32, l: *const Lim) -> i32;
+        }
+        std::env::set_var("SFS_KEEP_FREE_MB", "100");
+        let dir = std::env::var("SFS_TEST_FITS").unwrap();
+        for f in std::fs::read_dir(dir).unwrap() {
+            let _ = fitstack_core::fits::read_fits(&f.unwrap().path());
+        }
+        let (n, bytes) = fitstack_core::fits::file_cache_size();
+        assert!(bytes > 100 << 20, "{n} files kept");
+        // as much address space as is used now, and half of what the files take
+        let used = std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').next().unwrap().parse::<u64>().unwrap() * 4096;
+        assert_eq!(unsafe { setrlimit(9, &Lim(used + bytes / 2, u64::MAX)) }, 0);
+        let v = vec![1u8; (bytes * 3 / 4) as usize];
+        assert_eq!(v[v.len() - 1], 1);
+        assert_eq!(fitstack_core::fits::file_cache_size().0, 0);
     }
 }

@@ -10,7 +10,10 @@ static KNOWN: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
 /// Does the disk of this file read one file at a time best? (asked once per folder)
 pub fn one_at_a_time(path: &Path) -> bool {
     let dir = path.parent().unwrap_or(path).to_path_buf();
-    if let Some(&v) = KNOWN.lock().unwrap().get_or_insert_with(Default::default).get(&dir) {
+    // (held while asking: the other threads wait for the answer instead of asking too)
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_with(Default::default);
+    if let Some(&v) = known.get(&dir) {
         return v;
     }
     let (v, what) = match std::env::var("SFS_HDD").ok().as_deref() {
@@ -19,7 +22,7 @@ pub fn one_at_a_time(path: &Path) -> bool {
         None => ask(&dir),
     };
     crate::gpu::log(&format!("disk of {}: {what}{}", dir.display(), if v { ", files are read one at a time" } else { "" }));
-    KNOWN.lock().unwrap().get_or_insert_with(Default::default).insert(dir, v);
+    known.insert(dir, v);
     v
 }
 

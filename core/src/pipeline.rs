@@ -387,16 +387,20 @@ pub fn is_vaonis_name(s: &str) -> bool {
 /// Load a frame as processed pixels (raw CFA kept as 1 plane) and its CFA.
 pub fn load_raw(path: &Path, choice: CfaChoice) -> Result<(fits::FitsImage, Option<Cfa>), String> {
     let img = fits::read_fits(path)?;
-    let cfa = if img.planes != 1 {
-        None
-    } else {
-        match choice {
-            CfaChoice::Auto => header_cfa(&img.header),
-            CfaChoice::Mono => None,
-            CfaChoice::Force(c) => Some(c),
-        }
-    };
+    let cfa = raw_cfa(&img.header, img.planes, choice);
     Ok((img, cfa))
+}
+
+/// The colour pattern a frame is read with.
+pub(crate) fn raw_cfa(h: &fits::Header, planes: usize, choice: CfaChoice) -> Option<Cfa> {
+    if planes != 1 {
+        return None;
+    }
+    match choice {
+        CfaChoice::Auto => header_cfa(h),
+        CfaChoice::Mono => None,
+        CfaChoice::Force(c) => Some(c),
+    }
 }
 
 pub fn analyze_frame(path: &Path, choice: CfaChoice, sigma: f32) -> Result<FrameInfo, String> {
@@ -2686,7 +2690,7 @@ impl<T: Clone> Kept<T> {
         let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
         if g.left.get(p).is_some_and(|&n| n > 0) && g.bytes + bytes <= g.limit && !g.held.contains_key(p) {
             // other programs may have taken the RAM since the limit was set
-            if g.bytes > g.limit / 2 && crate::sysmem::available().is_some_and(|a| (a.0 as usize) < bytes + (1 << 30)) {
+            if crate::sysmem::spare().is_some_and(|a| (a as usize) < bytes + (2 << 30)) {
                 g.limit = g.bytes;
                 return;
             }
@@ -2697,11 +2701,14 @@ impl<T: Clone> Kept<T> {
     }
 }
 
-/// RAM for frames kept that way: a third of what is free (2 GB when it cannot be
+/// RAM for frames kept that way: a third of what is free, half when plenty is (2 GB when it cannot be
 /// read). No floor: with little free RAM, reading again is better than running out of memory.
 pub(crate) fn kept_limit() -> usize {
-    match crate::sysmem::available() {
-        Some(a) => a.0 as usize / 3,
+    match crate::sysmem::spare().map(|a| a as usize) {
+        Some(a) if crate::gpu::careful() => (a / 4).min(8 << 30),
+        // (848 frames needed 28 GB with 66 GB free: a third was too little, and 1377 of them were
+        // decoded again)
+        Some(a) => (a / 3).max((a / 2).min(a.saturating_sub(24 << 30))),
         None => 2 << 30,
     }
 }
@@ -4613,6 +4620,38 @@ pub fn crop_rect(cov: &[u16], w: usize, h: usize, min_cov: u16) -> (usize, usize
     (best.1, best.2, best.3, best.4)
 }
 
+/// `crop_rect` that looks past the gaps of a drizzle stack of few frames: pixels no drop landed on
+/// (filled afterwards) lie everywhere inside the frames, and the largest rectangle between them was a
+/// sliver (4 frames: 158 x 1313 of 4320 x 7680). Blocks of 8 x 8 pixels count with their best pixel,
+/// less one block at each side; taken only when it is clearly larger than the exact one.
+pub fn auto_rect(cov: &[u16], w: usize, h: usize, min_cov: u16) -> (usize, usize, usize, usize) {
+    const B: usize = 8;
+    let exact = crop_rect(cov, w, h, min_cov);
+    if w < 4 * B || h < 4 * B {
+        return exact;
+    }
+    let (gw, gh) = (w.div_ceil(B), h.div_ceil(B));
+    let mut cells = vec![0u16; gw * gh];
+    cells.par_chunks_mut(gw).enumerate().for_each(|(gy, row)| {
+        for line in cov[gy * B * w..((gy + 1) * B).min(h) * w].chunks(w) {
+            for (c, px) in row.iter_mut().zip(line.chunks(B)) {
+                *c = px.iter().fold(*c, |m, &v| m.max(v));
+            }
+        }
+    });
+    let (x, y, cw, ch) = crop_rect(&cells, gw, gh, min_cov);
+    if cw < 3 || ch < 3 {
+        return exact;
+    }
+    let (x0, y0) = ((x + 1) * B, (y + 1) * B);
+    let wide = (x0, y0, ((x + cw - 1) * B).min(w) - x0, ((y + ch - 1) * B).min(h) - y0);
+    if (exact.2 * exact.3) as f64 >= 0.9 * (wide.2 * wide.3) as f64 {
+        exact
+    } else {
+        wide
+    }
+}
+
 /// Largest axis-aligned rectangle of the canvas that every frame covers (geometric footprints,
 /// independent of rejection / masks). `geo` = (frame→reference transform, frame w, frame h).
 /// Geometry of one stacked frame, for the common-area crop.
@@ -5397,6 +5436,28 @@ mod tests {
         }
         let (x0, y0, cw, ch) = crop_rect(&cov, w, h, 1);
         assert_eq!((x0, y0, cw, ch), (0, 0, 25, 30));
+    }
+
+    #[test]
+    fn auto_rect_looks_past_drizzle_gaps() {
+        // few frames: a pixel in seven without a drop, black rim of 20 px at the left
+        let (w, h) = (400, 600);
+        let mut s = 99u64;
+        let mut cov: Vec<u16> = (0..w * h)
+            .map(|k| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                if k % w < 20 || s % 7 == 0 { 0 } else { (s % 4 + 1) as u16 }
+            })
+            .collect();
+        let (_, _, ew, eh) = crop_rect(&cov, w, h, 2);
+        assert!(ew * eh < w * h / 20, "{ew}x{eh}");
+        let (x0, y0, cw, ch) = auto_rect(&cov, w, h, 2);
+        assert!((20..=32).contains(&x0) && y0 <= 8 && x0 + cw >= w - 8 && y0 + ch >= h - 8, "{x0},{y0} {cw}x{ch}");
+        // many frames, no gaps: as before, to the pixel
+        cov.iter_mut().enumerate().for_each(|(k, v)| *v = if k % w < 20 { 0 } else { 50 });
+        assert_eq!(auto_rect(&cov, w, h, 25), (20, 0, w - 20, h));
     }
 
     #[test]

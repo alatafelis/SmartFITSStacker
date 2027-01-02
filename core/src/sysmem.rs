@@ -35,6 +35,12 @@ pub fn available() -> Option<(u64, u64)> {
     Some((a, a + get("SwapFree:").unwrap_or(0)))
 }
 
+/// RAM that may be filled with files and frames: what is free, and not more than Windows still
+/// promises (with a small page file that ends first, and a program that asks for more dies).
+pub fn spare() -> Option<u64> {
+    available().map(|(ram, commit)| ram.min(commit.saturating_sub(4 << 30)))
+}
+
 /// `n` copies of `v`, or an error when the memory cannot be had.
 pub fn try_vec<T: Clone>(n: usize, v: T) -> Result<Vec<T>, String> {
     let mut x = Vec::new();

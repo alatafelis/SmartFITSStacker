@@ -462,7 +462,7 @@ fn main() {
     {
         let geo: Vec<_> = sf.iter().filter(|f| f.mask.is_none()).map(|f| fitstack_core::pipeline::GeoFrame { t: f.t, w: f.w, h: f.h, valid: f.valid, dist: f.dist.clone() }).collect();
         let c = fitstack_core::pipeline::common_rect(&geo, &res.canvas_to_ref, res.w, res.h);
-        let a = fitstack_core::pipeline::crop_rect(&res.coverage, res.w, res.h, ((*res.coverage.iter().max().unwrap_or(&1) as f32) * 0.5).ceil() as u16);
+        let a = fitstack_core::pipeline::auto_rect(&res.coverage, res.w, res.h, ((*res.coverage.iter().max().unwrap_or(&1) as f32) * 0.5).ceil() as u16);
         eprintln!("canvas {}x{}  common {:?}  auto50% {:?}", res.w, res.h, c, a);
         if let Some((x0, y0, w, h)) = c {
             let mut mn = u16::MAX;

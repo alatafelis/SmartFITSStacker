@@ -357,6 +357,13 @@ pub fn hot_candidates(raw: &[f32], w: usize, h: usize, cfa: Option<Cfa>, med: &[
 
 /// Replace listed pixels with the mean of same-colour neighbours (distance 2).
 pub fn fix_pixels(raw: &mut [f32], w: usize, h: usize, cfa: Option<Cfa>, list: &[u32]) {
+    for (i, v) in fixed_pixels(|i| raw[i], w, h, cfa, list) {
+        raw[i as usize] = v;
+    }
+}
+
+/// What `fix_pixels` writes: (position, value), from the values `raw` gives.
+pub fn fixed_pixels(raw: impl Fn(usize) -> f32, w: usize, h: usize, cfa: Option<Cfa>, list: &[u32]) -> Vec<(u32, f32)> {
     let step: i32 = if cfa.is_some() { 2 } else { 1 };
     let mut repl = Vec::with_capacity(list.len());
     for &i in list {
@@ -369,15 +376,13 @@ pub fn fix_pixels(raw: &mut [f32], w: usize, h: usize, cfa: Option<Cfa>, list: &
             let xx = x + dx;
             let yy = y + dy;
             if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
-                s += raw[yy as usize * w + xx as usize];
+                s += raw(yy as usize * w + xx as usize);
                 n += 1.0;
             }
         }
-        repl.push((i, if n > 0.0 { s / n } else { raw[i] }));
+        repl.push((i as u32, if n > 0.0 { s / n } else { raw(i) }));
     }
-    for (i, v) in repl {
-        raw[i] = v;
-    }
+    repl
 }
 
 #[cfg(test)]

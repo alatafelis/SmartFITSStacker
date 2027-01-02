@@ -501,45 +501,101 @@ pub const FILL_ROUNDS: usize = 4;
 pub const STRIP_MARGIN: usize = FILL_ROUNDS;
 
 pub fn fill_holes(out: &mut [f32], cw: usize, ch: usize, planes: usize) -> Result<(), String> {
+    fill_holes_in(out, &mut HoleBuf::default(), cw, ch, planes)
+}
+
+/// Memory of `fill_holes_in`, kept from strip to strip.
+#[derive(Default)]
+pub struct HoleBuf {
+    /// the values of the round before
+    prev: Vec<f32>,
+    /// 1 where `prev` has a value
+    good: Vec<u8>,
+}
+
+/// Empty samples take the mean of the samples with a value around them, `FILL_ROUNDS` times over.
+/// Most empty samples of a mosaic lie outside it, with nothing around them: they are passed over by
+/// the thousand, and after the first round only the rows beside a sample filled are looked at.
+pub fn fill_holes_in(out: &mut [f32], buf: &mut HoleBuf, cw: usize, ch: usize, planes: usize) -> Result<(), String> {
     let row_len = cw * planes;
     let bad = |v: f32| !v.is_finite() || v < -1.0e29;
-    let mut prev = crate::sysmem::try_vec(out.len(), 0f32)?;
+    if buf.prev.len() < out.len() {
+        buf.prev = crate::sysmem::try_vec(out.len(), 0f32)?;
+        buf.good = crate::sysmem::try_vec(out.len(), 0u8)?;
+    }
+    let (prev, good) = (&mut buf.prev[..out.len()], &mut buf.good[..out.len()]);
+    // rows that changed in the round before (at first: all)
+    let mut changed = vec![true; ch];
     for _ in 0..FILL_ROUNDS {
-        prev.copy_from_slice(out);
-        let any = std::sync::atomic::AtomicBool::new(false);
-        out.par_chunks_mut(row_len).enumerate().for_each(|(j, orow)| {
-            for i in 0..cw {
-                for c in 0..planes {
-                    let k = i * planes + c;
-                    if !bad(orow[k]) {
-                        continue;
+        let whole: Vec<bool> = prev
+            .par_chunks_mut(row_len)
+            .zip(good.par_chunks_mut(row_len))
+            .zip(out.par_chunks(row_len))
+            .zip(&changed)
+            .map(|(((p, g), o), &c)| {
+                if !c {
+                    return false;
+                }
+                p.copy_from_slice(o);
+                let mut all = 1u8;
+                for (g, &v) in g.iter_mut().zip(o) {
+                    *g = !bad(v) as u8;
+                    all &= *g;
+                }
+                all == 1
+            })
+            .collect();
+        let (prev, good) = (&*prev, &*good);
+        let now: Vec<bool> = out
+            .par_chunks_mut(row_len)
+            .enumerate()
+            .map_init(
+                || (vec![0u8; row_len], vec![0u8; row_len + 2 * planes]),
+                |(todo, near), (j, orow)| {
+                    let (r0, r1) = (j.saturating_sub(1), (j + 2).min(ch));
+                    if whole[j] || !changed[r0..r1].iter().any(|&c| c) {
+                        return false;
                     }
-                    let (mut s, mut n) = (0f32, 0f32);
-                    for dj in -1i64..=1 {
-                        let jj = j as i64 + dj;
-                        if jj < 0 || jj >= ch as i64 {
+                    // a value in the column of three, then in the nine around
+                    near.fill(0);
+                    for r in r0..r1 {
+                        for (n, g) in near[planes..planes + row_len].iter_mut().zip(&good[r * row_len..(r + 1) * row_len]) {
+                            *n |= g;
+                        }
+                    }
+                    for (((t, a), b), c) in todo.iter_mut().zip(&near[..row_len]).zip(&near[planes..]).zip(&near[2 * planes..]) {
+                        *t = a | b | c;
+                    }
+                    for (t, g) in todo.iter_mut().zip(&good[j * row_len..(j + 1) * row_len]) {
+                        *t &= 1 - g;
+                    }
+                    let mut any = false;
+                    for (q, part) in todo.chunks(64).enumerate() {
+                        if part.iter().fold(0u8, |a, &b| a | b) == 0 {
                             continue;
                         }
-                        for di in -1i64..=1 {
-                            let ii = i as i64 + di;
-                            if ii < 0 || ii >= cw as i64 {
-                                continue;
+                        for k in (q * 64..q * 64 + part.len()).filter(|&k| todo[k] != 0) {
+                            let (i, c) = (k / planes, k % planes);
+                            let (mut s, mut n) = (0f32, 0f32);
+                            for jj in r0..r1 {
+                                for ii in i.saturating_sub(1)..(i + 2).min(cw) {
+                                    let v = prev[(jj * cw + ii) * planes + c];
+                                    if !bad(v) {
+                                        s += v;
+                                        n += 1.0;
+                                    }
+                                }
                             }
-                            let v = prev[(jj as usize * cw + ii as usize) * planes + c];
-                            if !bad(v) {
-                                s += v;
-                                n += 1.0;
-                            }
+                            orow[k] = s / n;
+                            any = true;
                         }
                     }
-                    if n > 0.0 {
-                        orow[k] = s / n;
-                        any.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-        });
-        if !any.load(std::sync::atomic::Ordering::Relaxed) {
+                    any
+                },
+            )
+            .collect();
+        changed = now;
+        if !changed.iter().any(|&c| c) {
             break;
         }
     }

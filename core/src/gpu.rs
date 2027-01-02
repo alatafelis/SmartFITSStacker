@@ -52,6 +52,7 @@ pub struct Gpu {
     pub backend: String,
     pub max_binding: u64,
     layout: wgpu::BindGroupLayout,
+    unpack_layout: wgpu::BindGroupLayout,
     pipes: HashMap<&'static str, wgpu::ComputePipeline>,
     /// the driver takes priorities for memory (Vulkan, VK_EXT_memory_priority)
     priority: bool,
@@ -79,6 +80,21 @@ pub fn set_gpu_note(s: String) {
 fn gpu_note() -> String {
     GPU_NOTE.lock().unwrap().clone()
 }
+
+/// The program ended in the middle of a GPU stack last time: no memory priorities, no memory of our
+/// own making, small batches, less RAM for frames (as up to 0.9.2).
+static CAREFUL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_careful(on: bool) {
+    CAREFUL.store(on, Ordering::Relaxed);
+}
+
+pub fn careful() -> bool {
+    CAREFUL.load(Ordering::Relaxed)
+}
+
+/// Set by the hook when a program did give VRAM back: only then is it worth waiting for.
+pub static VRAM_LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set (or clear) the hook called when VRAM is short (see `VRAM_HOOK`).
 pub fn set_vram_hook(f: Option<VramHook>) {
@@ -232,8 +248,11 @@ fn init() -> Result<Gpu, String> {
         });
         pipes.insert(e, p);
     }
+    let (unpack_layout, more) = unpack_pipes(&device);
+    pipes.extend(more);
     take_err()?;
     Ok(Gpu {
+        unpack_layout,
         device,
         queue,
         name: ai.name.clone(),
@@ -245,13 +264,43 @@ fn init() -> Result<Gpu, String> {
     })
 }
 
+/// The kernels of `unpack.wgsl`.
+fn unpack_pipes(device: &wgpu::Device) -> (wgpu::BindGroupLayout, Vec<(&'static str, wgpu::ComputePipeline)>) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("unpack.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("unpack.wgsl").into()) });
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..4)
+        .map(|b| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: b < 3 }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("unpack"), entries: &entries });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("unpack"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pipes = ["unpack", "patch_px"]
+        .map(|e| {
+            let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(e),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(e),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (e, p)
+        })
+        .into_iter()
+        .collect();
+    (layout, pipes)
+}
+
 /// A Vulkan device that may say how much its memory matters (VK_EXT_memory_priority and, where
 /// there, VK_EXT_pageable_device_local_memory): when the programs on the GPU want more VRAM than
 /// there is, Windows moves the less important to system memory. None: the usual device is made.
 fn device_with_priority(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Option<(wgpu::Device, wgpu::Queue)> {
     use ash::{ext, vk};
     use wgpu::hal::api::Vulkan;
-    if adapter.get_info().backend != wgpu::Backend::Vulkan || std::env::var_os("SFS_NOPRIO").is_some() {
+    if careful() || adapter.get_info().backend != wgpu::Backend::Vulkan || std::env::var_os("SFS_NOPRIO").is_some() {
         return None;
     }
     // SAFETY: the extensions are added only where the driver offers them and has the feature, and
@@ -395,7 +444,7 @@ struct Upload {
 impl Upload {
     fn new(g: &Gpu, size: u64) -> Option<Upload> {
         use ash::vk::MemoryPropertyFlags as F;
-        if g.backend != "Vulkan" {
+        if g.backend != "Vulkan" || careful() {
             return None;
         }
         let host = F::HOST_VISIBLE | F::HOST_COHERENT;
@@ -405,18 +454,25 @@ impl Upload {
     }
 
     /// Write at a byte offset (the GPU must be done with what was there).
-    fn put(&self, at: u64, data: &[f32]) {
-        let bytes: &[u8] = bytemuck::cast_slice(data);
+    fn put(&self, at: u64, bytes: &[u8]) {
         assert!(at + bytes.len() as u64 <= self.size);
-        // SAFETY: inside the mapping, which lives as long as the buffer held here
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(at as usize), bytes.len()) }
+        // SAFETY: inside the mapping, which lives as long as the buffer held here; nobody else
+        // writes there
+        let to = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(at as usize), bytes.len()) };
+        // (one thread copied 58 GB in 9 s of a 23 s stack)
+        to.par_chunks_mut(2 << 20).zip(bytes.par_chunks(2 << 20)).for_each(|(t, f)| t.copy_from_slice(f));
     }
 }
 
 // ---------------------------------------------------------------- frame loading (with optional RAM cache)
 
 struct Raw {
+    /// the values (empty when `packed` has them)
     data: Arc<Vec<f32>>,
+    /// a 16-bit frame as it is in its file, decoded on the GPU: half the RAM and half the transfer
+    /// of decoded values, and nothing to do for the CPU (1513 frames with 17 strips: 20000 times
+    /// decoded again because they did not fit, 133 GB sent, 95 s)
+    packed: Option<Packed>,
     w: usize,
     h: usize,
     planes: usize,
@@ -424,6 +480,27 @@ struct Raw {
     /// a frame held for the strictness comparison (`StackOpts::cache`): already debayered and cut;
     /// (frame pixels per image pixel, image offset x, y of the part held)
     cut: Option<(f64, usize, usize)>,
+}
+
+struct Packed {
+    img: crate::fits::Image16,
+    /// hot pixels: (position, bits of the value)
+    patches: Vec<u32>,
+}
+
+impl Raw {
+    /// Bytes sent for the whole frame.
+    fn sent(&self) -> u64 {
+        match &self.packed {
+            Some(p) => (self.w * self.h * self.planes * 2 + p.patches.len() * 4) as u64,
+            None => (self.data.len() * 4) as u64,
+        }
+    }
+
+    /// Bytes it takes in RAM.
+    fn held(&self) -> usize {
+        self.packed.as_ref().map_or(self.data.len() * 4, |p| p.img.file.len())
+    }
 }
 
 /// Decoded frames kept for the second pass (and further strips).
@@ -444,7 +521,48 @@ const BATCH_MOST: usize = 64;
 const BATCH_BYTES: u64 = 512 << 20;
 /// GPU seconds a batch may take to grow, and above which it shrinks (Windows resets a GPU that is
 /// busy with one piece of work for two seconds).
-const BATCH_S: (f64, f64) = (0.5, 1.2);
+const BATCH_S: (f64, f64) = (0.25, 1.0);
+
+/// How far the loaders may read ahead of the frame that is added next. Frames are added in file
+/// order, so those read before their turn wait in RAM; without a limit, one slow file let the other
+/// loaders read hundreds of frames (33 MB each) meanwhile, and the app died of it (0.9.3, 1648
+/// frames).
+#[derive(Default)]
+struct Window {
+    /// (frame that is added next, the stack has ended)
+    at: Mutex<(usize, bool)>,
+    moved: std::sync::Condvar,
+}
+
+impl Window {
+    /// Wait until frame `i` is less than `reach` ahead. False: nothing more is to be read.
+    fn wait(&self, i: usize, reach: usize, cancel: &AtomicBool) -> bool {
+        let mut g = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.1 || cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if i < g.0 + reach {
+                return true;
+            }
+            g = self.moved.wait_timeout(g, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn reached(&self, next: usize) {
+        self.at.lock().unwrap_or_else(|e| e.into_inner()).0 = next;
+        self.moved.notify_all();
+    }
+}
+
+struct WindowEnd<'a>(&'a Window);
+
+impl Drop for WindowEnd<'_> {
+    fn drop(&mut self) {
+        self.0.at.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.0.moved.notify_all();
+    }
+}
 
 fn drizzle_with_cache(o: &StackOpts) -> bool {
     o.drizzle && o.cache.is_some()
@@ -453,10 +571,24 @@ fn drizzle_with_cache(o: &StackOpts) -> bool {
 fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw>, String> {
     // held for the comparison: shared, not copied (hot pixels and flattening already applied)
     if let Some(pre) = o.cache.as_ref().and_then(|c| c.get(&sf.path)) {
-        return Ok(Arc::new(Raw { data: pre.data.clone(), w: pre.w, h: pre.h, planes: pre.planes, cfa: None, cut: Some((pre.s, pre.ox, pre.oy)) }));
+        return Ok(Arc::new(Raw { data: pre.data.clone(), packed: None, w: pre.w, h: pre.h, planes: pre.planes, cfa: None, cut: Some((pre.s, pre.ox, pre.oy)) }));
     }
     if let Some(c) = cache {
         if let Some(r) = c.take(&sf.path) {
+            return Ok(r);
+        }
+    }
+    if !o.flatten_bg && std::env::var_os("SFS_NOPACK").is_none() {
+        if let Some(img) = crate::fits::read_fits16(&sf.path)? {
+            let cfa = sf.cfa.or(crate::pipeline::raw_cfa(&img.header, img.planes, o.choice)).filter(|_| img.planes == 1);
+            let mut patches = Vec::new();
+            if !o.hot.is_empty() && img.w == o.ref_w && img.h == o.ref_h && img.planes == 1 {
+                patches = cfa::fixed_pixels(|i| img.at(i), img.w, img.h, cfa, &o.hot).into_iter().flat_map(|(i, v)| [i, v.to_bits()]).collect();
+            }
+            let r = Arc::new(Raw { w: img.w, h: img.h, planes: img.planes, cfa, data: Arc::new(Vec::new()), packed: Some(Packed { img, patches }), cut: None });
+            if let Some(c) = cache {
+                c.put(&sf.path, &r, r.held());
+            }
             return Ok(r);
         }
     }
@@ -468,9 +600,9 @@ fn load(sf: &StackFrame, o: &StackOpts, cache: Option<&Cache>) -> Result<Arc<Raw
     if o.flatten_bg {
         crate::pipeline::flatten_raw(&mut img.data, img.w, img.h, img.planes, cfa);
     }
-    let r = Arc::new(Raw { w: img.w, h: img.h, planes: img.planes, cfa, data: Arc::new(img.data), cut: None });
+    let r = Arc::new(Raw { w: img.w, h: img.h, planes: img.planes, cfa, data: Arc::new(img.data), packed: None, cut: None });
     if let Some(c) = cache {
-        c.put(&sf.path, &r, r.data.len() * 4);
+        c.put(&sf.path, &r, r.held());
     }
     Ok(r)
 }
@@ -963,7 +1095,7 @@ fn stack_canvas_plan(
     let per_row_all = cw as u64 * (nbuf as u64 * planes as u64 * 4 + 4);
     // drizzle strips carry a few extra rows above and below
     let extra_rows = if drizzle { 2 * crate::drizzle::STRIP_MARGIN } else { 0 };
-    let need_of = |r: usize| (r + extra_rows).min(ch) as u64 * per_row_all + raw_max + deb_need + (64 << 20);
+    let need_of = |r: usize| (r + extra_rows).min(ch) as u64 * per_row_all + raw_max * 3 / 2 + deb_need + (64 << 20);
     // test: env VRAMFREE (MB) stands in for the free VRAM (VRAMFREE2: after the hook)
     let fake = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| (mb << 20, mb << 20));
     let mut vram = fake("VRAMFREE").or_else(|| vram_now(g));
@@ -985,9 +1117,11 @@ fn stack_canvas_plan(
         if free / 10 * 8 < full {
             if let Some(h) = hook {
                 log(&format!("GPU VRAM short before the stack: need {} MB, free {} MB; asking other programs to let go", full >> 20, free >> 20));
+                VRAM_LET_GO.store(false, Ordering::Relaxed);
                 holders = h(full, free);
-                // the driver gives the memory back over a moment (not waited for when nothing moves
-                // for two seconds: nobody let go)
+                // the driver gives the memory back over a moment (not waited for when nobody let
+                // go: that was two seconds in front of every stack)
+                let patience = if VRAM_LET_GO.load(Ordering::Relaxed) { 2.0 } else { 0.25 };
                 let t = Instant::now();
                 let mut moved = (free, Instant::now());
                 loop {
@@ -1000,7 +1134,7 @@ fn stack_canvas_plan(
                     if f2 > moved.0 + (64 << 20) {
                         moved = (f2, Instant::now());
                     }
-                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 || moved.1.elapsed().as_secs_f64() >= 2.0 || cancel.load(Ordering::Relaxed) {
+                    if f2 / 10 * 8 >= full || t.elapsed().as_secs_f64() >= 5.0 || moved.1.elapsed().as_secs_f64() >= patience || cancel.load(Ordering::Relaxed) {
                         log(&format!("GPU VRAM free now {} MB", f2 >> 20));
                         break;
                     }
@@ -1054,7 +1188,7 @@ fn stack_canvas_plan(
         nbuf,
         (rows as u64 * per_row) >> 20
     ));
-    let need = (rows + 2 * margin).min(ch) as u64 * per_row_all + raw_max + deb_need;
+    let need = (rows + 2 * margin).min(ch) as u64 * per_row_all + raw_max * 3 / 2 + deb_need;
     match vram {
         Some((free, budget)) => log(&format!(
             "GPU VRAM: need {} MB, free {} MB of budget {} MB",
@@ -1108,6 +1242,12 @@ fn stack_canvas_plan(
     // the live image, the final read-back
     let (mut t_up, mut t_wait, mut t_live, mut t_back) = (0f64, 0f64, 0f64, 0f64);
     let mut nsubmit = 0usize;
+    // drizzle: the strip as read back, its counts, and a copy for filling the holes
+    let (mut inter, mut cnts_all, mut hole_buf): (Vec<f32>, Vec<u32>, crate::drizzle::HoleBuf) = Default::default();
+    // seconds waiting for frames (read and decoded by the loaders) and filling holes (for the log)
+    let (mut t_frames, mut t_fill) = (0f64, 0f64);
+    // most frames that waited for their turn
+    let mut most_early = 0usize;
     // the largest batch and the longest time the GPU took for one (for the log)
     let (mut largest, mut slowest) = (0usize, 0f64);
     let mut sent = 0u64;
@@ -1127,6 +1267,11 @@ fn stack_canvas_plan(
     // the raw frame being added and the debayered one, at the largest frame size (they only grow
     // if a frame is larger after all)
     let mut raw_buf: Option<(wgpu::Buffer, u64)> = (raw_max > 0).then(|| (vram_storage(g, "raw", raw_max.min(g.max_binding)), raw_max.min(g.max_binding)));
+    // 16-bit frames are decoded on the GPU: the rows as they are in the file, the table(s) of the
+    // values, and the parameters of each part of a batch
+    let mut pk_buf: Option<(wgpu::Buffer, u64)> = None;
+    let mut tables: HashMap<(u64, u64), wgpu::Buffer> = HashMap::new();
+    let mut unpack_p: Vec<wgpu::Buffer> = Vec::new();
     let mut batch_frames = BATCH_FRAMES;
     // one batch is filled while the GPU works on the other
     let batch_bytes = BATCH_BYTES.max(raw_max).min((raw_max * BATCH_MOST as u64).max(16));
@@ -1184,16 +1329,19 @@ fn stack_canvas_plan(
             };
             // loader thread: read the next frame while the GPU works
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let window = Window::default();
             let res: Result<(), String> = std::thread::scope(|sc| {
-                let nload = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+                let nload = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 16);
                 let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Arc<Raw>, String>, f64)>(nload);
-                let (sel2, next2) = (&sel, &next);
+                let (sel2, next2, window2) = (&sel, &next, &window);
+                // frames read before their turn: no more than this many (see `Window`)
+                let reach = 2 * nload;
                 let cache_ref = cache.as_ref();
                 for _ in 0..nload {
                     let tx = tx.clone();
                     sc.spawn(move || loop {
                         let i = next2.fetch_add(1, Ordering::Relaxed);
-                        if i >= sel2.len() || cancel.load(Ordering::Relaxed) {
+                        if i >= sel2.len() || !window2.wait(i, reach, cancel) {
                             break;
                         }
                         let t = Instant::now();
@@ -1208,6 +1356,8 @@ fn stack_canvas_plan(
                     });
                 }
                 drop(tx);
+                // (on an error too: the loaders waiting for their turn must end)
+                let _end = WindowEnd(&window);
                 let mut nrecv = 0usize;
                 // frames read before their turn: they are added in file order, whichever thread
                 // was first, so a stack gives the same numbers every time
@@ -1247,16 +1397,18 @@ fn stack_canvas_plan(
                     let mut batch = Vec::new();
                     let mut bytes = 0u64;
                     let mut first: Option<Instant> = None;
+                    let tc = Instant::now();
                     while batch.len() < batch_frames {
                         // (what the frame takes of the batch's memory: its rows, at most all)
                         if let Some(raw) = early.get(&next_i) {
-                            let b = (raw.data.len() * 4) as u64;
+                            let b = raw.sent();
                             if !batch.is_empty() && bytes + b > batch_bytes {
                                 break;
                             }
                             bytes += b;
                             batch.push((next_i, early.remove(&next_i).unwrap()));
                             next_i += 1;
+                            window.reached(next_i);
                             first.get_or_insert_with(Instant::now);
                             continue;
                         }
@@ -1286,11 +1438,13 @@ fn stack_canvas_plan(
                             Ok((i, r, tr)) => {
                                 t_read += tr;
                                 early.insert(i, r?);
+                                most_early = most_early.max(early.len());
                             }
                             Err(true) => break,
                             Err(false) => {}
                         }
                     }
+                    t_frames += tc.elapsed().as_secs_f64();
                     // cancel first: the loaders stop on cancel, so an empty batch can also mean
                     // "cancelled", not "all frames done" (a partial result must not come back as Ok)
                     if cancel.load(Ordering::Relaxed) {
@@ -1334,6 +1488,7 @@ fn stack_canvas_plan(
                     let mut at_up = 0u64;
                     let tg = Instant::now();
                     let mut enc = g.device.create_command_encoder(&Default::default());
+                    let mut n_unpack = 0usize;
                     for (slot, (i, raw)) in batch.iter().enumerate() {
                         nrecv += 1;
                         let fr = sel[*i];
@@ -1353,7 +1508,7 @@ fn stack_canvas_plan(
                             p
                         };
                         dirty = Some(dirty.map_or((by, by + bh), |(a, b): (usize, usize)| (a.min(by), b.max(by + bh))));
-                        let raw_bytes = (raw.data.len() * 4) as u64;
+                        let raw_bytes = (raw.w * raw.h * raw.planes * 4) as u64;
                         if raw_bytes > g.max_binding {
                             return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", raw_bytes >> 20));
                         }
@@ -1378,25 +1533,76 @@ fn stack_canvas_plan(
                         p[92] = i0 as f32;
                         p[93] = j0 as f32;
                         g.queue.write_buffer(&slot_p[slot], 0, bytemuck::cast_slice(&p));
-                        for pl in 0..if r1 > r0 { raw.planes } else { 0 } {
-                            let at = (pl * raw.h + r0) * raw.w;
-                            let part = &raw.data[at..at + (r1 - r0) * raw.w];
-                            let nb = (part.len() * 4) as u64;
+                        // into a buffer of the GPU at a byte offset, by way of the batch's memory
+                        let mut give = |enc: &mut wgpu::CommandEncoder, to: &wgpu::Buffer, to_at: u64, part: &[u8]| -> Result<(), String> {
+                            let nb = (part.len() as u64).next_multiple_of(4);
                             match upload {
                                 Some(u) if at_up + nb <= u.size => {
                                     u.put(at_up, part);
-                                    enc.copy_buffer_to_buffer(&u.buf, at_up, rb, (at * 4) as u64, nb);
+                                    enc.copy_buffer_to_buffer(&u.buf, at_up, to, to_at, nb);
                                     at_up += nb;
                                 }
                                 _ => {
                                     let st = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("upload"), size: nb, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-                                    st.get_mapped_range_mut(..).map_err(|e| format!("range: {e:?}"))?.copy_from_slice(bytemuck::cast_slice(part));
+                                    {
+                                        let mut v = st.get_mapped_range_mut(..part.len() as u64 / 4 * 4).map_err(|e| format!("range: {e:?}"))?;
+                                        v.copy_from_slice(&part[..part.len() / 4 * 4]);
+                                    }
+                                    if part.len() % 4 != 0 {
+                                        let mut last = [0u8; 4];
+                                        last[..part.len() % 4].copy_from_slice(&part[part.len() / 4 * 4..]);
+                                        st.get_mapped_range_mut(part.len() as u64 / 4 * 4..).map_err(|e| format!("range: {e:?}"))?.copy_from_slice(&last);
+                                    }
                                     st.unmap();
-                                    enc.copy_buffer_to_buffer(&st, 0, rb, (at * 4) as u64, nb);
+                                    enc.copy_buffer_to_buffer(&st, 0, to, to_at, nb);
                                 }
                             }
+                            sent += nb;
+                            Ok(())
+                        };
+                        for pl in 0..if r1 > r0 { raw.planes } else { 0 } {
+                            let at = (pl * raw.h + r0) * raw.w;
+                            let len = (r1 - r0) * raw.w;
+                            let Some(pk) = &raw.packed else {
+                                give(&mut enc, rb, (at * 4) as u64, bytemuck::cast_slice(&raw.data[at..at + len]))?;
+                                continue;
+                            };
+                            // whole 32-bit words of the file: the part may begin in the middle of one
+                            let a = at & !1;
+                            let bytes = &pk.img.file[pk.img.start + 2 * a..pk.img.start + 2 * (at + len)];
+                            let words = bytes.len().div_ceil(4);
+                            let list = if pl == 0 { &pk.patches[..] } else { &[] };
+                            let need_pk = (words * 4 + list.len() * 4).max(16) as u64;
+                            if need_pk > g.max_binding {
+                                return Err(trf!("フレームがGPUの上限を超えています ({} MB)", "Frame exceeds the GPU limit ({} MB)", need_pk >> 20));
+                            }
+                            if pk_buf.as_ref().is_none_or(|b| b.1 < need_pk) {
+                                pk_buf = Some((vram_storage(g, "packed", need_pk), need_pk));
+                            }
+                            let (pb, _) = pk_buf.as_ref().unwrap();
+                            give(&mut enc, pb, 0, bytes)?;
+                            if !list.is_empty() {
+                                give(&mut enc, pb, words as u64 * 4, bytemuck::cast_slice(list))?;
+                            }
+                            let key = pk.img.table.key;
+                            let tab = tables.entry(key).or_insert_with(|| {
+                                let b = storage(&g.device, "table", 65536 * 4);
+                                g.queue.write_buffer(&b, 0, bytemuck::cast_slice(&pk.img.table.v));
+                                b
+                            });
+                            if unpack_p.len() <= n_unpack {
+                                unpack_p.push(storage(&g.device, "unpack", 32));
+                            }
+                            let q = [raw.w as u32, (r1 - r0) as u32, at as u32, (at - a) as u32, (list.len() / 2) as u32, words as u32, 0, 0];
+                            g.queue.write_buffer(&unpack_p[n_unpack], 0, bytemuck::cast_slice(&q));
+                            let entries = [(0, &unpack_p[n_unpack]), (1, pb), (2, &*tab), (3, rb)].map(|(i, b)| wgpu::BindGroupEntry { binding: i, resource: b.as_entire_binding() });
+                            let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &g.unpack_layout, entries: &entries });
+                            n_unpack += 1;
+                            dispatch(g, &mut enc, "unpack", &bg, ((raw.w as u32).div_ceil(16), ((r1 - r0) as u32).div_ceil(16)));
+                            if !list.is_empty() {
+                                dispatch(g, &mut enc, "patch_px", &bg, ((list.len() as u32 / 2).div_ceil(64), 1));
+                            }
                         }
-                        sent += ((r1 - r0) * raw.w * raw.planes * 4) as u64;
                         let bg = bind(g, &slot_p[slot], rb, db, &bufs);
                         // the frames of a batch are accumulated one after another in this order
                         // (wgpu puts barriers between the passes), as when sent one by one
@@ -1428,7 +1634,7 @@ fn stack_canvas_plan(
                         let dt = now.duration_since(t.max(free_since)).as_secs_f64();
                         slowest = slowest.max(dt);
                         if dt < BATCH_S.0 && n >= batch_frames {
-                            batch_frames = (batch_frames * 2).min(BATCH_MOST);
+                            batch_frames = (batch_frames * 2).min(if careful() { BATCH_FRAMES } else { BATCH_MOST });
                         } else if dt > BATCH_S.1 {
                             batch_frames = (n / 2).max(4);
                         }
@@ -1495,8 +1701,13 @@ fn stack_canvas_plan(
         let out_buf = if drizzle { &bufs.acc[3] } else { &bufs.acc[0] };
         let per = ((64usize << 20) / (cw * planes * 4)).max(1);
         // drizzle fills holes over the whole strip, so it collects the strip first
-        let mut inter = if drizzle { crate::sysmem::try_vec(np, 0f32)? } else { Vec::new() };
-        let mut cnts_all = if drizzle { crate::sysmem::try_vec(cw * sh, 0u32)? } else { Vec::new() };
+        // (the same memory for every strip; it is written over completely)
+        if drizzle && inter.len() < np {
+            inter = crate::sysmem::try_vec(np, 0f32)?;
+        }
+        if drizzle && cnts_all.len() < cw * sh {
+            cnts_all = crate::sysmem::try_vec(cw * sh, 0u32)?;
+        }
         // drizzle: empty is NaN, filled over the whole canvas afterwards (`drizzle::fill_gaps`)
         let hole = if drizzle { f32::NAN } else { 0.0 };
         let put = |data: &mut [f32], cov: &mut [u16], r0: usize, vals: &[f32], cnts: &[u32]| {
@@ -1536,8 +1747,10 @@ fn stack_canvas_plan(
         t_gpu += tg.elapsed().as_secs_f64();
         t_back += tg.elapsed().as_secs_f64();
         if drizzle {
-            crate::drizzle::fill_holes(&mut inter, cw, sh, planes)?;
-            put(&mut data, &mut cov, 0, &inter, &cnts_all);
+            let tf = Instant::now();
+            crate::drizzle::fill_holes_in(&mut inter[..np], &mut hole_buf, cw, sh, planes)?;
+            put(&mut data, &mut cov, 0, &inter[..np], &cnts_all[..cw * sh]);
+            t_fill += tf.elapsed().as_secs_f64();
         }
     }
     log(&format!(
@@ -1556,7 +1769,7 @@ fn stack_canvas_plan(
         log(&c.note());
     }
     let (nk, bk) = crate::fits::file_cache_size();
-    log(&format!("batches of up to {largest} frames, longest {slowest:.2} s, {held_up} waited for their transfer buffer; {}", crate::fits::disk_use()));
+    log(&format!("waiting for frames {t_frames:.1} s, filling holes {t_fill:.1} s; at most {most_early} frames read before their turn; batches of up to {largest} frames, longest {slowest:.2} s, {held_up} waited for their transfer buffer; {}", crate::fits::disk_use()));
     log(&format!("files kept in RAM: {nk} ({:.1} GB)", bk as f64 / 1e9));
     if cancel.load(Ordering::Relaxed) {
         return Err(crate::i18n::cancelled());
